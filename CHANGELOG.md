@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+External Schedulers: `scheduler: "external"` forwards every Scheduler call to a
+long-lived child process over stdio JSON-RPC (`scheduler.*`, defined in the
+contract's `scheduler_plugin` section and checked by `contract_sha256`).
+`transport: none` marks a cluster without serve-side target I/O.
+`execution.container` names a digest-addressed job image with optional
+`mounts` (`source`, `target`, `read_only`); built-in Schedulers reject it. Python adds `molq.scheduler_plugin` and the client-side
+`molq.image` preparer hook (`plan_image`, `prepare_image`); there is no image CLI command.
+
+Interactive allocations: `jobs.connect` returns the SSH destination
+(`Connection`: `host`, `user`, `port`, `proxy_jump`) of an unfinished job, and
+`molq job ssh --ref JSON [-- COMMAND...]` runs system ssh to it with ssh's exit
+status; `molq job connect` prints it. External Schedulers provide it through
+`scheduler.connect`; built-in Schedulers return `SCHEDULER_UNSUPPORTED`. The
+Python and TypeScript SDKs add `Job.connect()`.
+
 Wheels are tagged `py3-none-<platform>` and published for Linux (glibc and
 musl), macOS 12+, and Windows on x86_64 and arm64, so any Python 3.12+ installs
 the compiled service without Go.

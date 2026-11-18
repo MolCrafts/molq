@@ -20,6 +20,9 @@ func NewShell(target transport.Transport, cluster map[string]any) *Shell {
 }
 
 func (s *Shell) Validate(spec map[string]any) error {
+	if err := rejectContainer(spec, "shell"); err != nil {
+		return err
+	}
 	if nonempty(spec["resources"]) || nonempty(spec["scheduling"]) {
 		return unsupported("Shell targets do not provide formal allocation resources or scheduling")
 	}

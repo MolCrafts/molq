@@ -59,11 +59,16 @@ type Contract struct {
 	release string
 	methods []string
 	schemas map[string]*jsonschema.Schema
+	// pluginKinds are the error kinds an external Scheduler may report.
+	pluginKinds map[string]bool
 }
 
 var load = sync.OnceValue(func() *Contract {
 	var doc struct {
 		Release string `json:"release"`
+		Plugin  struct {
+			ErrorKinds []string `json:"error_kinds"`
+		} `json:"scheduler_plugin"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		panic(err)
@@ -88,11 +93,16 @@ var load = sync.OnceValue(func() *Contract {
 		}
 		schemas[name] = compiled
 	}
+	pluginKinds := make(map[string]bool, len(doc.Plugin.ErrorKinds))
+	for _, kind := range doc.Plugin.ErrorKinds {
+		pluginKinds[kind] = true
+	}
 	return &Contract{
-		raw:     bytes.Clone(raw),
-		release: doc.Release,
-		methods: names,
-		schemas: schemas,
+		raw:         bytes.Clone(raw),
+		release:     doc.Release,
+		methods:     names,
+		schemas:     schemas,
+		pluginKinds: pluginKinds,
 	}
 })
 

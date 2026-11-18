@@ -128,6 +128,7 @@ async_names = {
     "status",
     "cancel",
     "requeue",
+    "connect",
     "wait",
     "logs",
 }

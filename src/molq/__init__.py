@@ -5,6 +5,8 @@ from __future__ import annotations
 from molq.artifact import Artifact, ArtifactDelivery, CopyArtifact, SharedPathArtifact
 from molq.domain import (
     Accelerator,
+    Container,
+    ContainerMount,
     Execution,
     ExecutionUnit,
     JobArray,
@@ -44,6 +46,8 @@ __all__ = [
     "Scheduling",
     "Launch",
     "Execution",
+    "Container",
+    "ContainerMount",
     "ExecutionUnit",
     "UnitRef",
     "Sequence",

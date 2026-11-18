@@ -3,6 +3,7 @@ package serve
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path"
 	"strings"
@@ -97,6 +98,8 @@ func (s *Service) dispatch(method string, params map[string]any) (any, error) {
 		return s.query(ctx, method, params)
 	case "jobs.requeue":
 		return s.mutateJob(ctx, mapValue(params["ref"]), true)
+	case "jobs.connect":
+		return s.connect(ctx, mapValue(params["ref"]))
 	case "jobs.cancel", "jobs.cancel_many":
 		return s.cancel(ctx, method, params)
 	case "maintenance.inspect", "maintenance.prune":
@@ -163,11 +166,32 @@ func (s *Service) mutateCluster(method string, params map[string]any) (any, erro
 		s.mu.Unlock()
 		return nil, err
 	}
-	s.schedulers = map[string]scheduler.Scheduler{}
+	// Only the mutated Cluster's binding is stale; other clusters keep their
+	// Schedulers (and any external child process) running.
+	id, _ := result["id"].(string)
+	if removed, ok := result["removed"].(string); ok {
+		id = removed
+	}
+	previous := map[string]scheduler.Scheduler{}
+	if item, ok := s.schedulers[id]; ok {
+		previous[id] = item
+		delete(s.schedulers, id)
+	}
 	s.mu.Unlock()
+	go closeSchedulers(previous)
 	s.obs.Clear()
 	s.Notify()
 	return result, nil
+}
+
+// closeSchedulers releases helper processes owned by replaced bindings.
+// Calls already dispatched finish first; accepted jobs are never cancelled.
+func closeSchedulers(items map[string]scheduler.Scheduler) {
+	for _, item := range items {
+		if closer, ok := item.(io.Closer); ok {
+			_ = closer.Close()
+		}
+	}
 }
 
 func cleanDefinition(source map[string]any) (map[string]any, error) {
@@ -295,6 +319,15 @@ func resolveProject(ctx context.Context, cluster map[string]any, requested, scop
 		return "", protocol.Fail("INVALID_INPUT", "project_root must be an absolute target project directory", nil)
 	}
 	runner := transport.Create(clusterTransport(cluster))
+	if _, ok := runner.(transport.None); ok {
+		// Without serve-side target I/O the project root stays lexical; the
+		// Scheduler validates it against its own platform storage.
+		requested = path.Clean(requested)
+		if scope != "" && scope != "/" && requested != path.Clean(scope) && !strings.HasPrefix(requested, path.Clean(scope)+"/") {
+			return "", protocol.Fail("INVALID_INPUT", "project_root is outside project_scope", nil)
+		}
+		return requested, nil
+	}
 	output, err := runFileScript(ctx, runner, false, requested,
 		resolvePathScript+`[ -d "$1" ] && resolve "$1" "$2"`, requested, scope)
 	if err != nil {

@@ -44,14 +44,35 @@ type Local struct{}
 // SSH invokes system OpenSSH. Connection setup stays in OpenSSH.
 type SSH struct{ Alias string }
 
+// None binds a destination whose Scheduler owns all platform I/O itself.
+// The serve process performs no target command or file I/O for it.
+type None struct{}
+
 // Create selects the configured transport.
 func Create(definition map[string]any) Transport {
-	if definition["kind"] == "ssh" {
+	switch definition["kind"] {
+	case "ssh":
 		alias, _ := definition["alias"].(string)
 		return SSH{Alias: alias}
+	case "none":
+		return None{}
 	}
 	return Local{}
 }
+
+func noTarget() error {
+	return protocol.Fail("TRANSPORT_UNAVAILABLE", "This cluster has no serve-side target transport", map[string]any{
+		"transport": "none", "dispatched": false,
+	})
+}
+
+func (None) Run(context.Context, []string, time.Duration, []byte, bool) (Result, error) {
+	return Result{}, noTarget()
+}
+
+func (None) Read(context.Context, string, int, int) ([]byte, error) { return nil, noTarget() }
+
+func (None) Write(context.Context, string, []byte, *int) error { return noTarget() }
 
 func (Local) Run(ctx context.Context, argv []string, timeout time.Duration, input []byte, hasInput bool) (Result, error) {
 	if len(argv) == 0 {

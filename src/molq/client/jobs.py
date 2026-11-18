@@ -52,6 +52,22 @@ class Job:
         """
         return self.molq.rpc("jobs.requeue", ref=self.ref)
 
+    def connect(self) -> dict:
+        """Return the SSH destination of this running allocation.
+
+        molq never opens the session. Pass ``connection`` to system ssh as
+        ``ssh [-l user] [-p port] [-J proxy_jump] host``, or run
+        ``molq job ssh --ref JSON`` in a terminal.
+
+        Returns:
+            dict: ``{"ref": JobRef, "connection": Connection}``.
+
+        Raises:
+            MolqError: The job has finished, the Scheduler provides no SSH
+                destination (``SCHEDULER_UNSUPPORTED``), or the RPC fails.
+        """
+        return self.molq.rpc("jobs.connect", ref=self.ref)
+
     def cancel(self, *, request_key: str | None = None) -> dict:
         """Request cancellation and return the native request outcome.
 

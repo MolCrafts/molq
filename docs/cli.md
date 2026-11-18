@@ -78,7 +78,12 @@ molq job history hpc --refs @refs.json
 molq job observe hpc
 molq watch --cluster hpc --interval 5
 molq job requeue --ref @ref.json
+molq job connect --ref @ref.json
+molq job ssh --ref @ref.json [-- COMMAND...]
 ```
+
+`job ssh` runs system ssh to a running allocation and exits with ssh's status;
+see [interactive allocations](jobs.md#interactive-allocations).
 
 `--state` is repeatable. Slurm range history accepts `--since` and `--until` as
 RFC3339 timestamps and filters completion time in `[since, until)`; the default

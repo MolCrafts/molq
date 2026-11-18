@@ -60,6 +60,9 @@ func (s *Slurm) launch(unit map[string]any, payload string) (string, error) {
 }
 
 func (s *Slurm) Validate(spec map[string]any) error {
+	if err := rejectContainer(spec, "slurm"); err != nil {
+		return err
+	}
 	if _, err := arrayIndices(spec); err != nil {
 		return err
 	}

@@ -165,6 +165,11 @@ func (s *Service) location(ctx context.Context, value map[string]any) (location,
 		return location{}, err
 	}
 	binding := clusterTransport(cluster)
+	if binding["kind"] == "none" {
+		return location{}, protocol.Fail("TRANSPORT_UNAVAILABLE", "This cluster has no serve-side target transport", map[string]any{
+			"cluster": name, "transport": "none", "dispatched": false,
+		})
+	}
 	resolved, err := clusterPath(binding, requested)
 	if err != nil {
 		return location{}, err
@@ -215,6 +220,9 @@ func clusterTransport(cluster map[string]any) map[string]any {
 	binding := mapValue(cluster["transport"])
 	if binding["kind"] == "ssh" {
 		return binding
+	}
+	if binding["kind"] == "none" {
+		return map[string]any{"kind": "none"}
 	}
 	return map[string]any{"kind": "local"}
 }

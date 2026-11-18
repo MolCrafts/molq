@@ -291,7 +291,7 @@ files/transfer有限operation通过runtime执行，client上传内容而不是ru
 
 ## Error Handling
 
-稳定kind：INVALID_INPUT、CLUSTER_NOT_FOUND、SCHEDULER_UNSUPPORTED、RESOURCE_REQUEST_INVALID、EXECUTION_TOPOLOGY_UNSUPPORTED、EXECUTION_RESOURCE_CONFLICT、RUNTIME_UNAVAILABLE、AUTH_REQUIRED/PERMISSION_DENIED、REGISTRY_MISMATCH/CONFLICT、STATE_BUSY、STATE_SCHEMA_INCOMPATIBLE、RPC_CHANNEL_UNSUPPORTED、TRANSPORT_UNAVAILABLE、SCHEDULER_UNAVAILABLE、SUBMISSION_REJECTED/OUTCOME_UNKNOWN、CANCEL_OUTCOME_UNKNOWN、JOB_IDENTITY_MISMATCH/UNVERIFIABLE、CACHE_MISS、RESYNC_REQUIRED、WAIT_TIMEOUT、PARTIAL_FAILURE、OPERATION_RESULT_UNAVAILABLE。
+稳定kind：INVALID_INPUT、CLUSTER_NOT_FOUND、SCHEDULER_UNSUPPORTED、RESOURCE_REQUEST_INVALID、EXECUTION_TOPOLOGY_UNSUPPORTED、EXECUTION_RESOURCE_CONFLICT、RUNTIME_UNAVAILABLE、AUTH_REQUIRED/PERMISSION_DENIED、REGISTRY_MISMATCH/CONFLICT、STATE_BUSY、STATE_SCHEMA_INCOMPATIBLE、RPC_CHANNEL_UNSUPPORTED、TRANSPORT_UNAVAILABLE、SCHEDULER_UNAVAILABLE、SCHEDULER_TIMEOUT、SCHEDULER_CONTRACT_MISMATCH、SUBMISSION_REJECTED/OUTCOME_UNKNOWN、CANCEL_OUTCOME_UNKNOWN、JOB_IDENTITY_MISMATCH/UNVERIFIABLE、CACHE_MISS、RESYNC_REQUIRED、WAIT_TIMEOUT、PARTIAL_FAILURE、OPERATION_RESULT_UNAVAILABLE。
 ErrorData含context/outcome not_applied/applied/unknown/operation_id；native stderr只是诊断。不兼容在外部operation前失败，原生调度器真实拒绝不自动改请求或机制。SCHEDULER_UNSUPPORTED 指选定实现不能准确表示请求；SCHEDULER_UNAVAILABLE 指原生调度器命令/接口不可用；错误不依赖内部类名。notify失败不污染mutation结果。
 CLI建议沿用分类：0成功、1内部、2输入、3资源缺失、4不可达/要求fresh失败、5 Scheduler 不能准确表达/实现不支持、6deadline、7权限/明确拒绝、8batchpartial、9wait集合含失败、10uncertain/revision冲突/STATE_BUSY、130用户中断；runtime返回collectioncompletion，CLI不再复制Job终态规则。
 
@@ -379,3 +379,13 @@ jobs.list 支持 canonical states、exact name 和可选项目过滤。Shell 的
 - `connections.authenticate` 及同步/异步/TypeScript `Cluster.authenticate(code)` 完成一次有界认证。验证码只存在于私有临时资源中，不进 argv、日志或持久配置，请求结束清理。别名已有 ControlPath 时，认证与常规 SSH/rsync 沿用该 OpenSSH master，不覆盖 ControlMaster/ControlPath。没有 ControlPath 时，二者共享 molq 私有 ControlPath。使用用户已有 alias、密钥和跳板配置，不关闭用户 master；密钥访问没有 master 存活前提。认证拒绝为 `AUTH_REQUIRED`、连接超时为 `CONNECTION_TIMEOUT`、不可达为 `TRANSPORT_UNAVAILABLE`。传输失败保持原 kind，不改写成 `SCHEDULER_UNAVAILABLE`。只支持一次响应，不提供密码管理或多轮交互。
 
 真实 Linux SSH/HPC、OTP 和规模性能验收独立于本地替身测试；本次仍保留待验收。
+
+## External Scheduler 与 Job 级镜像
+
+`ExternalScheduler` 是第五个 Scheduler 实现，本身不含平台逻辑：每个 Cluster 一个长驻子进程，按需启动、崩溃后下次调用重启；某次调用等满超时期间子进程未发出任何帧即视为卡死，serve 杀掉它并由下次调用重启；Cluster 变更或 serve 停止后旧绑定不再启动子进程，有界并发与超时取自 `external.max_concurrency/timeout_seconds`，stderr 按行转发到 serve 日志。十一个 Scheduler 方法逐一转发为 stdio JSON-RPC 2.0 的 `scheduler.*` 调用，schema 写在契约的 `scheduler_plugin` 段，与公共 RPC 同源生成。握手比较 `contract_sha256`，不一致返回 `SCHEDULER_CONTRACT_MISMATCH`；启动失败、子进程退出、非法帧或结果（含非标准 `state`）为 `SCHEDULER_UNAVAILABLE`，读调用超时为 `SCHEDULER_TIMEOUT`，submit/cancel/requeue 超时或断开一律 `OUTCOME_UNKNOWN`，不重发，交给 `scheduler.recover_submission` 对账。外部进程的结构化错误仅当 kind 属于契约 `scheduler_plugin.error_kinds` 时原样透传，其余 kind 改为 `SCHEDULER_UNAVAILABLE`（变更调用为 `OUTCOME_UNKNOWN`），原 kind 记入 `context.plugin_kind`。Runtime 渲染的 allocation 内脚本作为 `allocation_script` 交给外部进程，执行计划不在外部重写。
+
+External Cluster 必须显式给出 `transport`（不隐式默认 `local`），且只有 External Scheduler 可用 `none`。`transport: none` 表示 serve 不为该 Cluster 做目标 I/O：`project_root` 只做词法校验，`logs.read`、`files.*`、`files.transfer` 返回 `TRANSPORT_UNAVAILABLE`。
+
+`jobs.connect {ref}` 是只读调用：serve 校验身份、拒绝已结束的 Job（`INVALID_INPUT`），再由 Scheduler 的 `Connect` 返回 `Connection {host, user?, port?, proxy_jump?}`；任何字段不得以 `-` 开头。客户端（`molq job ssh`）关闭 RPC 后用系统 ssh 连接，serve 不持有会话；密钥与其余选项归 OpenSSH 配置。外部 Scheduler 通过 `scheduler.connect` 提供，内置 Scheduler 返回 `SCHEDULER_UNSUPPORTED`。这对应 salloc：占位 Job 持有分配，`job ssh` 进入，`job cancel` 释放。
+
+`Execution.container = {image, env?, workdir?}` 中 `image` 必须为 `repo@sha256:<64 hex>`，schema 拒绝 tag。Shell/Slurm/PBS/LSF 返回 `SCHEDULER_UNSUPPORTED`，继续用 Apptainer 环境包装命令。镜像准备（`molq.image`）只存在于 Python 客户端，不进入 serve 与 RPC。

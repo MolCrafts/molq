@@ -261,6 +261,45 @@ class Parallel(Value):
 
 
 @dataclass(frozen=True)
+class ContainerMount(Value):
+    """A target path shown inside a Job-level container.
+
+    Args:
+        source (str): Absolute path on the target's shared storage.
+        target (str): Absolute path inside the container.
+        read_only (bool | None): Mount without write access.
+
+    A Scheduler that cannot place the mount exactly rejects the Job.
+    """
+
+    source: str
+    target: str
+    read_only: bool | None = None
+
+
+@dataclass(frozen=True)
+class Container(Value):
+    """The image that is the whole allocation's runtime environment.
+
+    Args:
+        image (str): Digest reference ``repo@sha256:<64 hex>``; tags are rejected
+            by the runtime schema.
+        env (dict[str, str] | None): Container environment variables.
+        workdir (str | None): Absolute working directory inside the container.
+        mounts (tuple[ContainerMount, ...] | None): Extra paths to show inside
+            the container, for example a read-only input directory.
+
+    Only Schedulers whose platform runs a job as a container accept this value;
+    others reject the Job instead of wrapping or dropping it.
+    """
+
+    image: str
+    env: dict[str, str] | None = None
+    workdir: str | None = None
+    mounts: tuple[ContainerMount, ...] | None = None
+
+
+@dataclass(frozen=True)
 class Execution(Value):
     """One or more units with an optional compositional plan.
 
@@ -270,12 +309,15 @@ class Execution(Value):
             exactly once; required when more than one unit is supplied.
         env (dict[str, str] | None): Execution-wide environment additions.
         cwd (str | None): Execution-wide target working directory.
+        container (Container | None): Job-level container image, for Schedulers
+            that run the allocation inside an image.
     """
 
     units: tuple[ExecutionUnit, ...]
     plan: UnitRef | Sequence | Parallel | None = None
     env: dict[str, str] | None = None
     cwd: str | None = None
+    container: Container | None = None
 
 
 @dataclass(frozen=True)

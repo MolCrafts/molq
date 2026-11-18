@@ -24,6 +24,7 @@ nav = [
   ] },
   { "User guide" = [
     { "Clusters" = "schedulers.md" },
+    { "External schedulers" = "external-schedulers.md" },
     { "Submit jobs" = "jobs.md" },
     { "Follow jobs" = "monitoring.md" },
     { "Files and logs" = "remote-files.md" },

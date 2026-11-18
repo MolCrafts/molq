@@ -40,6 +40,7 @@ Jobs:
   molq job history CLUSTER
   molq job observe CLUSTER
   molq job cancel --ref JSON
+  molq job ssh --ref JSON
   molq job logs --ref JSON
   molq job wait --ref JSON
 
@@ -104,6 +105,8 @@ var commandHelp = map[string]string{
   molq job observe CLUSTER [--project-root PATH] [--cursor TOKEN]
   molq job cancel --ref JSON [--request-key KEY]
   molq job requeue --ref JSON
+  molq job connect --ref JSON
+  molq job ssh --ref JSON [-- COMMAND...]
   molq job logs --ref JSON [--stream stdout|stderr] [--offset N] [--limit N]
   molq job wait --ref JSON [--timeout SECONDS] [--interval SECONDS]
 
@@ -118,7 +121,12 @@ var commandHelp = map[string]string{
   History times are RFC3339 with a timezone. --refs cannot be combined with
   range filters. wait polls until the job is confirmed finished or the timeout
   expires; the job keeps running if this command stops. cancel asks the
-  scheduler to cancel. An accepted result is not proof the job has stopped.`,
+  scheduler to cancel. An accepted result is not proof the job has stopped.
+  connect prints the SSH destination of a running allocation; ssh runs system
+  ssh to it in this terminal and exits with ssh's status. Keys, known hosts
+  and other options come from your ~/.ssh/config. Submit a long-running job
+  (for example -- sleep infinity) to hold an allocation for interactive work,
+  and cancel it to release the allocation.`,
 	"transfer": `molq transfer [--transfer-deadline SECONDS] [RSYNC_OPTION...] SRC... DEST
 
   rsync syntax. SRC and DEST are CLUSTER:PATH or a local PATH, the way rsync

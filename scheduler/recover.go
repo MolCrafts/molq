@@ -11,11 +11,29 @@ import (
 
 // SubmissionLookup identifies one previously dispatched submission.
 type SubmissionLookup struct {
-	Directory string
-	NativeID  string
-	Name      string
-	Since     time.Time
-	Indices   []int
+	Directory  string
+	NativeID   string
+	Name       string
+	Since      time.Time
+	Indices    []int
+	RequestKey string `json:",omitempty"`
+}
+
+type requestKeyContext struct{}
+
+// WithRequestKey carries a client request_key to Schedulers that record it as
+// native evidence. Schedulers that do not use it ignore it.
+func WithRequestKey(ctx context.Context, key string) context.Context {
+	if key == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, requestKeyContext{}, key)
+}
+
+// RequestKey returns the request_key carried by ctx, if any.
+func RequestKey(ctx context.Context) string {
+	key, _ := ctx.Value(requestKeyContext{}).(string)
+	return key
 }
 
 func submissionUnknown(id string) error {
