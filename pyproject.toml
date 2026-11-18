@@ -38,6 +38,7 @@ Issues = "https://github.com/MolCrafts/molq/issues"
 
 [project.scripts]
 molq = "molq.cli.main:main"
+molq-scheduler-lavas = "molq.lavas.__main__:main"
 
 [project.optional-dependencies]
 dev = [
