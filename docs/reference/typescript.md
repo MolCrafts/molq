@@ -8,7 +8,7 @@ return your result. Node operations use `async/await`.
 Install molq so its executable is on your PATH. Then:
 
 ```typescript
-import {submit, JobSpec} from "@molcrafts/molq";
+import {Job, JobSpec, submit} from "@molcrafts/molq";
 
 const local = await submit("dev", "local", {projectRoot: "/absolute/project"});
 
@@ -20,7 +20,7 @@ const hello = local(function* (name: string) {
 try {
   const job = await hello("molq");
   await job.wait(30);
-  console.log(JSON.stringify(await job.logs()));
+  if (job instanceof Job) console.log(JSON.stringify(await job.logs()));
 } finally {
   await local.close();
 }
