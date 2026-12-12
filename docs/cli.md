@@ -45,7 +45,9 @@ Use either `--spec` or argv after `--`. In argv mode, use `--name`, `--comment`,
 `--partition`, and `--account` for scheduling. Use `--nodes`, `--tasks`,
 `--cpus-per-task`, `--memory-bytes` (decimal bytes per node), and
 `--time-limit-seconds` for resources. With a spec, include these in the
-`scheduling` and `resources` objects. `--spec @-` reads JSON from stdin.
+`scheduling` and `resources` objects. `--gpu-watchdog JSON` adds a
+[GPU watchdog](nvidia-mps.md#gpu-watchdog) in argv mode; with a spec, set
+`execution.watchdog.gpu`. `--spec @-` reads JSON from stdin.
 Slurm and LSF support comments. Each scheduler validates the representation.
 
 `job preview` takes the same project and specification or argv and returns

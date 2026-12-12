@@ -162,6 +162,16 @@ defs = {
             ),
         ]
     },
+    "GPUWatchdog": obj(
+        {
+            "interval_seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
+            "grace_seconds": {"type": "integer", "minimum": 0, "maximum": 86400},
+            "idle_below_percent": {"type": "integer", "minimum": 1, "maximum": 100},
+            "idle_seconds": {"type": "integer", "minimum": 1, "maximum": 604800},
+            "action": {"enum": ["record", "terminate"]},
+        }
+    ),
+    "Watchdog": obj({"gpu": ref("GPUWatchdog")}, ["gpu"]),
     "Execution": obj(
         {
             "units": {
@@ -173,6 +183,7 @@ defs = {
             "plan": ref("Plan"),
             "env": env,
             "cwd": string,
+            "watchdog": ref("Watchdog"),
         },
         ["units"],
     ),
@@ -515,7 +526,7 @@ params = {
     "logs.read": obj(
         {
             "ref": ref("JobRef"),
-            "stream": {"enum": ["stdout", "stderr"]},
+            "stream": {"enum": ["stdout", "stderr", "gpu", "watchdog"]},
             "offset": {"type": "integer", "minimum": 0},
             "limit": {"type": "integer", "minimum": 1, "maximum": 262144},
         },

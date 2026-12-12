@@ -415,6 +415,10 @@ func (s *Service) logs(ctx context.Context, params map[string]any) (any, error) 
 		stream = "stdout"
 	}
 	project := stringField(ref["project_root"])
+	if project == "" && (stream == "gpu" || stream == "watchdog") {
+		// Only project runs have a molq run directory with watchdog files.
+		return nil, protocol.Fail("FILE_UNAVAILABLE", "Watchdog files exist only for project submissions", nil)
+	}
 	var location string
 	if project != "" && job.Workdir != nil {
 		location = path.Join(*job.Workdir, stream)

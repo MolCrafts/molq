@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+GPU watchdog. `execution.watchdog.gpu` (`Watchdog(GPUWatchdog(...))` in
+Python, `--gpu-watchdog JSON` in argv mode) samples GPU utilization inside the
+batch script beside the plan. Samples and a JSON verdict go to the run
+directory and are read with `logs.read` streams `gpu` and `watchdog`. With
+`action: terminate` a job judged idle is stopped; sampling failures leave the
+job running. Validation rejects multi-node watchdogs (Slurm needs an explicit
+`nodes: 1`), and `terminate` without a `gpu` accelerator or with
+`nvidia_mps`.
+
 Usage preferences. Presets gain an optional `note` and `cluster` and can be
 applied at submit time: `job submit|preview --preset NAME` (repeatable), and
 `presets=` / `presets` in Python and TypeScript. Project bindings

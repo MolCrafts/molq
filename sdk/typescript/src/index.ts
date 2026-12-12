@@ -172,7 +172,7 @@ export class Job {
     /** Observe until terminal completion; timeout and interval are seconds. */
     wait(timeout = 3600, interval = 1): Promise<Observation> { return this.molq.jobs([this.ref]).wait(timeout, interval); }
     /** Read bounded logs as structured text and offset fields. */
-    logs(stream: "stdout" | "stderr" = "stdout", offset = 0, limit = 262144): Promise<{
+    logs(stream: "stdout" | "stderr" | "gpu" | "watchdog" = "stdout", offset = 0, limit = 262144): Promise<{
         text: string;
         next_offset: number;
     }> { return this.molq.rpc("logs.read", { ref: this.ref, stream, offset, limit }); }

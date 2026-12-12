@@ -112,7 +112,7 @@ var commandHelp = map[string]string{
   molq job observe CLUSTER [--project-root PATH] [--cursor TOKEN]
   molq job cancel --ref JSON [--request-key KEY]
   molq job requeue --ref JSON
-  molq job logs --ref JSON [--stream stdout|stderr] [--offset N] [--limit N]
+  molq job logs --ref JSON [--stream stdout|stderr|gpu|watchdog] [--offset N] [--limit N]
   molq job wait --ref JSON [--timeout SECONDS] [--interval SECONDS]
   molq job queue-wait CLUSTER [--since TIME] [--until TIME]
 
@@ -120,8 +120,13 @@ var commandHelp = map[string]string{
   --state may be repeated. On a terminal, list prints a table; --json prints
   the JSON object. In argv mode, optional scheduling flags are --name,
   --comment, --partition and --account. Resource flags are --nodes, --tasks,
-  --cpus-per-task, --memory-bytes and --time-limit-seconds. With --spec,
-  include these fields in the spec. preview renders without submitting.
+  --cpus-per-task, --memory-bytes and --time-limit-seconds. --gpu-watchdog
+  JSON samples GPU utilization beside the command ({} takes the defaults;
+  fields: interval_seconds, grace_seconds, idle_below_percent, idle_seconds,
+  action record|terminate; terminate needs a gpu accelerator, Slurm needs
+  --nodes 1). With --spec, put these fields in the spec, the
+  watchdog at execution.watchdog.gpu. preview renders without submitting.
+  Read the watchdog's samples and verdict with logs --stream gpu|watchdog.
   --request-key reconciles the same submit across serve restarts.
   --ref is a JobRef object, or @file.
   History times are RFC3339 with a timezone. --refs cannot be combined with

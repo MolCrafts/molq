@@ -261,6 +261,49 @@ class Parallel(Value):
 
 
 @dataclass(frozen=True)
+class GPUWatchdog(Value):
+    """Sample GPU utilization beside the plan and judge sustained idleness.
+
+    The sampler runs inside the allocation script on the batch node and ends
+    with the plan. It writes the ``gpu`` sample table and the ``watchdog``
+    verdict to the run directory; read them with ``job.logs(stream="gpu")``
+    and ``job.logs(stream="watchdog")``. If sampling fails the verdict says
+    ``unavailable`` and the job keeps running. Omitted fields take the runtime
+    defaults that preview shows.
+
+    Args:
+        interval_seconds (int | None): Seconds between samples; default 30.
+        grace_seconds (int | None): Startup seconds never judged idle; default 600.
+        idle_below_percent (int | None): A sample is idle when every GPU is
+            below this utilization; default 5.
+        idle_seconds (int | None): Sustained idle seconds before the judgement,
+            at least interval_seconds; default 1800.
+        action (str | None): "record" (default) only records the judgement;
+            "terminate" also stops the job; it requires a gpu accelerator
+            request and is not allowed with nvidia_mps.
+    """
+
+    interval_seconds: int | None = None
+    grace_seconds: int | None = None
+    idle_below_percent: int | None = None
+    idle_seconds: int | None = None
+    action: str | None = None
+
+
+@dataclass(frozen=True)
+class Watchdog(Value):
+    """Allocation-internal monitors; single-node allocations only.
+
+    Slurm requires an explicit ``Resources(nodes=1)``.
+
+    Args:
+        gpu (GPUWatchdog): GPU utilization sampling and idle judgement.
+    """
+
+    gpu: GPUWatchdog
+
+
+@dataclass(frozen=True)
 class Execution(Value):
     """One or more units with an optional compositional plan.
 
@@ -270,12 +313,14 @@ class Execution(Value):
             exactly once; required when more than one unit is supplied.
         env (dict[str, str] | None): Execution-wide environment additions.
         cwd (str | None): Execution-wide target working directory.
+        watchdog (Watchdog | None): Monitors that run beside the plan.
     """
 
     units: tuple[ExecutionUnit, ...]
     plan: UnitRef | Sequence | Parallel | None = None
     env: dict[str, str] | None = None
     cwd: str | None = None
+    watchdog: Watchdog | None = None
 
 
 @dataclass(frozen=True)
@@ -304,6 +349,7 @@ class JobSpec(Value):
         resources: Resources | None = None,
         scheduling: Scheduling | None = None,
         environment: Environment | None = None,
+        watchdog: Watchdog | None = None,
     ) -> JobSpec:
         """Construct a specification for one literal argument-vector command.
 
@@ -313,13 +359,15 @@ class JobSpec(Value):
             resources (Resources | None): Optional allocation budget.
             scheduling (Scheduling | None): Optional queue placement intent.
             environment: Optional prepared environment for this command.
+            watchdog (Watchdog | None): Optional monitors beside the command.
 
         Returns:
             JobSpec: A single-unit request without validation or defaults merging.
         """
         return cls(
             execution=Execution(
-                (ExecutionUnit.argv("main", argv, environment=environment),)
+                (ExecutionUnit.argv("main", argv, environment=environment),),
+                watchdog=watchdog,
             ),
             resources=resources,
             scheduling=scheduling,

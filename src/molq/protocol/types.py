@@ -143,6 +143,22 @@ class Plan1(TypedDict):
 Plan = Plan0 | Plan1
 
 
+class GPUWatchdog(TypedDict):
+    """Canonical wire shape."""
+
+    interval_seconds: NotRequired[int]
+    grace_seconds: NotRequired[int]
+    idle_below_percent: NotRequired[int]
+    idle_seconds: NotRequired[int]
+    action: NotRequired[Literal["record", "terminate"]]
+
+
+class Watchdog(TypedDict):
+    """Canonical wire shape."""
+
+    gpu: GPUWatchdog
+
+
 class Execution(TypedDict):
     """Canonical wire shape."""
 
@@ -150,6 +166,7 @@ class Execution(TypedDict):
     plan: NotRequired[Plan]
     env: NotRequired[dict[str, str]]
     cwd: NotRequired[str]
+    watchdog: NotRequired[Watchdog]
 
 
 class JobSpec(TypedDict):
@@ -532,7 +549,7 @@ class LogsReadParams(TypedDict):
     """Canonical wire shape."""
 
     ref: JobRef
-    stream: NotRequired[Literal["stdout", "stderr"]]
+    stream: NotRequired[Literal["stdout", "stderr", "gpu", "watchdog"]]
     offset: NotRequired[int]
     limit: NotRequired[int]
 

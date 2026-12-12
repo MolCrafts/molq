@@ -429,6 +429,51 @@
         }
       ]
     },
+    "GPUWatchdog": {
+      "type": "object",
+      "properties": {
+        "interval_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600
+        },
+        "grace_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400
+        },
+        "idle_below_percent": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "idle_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 604800
+        },
+        "action": {
+          "enum": [
+            "record",
+            "terminate"
+          ]
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "Watchdog": {
+      "type": "object",
+      "properties": {
+        "gpu": {
+          "$ref": "#/$defs/GPUWatchdog"
+        }
+      },
+      "required": [
+        "gpu"
+      ],
+      "additionalProperties": false
+    },
     "Execution": {
       "type": "object",
       "properties": {
@@ -456,6 +501,9 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
+        },
+        "watchdog": {
+          "$ref": "#/$defs/Watchdog"
         }
       },
       "required": [
@@ -1587,7 +1635,9 @@
         "stream": {
           "enum": [
             "stdout",
-            "stderr"
+            "stderr",
+            "gpu",
+            "watchdog"
           ]
         },
         "offset": {

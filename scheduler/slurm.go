@@ -72,6 +72,11 @@ func (s *Slurm) Validate(spec map[string]any) error {
 	}
 	nodes, ok := AsInt(resources["nodes"])
 	if !ok {
+		if mapAny(spec["execution"])["watchdog"] != nil {
+			// Without --nodes Slurm may spread tasks over several nodes, and
+			// the watchdog samples only the batch node.
+			return unsupported("A Slurm GPU watchdog requires resources.nodes 1")
+		}
 		nodes = 1
 	}
 	units, _ := mapAny(spec["execution"])["units"].([]any)
