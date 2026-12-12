@@ -25,17 +25,19 @@ repos:
 
   - repo: local
     hooks:
+      # tools/ci.sh is the one definition of the checks; CI calls the same
+      # tasks, and tests/v09/test_ci_parity.py keeps the task lists equal.
       - id: ci-lint
-        name: "CI lint (same as test.yml)"
-        entry: bash -c 'uv sync --extra dev && uv run ruff check src tests && uv run ruff format --check src tests && uv run ty check src/'
+        name: "CI lint (tools/ci.sh lint)"
+        entry: tools/ci.sh lint
         language: system
         pass_filenames: false
         always_run: true
-        stages: [pre-commit, pre-push]
+        stages: [pre-commit]
 
       - id: ci-test
-        name: "CI test (same as test.yml)"
-        entry: bash -c 'uv sync --extra dev && uv run pytest -q --cov=molq --cov-report=xml'
+        name: "CI checks (tools/ci.sh, every CI task)"
+        entry: tools/ci.sh lint docs go race package python typescript
         language: system
         pass_filenames: false
         always_run: true

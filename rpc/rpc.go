@@ -15,27 +15,6 @@ import (
 
 const maxFrame = 1048576
 
-var mutations = map[string]bool{
-	"clusters.register":             true,
-	"clusters.update":               true,
-	"clusters.remove":               true,
-	"jobs.submit":                   true,
-	"jobs.requeue":                  true,
-	"jobs.cancel":                   true,
-	"jobs.cancel_many":              true,
-	"maintenance.prune":             true,
-	"maintenance.prune_submissions": true,
-	"files.transfer":                true,
-	"files.write":                   true,
-	"files.mkdir":                   true,
-	"files.remove":                  true,
-	"files.rename":                  true,
-	"files.touch":                   true,
-	"config.set":                    true,
-	"config.reload":                 true,
-	"presets.set":                   true,
-}
-
 // Dispatch validates one envelope or a batch and executes it.
 func Dispatch(service *serve.Service, payload any, streaming bool) any {
 	batch, ok := payload.([]any)
@@ -60,7 +39,7 @@ func Dispatch(service *serve.Service, payload any, streaming bool) any {
 	}
 	method := request["method"].(string)
 	_, hasID := request["id"]
-	if !hasID && mutations[method] {
+	if !hasID && protocol.Current().IsMutation(method) {
 		return nil
 	}
 	params, present := request["params"]

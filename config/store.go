@@ -109,6 +109,29 @@ func (s *Store) Set(namespace, key string, value any) (map[string]any, error) {
 	return map[string]any{"key": key, "value": clone(value)}, nil
 }
 
+// Remove deletes one preset and reports whether it existed.
+func (s *Store) Remove(namespace, key string) (map[string]any, error) {
+	if namespace != "presets" {
+		return nil, protocol.Fail("INVALID_INPUT", "Invalid configuration namespace", nil)
+	}
+	removed := false
+	if err := s.locked(func() error {
+		data, err := s.read()
+		if err != nil {
+			return err
+		}
+		section, _ := data[namespace].(map[string]any)
+		if _, removed = section[key]; !removed {
+			return nil
+		}
+		delete(section, key)
+		return s.save(data)
+	}); err != nil {
+		return nil, err
+	}
+	return map[string]any{"key": key, "removed": removed}, nil
+}
+
 // Entries reads one integer setting, or fallback when it is absent.
 func (s *Store) Entries(fallback int) int {
 	s.mu.RLock()
@@ -173,11 +196,19 @@ func (s *Store) save(data map[string]any) error {
 	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
 		return protocol.Fail("STATE_BUSY", "Cannot write configuration", nil)
 	}
+	// Write only the namespaces that hold something, so saving a preset does
+	// not add empty sections to a file the user maintains.
+	written := map[string]any{}
+	for namespace, section := range validated {
+		if values, _ := section.(map[string]any); len(values) > 0 {
+			written[namespace] = section
+		}
+	}
 	var encoded []byte
 	if strings.HasSuffix(s.path, ".yaml") || strings.HasSuffix(s.path, ".yml") {
-		encoded, err = yaml.Marshal(validated)
+		encoded, err = yaml.Marshal(written)
 	} else {
-		encoded, err = json.MarshalIndent(validated, "", "  ")
+		encoded, err = json.MarshalIndent(written, "", "  ")
 	}
 	if err != nil {
 		return protocol.Fail("INVALID_INPUT", "Cannot write configuration", nil)
@@ -235,13 +266,13 @@ func (s *Store) locked(fn func() error) error {
 func validateDocument(data map[string]any) (map[string]any, error) {
 	for key := range data {
 		switch key {
-		case "settings", "presets", "client", "serve":
+		case "settings", "presets", "projects", "client", "serve":
 		default:
 			return nil, protocol.Fail("INVALID_INPUT", "Unknown configuration namespace", nil)
 		}
 	}
 	out := emptyDocument()
-	for _, namespace := range []string{"settings", "presets", "client", "serve"} {
+	for _, namespace := range []string{"settings", "presets", "projects", "client", "serve"} {
 		if data[namespace] == nil {
 			continue
 		}
@@ -267,6 +298,9 @@ func validateDocument(data map[string]any) (map[string]any, error) {
 		if err := protocol.Current().ValidateDocument(map[string]any{"key": key, "value": value}, "#/methods/presets.set"); err != nil {
 			return nil, err
 		}
+	}
+	if err := validateProjects(out["projects"].(map[string]any)); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -324,6 +358,7 @@ func emptyDocument() map[string]any {
 	return map[string]any{
 		"settings": map[string]any{},
 		"presets":  map[string]any{},
+		"projects": map[string]any{},
 		"client":   map[string]any{},
 		"serve":    map[string]any{},
 	}

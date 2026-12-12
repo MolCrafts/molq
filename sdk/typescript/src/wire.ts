@@ -1,8 +1,9 @@
 /** Wire framing only: no default merging, resource mapping or state machine. */
 import type { ErrorData } from "./types.js";
+import { mutations } from "./types.js";
 export type { ErrorData } from "./types.js";
-const mutations = new Set(["clusters.register", "clusters.update", "clusters.remove", "config.set", "config.reload", "presets.set", "jobs.submit", "jobs.cancel", "jobs.requeue", "jobs.cancel_many", "maintenance.prune", "maintenance.prune_submissions", "files.transfer", "files.write", "files.mkdir", "files.remove", "files.rename", "files.touch"]);
-export function isMutation(method: string): boolean { return mutations.has(method); }
+const mutationSet: ReadonlySet<string> = new Set(mutations);
+export function isMutation(method: string): boolean { return mutationSet.has(method); }
 export function invalidInput(message: string): MolqError { return new MolqError({ kind: "INVALID_INPUT", message, outcome: "not_applied", context: {} }); }
 /** Encode strict JSON values; optional undefined object properties are omitted. */
 export function encodeRequest(id: number, method: string, params: Record<string, unknown>): string {

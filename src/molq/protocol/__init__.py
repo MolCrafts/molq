@@ -12,3 +12,9 @@ from typing import Any
 def contract() -> dict[str, Any]:
     """Load the packaged language-independent contract."""
     return json.loads(files(__package__).joinpath("contract.json").read_text())
+
+
+@lru_cache(maxsize=1)
+def mutations() -> frozenset[str]:
+    """Methods whose outcome is unknown when the response is lost."""
+    return frozenset(contract()["mutations"])

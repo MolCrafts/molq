@@ -429,6 +429,51 @@
         }
       ]
     },
+    "GPUWatchdog": {
+      "type": "object",
+      "properties": {
+        "interval_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600
+        },
+        "grace_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400
+        },
+        "idle_below_percent": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "idle_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 604800
+        },
+        "action": {
+          "enum": [
+            "record",
+            "terminate"
+          ]
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "Watchdog": {
+      "type": "object",
+      "properties": {
+        "gpu": {
+          "$ref": "#/$defs/GPUWatchdog"
+        }
+      },
+      "required": [
+        "gpu"
+      ],
+      "additionalProperties": false
+    },
     "Execution": {
       "type": "object",
       "properties": {
@@ -456,6 +501,9 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
+        },
+        "watchdog": {
+          "$ref": "#/$defs/Watchdog"
         }
       },
       "required": [
@@ -630,6 +678,60 @@
       "required": [],
       "additionalProperties": false
     },
+    "Preset": {
+      "type": "object",
+      "properties": {
+        "resources": {
+          "$ref": "#/$defs/Resources"
+        },
+        "scheduling": {
+          "$ref": "#/$defs/SchedulingDefaults"
+        },
+        "env": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "cwd": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "note": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "cluster": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "ProjectBinding": {
+      "type": "object",
+      "properties": {
+        "defaults": {
+          "$ref": "#/$defs/Defaults"
+        },
+        "note": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        }
+      },
+      "required": [
+        "defaults"
+      ],
+      "additionalProperties": false
+    },
     "ErrorData": {
       "type": "object",
       "properties": {
@@ -788,6 +890,30 @@
           ]
         },
         "ended_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "estimated_start_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "partition": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "qos": {
           "type": [
             "string",
             "null"
@@ -1098,6 +1224,15 @@
         },
         "spec": {
           "$ref": "#/$defs/JobSpec"
+        },
+        "presets": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+          },
+          "maxItems": 16,
+          "uniqueItems": true
         }
       },
       "required": [
@@ -1116,6 +1251,15 @@
         },
         "spec": {
           "$ref": "#/$defs/JobSpec"
+        },
+        "presets": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+          },
+          "maxItems": 16,
+          "uniqueItems": true
         },
         "project_root": {
           "type": "string",
@@ -1143,6 +1287,15 @@
         },
         "spec": {
           "$ref": "#/$defs/JobSpec"
+        },
+        "presets": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+          },
+          "maxItems": 16,
+          "uniqueItems": true
         },
         "request_key": {
           "type": "string",
@@ -1482,7 +1635,9 @@
         "stream": {
           "enum": [
             "stdout",
-            "stderr"
+            "stderr",
+            "gpu",
+            "watchdog"
           ]
         },
         "offset": {
@@ -1837,12 +1992,108 @@
           "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
         },
         "value": {
-          "$ref": "#/$defs/Defaults"
+          "$ref": "#/$defs/Preset"
         }
       },
       "required": [
         "key",
         "value"
+      ],
+      "additionalProperties": false
+    },
+    "presets.remove": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        }
+      },
+      "required": [
+        "key"
+      ],
+      "additionalProperties": false
+    },
+    "projects.list": {
+      "type": "object",
+      "properties": {
+        "cluster": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "projects.set": {
+      "type": "object",
+      "properties": {
+        "cluster": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "path": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "defaults": {
+          "$ref": "#/$defs/Defaults"
+        },
+        "note": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        }
+      },
+      "required": [
+        "cluster",
+        "path",
+        "defaults"
+      ],
+      "additionalProperties": false
+    },
+    "projects.remove": {
+      "type": "object",
+      "properties": {
+        "cluster": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "path": {
+          "type": "string",
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "cluster",
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "jobs.queue_wait": {
+      "type": "object",
+      "properties": {
+        "cluster": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "since": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "until": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "cluster"
       ],
       "additionalProperties": false
     },
@@ -1992,5 +2243,30 @@
       "additionalProperties": false
     }
   },
+  "mutations": [
+    "clusters.register",
+    "clusters.update",
+    "clusters.remove",
+    "config.set",
+    "config.reload",
+    "presets.set",
+    "presets.remove",
+    "projects.set",
+    "projects.remove",
+    "jobs.submit",
+    "jobs.cancel",
+    "jobs.requeue",
+    "jobs.cancel_many",
+    "maintenance.prune",
+    "maintenance.prune_submissions",
+    "files.transfer",
+    "files.write",
+    "files.mkdir",
+    "files.remove",
+    "files.rename",
+    "files.touch",
+    "files.chmod",
+    "files.symlink"
+  ],
   "release": "0.9.0"
 }

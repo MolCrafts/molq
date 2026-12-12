@@ -7,6 +7,7 @@ from molq.domain import (
     Accelerator,
     Execution,
     ExecutionUnit,
+    GPUWatchdog,
     JobArray,
     JobSpec,
     Launch,
@@ -15,6 +16,7 @@ from molq.domain import (
     Scheduling,
     Sequence,
     UnitRef,
+    Watchdog,
 )
 from molq.environment import (
     ApptainerEnvironment,
@@ -50,6 +52,8 @@ __all__ = [
     "Parallel",
     "JobArray",
     "JobSpec",
+    "Watchdog",
+    "GPUWatchdog",
     "Environment",
     "ApptainerEnvironment",
     "ApptainerMount",

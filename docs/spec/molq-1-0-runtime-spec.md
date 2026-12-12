@@ -76,9 +76,11 @@ Runtime停止不关闭用户的SSH master，也不终止已被原生 scheduler �
 | 身份 | runtime认证与RequestContext，所有 registry/cache/Scheduler 操作先授权；首发一个OS/HPC身份对应一个runtime实例 |
 | 兼容 | 1.0 之前无独立协议版本号，不提供向后兼容；opaque native IDs为string，时间RFC3339，memory_bytes十进制string |
 | Mutations | 必须request id/结果或outcome unknown；JSON-RPC batch不等于事务，get_many/cancel_many逐项result/error |
-| 核心方法 | clusters list/get/register/update/remove；jobs validate/submit/get/get_many/list/history/cancel/cancel_many/requeue/observe/purge；events subscribe；logs read；config/presets读写；schema/discover |
-| 文件能力 | `files.transfer` 是唯一的文件复制接口，执行调用方参数指定的 rsync。不同 SSH 目标需显式中转。`logs.read` 按范围读取作业 stdout/stderr。`jobs.submit` 和 `jobs.preview` 接受目标端绝对路径 `project_root`，可选 `project_scope` 延续 Path 的访问边界。默认运行目录为 `<project_root>/.molq/jobs/<run_id>`，数组元素各有索引子目录。默认日志和 Shell 原始回执保留在项目内。Slurm/LSF 脚本走 stdin，PBS/Shell 仅临时暂存。观察与读日志没有自动归档或 TTL。 |
+| 核心方法 | clusters list/get/register/update/remove；jobs validate/submit/get/get_many/list/history/queue_wait/cancel/cancel_many/requeue/observe/purge；events subscribe；logs read；config/presets/projects读写；schema/discover |
+| 文件能力 | `files.transfer` 是唯一的文件复制接口，执行调用方参数指定的 rsync。不同 SSH 目标需显式中转。`logs.read` 按范围读取作业 stdout/stderr 以及 GPU watchdog 的 `gpu`/`watchdog` 文件。`jobs.submit` 和 `jobs.preview` 接受目标端绝对路径 `project_root`，可选 `project_scope` 延续 Path 的访问边界。默认运行目录为 `<project_root>/.molq/jobs/<run_id>`，数组元素各有索引子目录。默认日志和 Shell 原始回执保留在项目内。Slurm/LSF 脚本走 stdin，PBS/Shell 仅临时暂存。观察与读日志没有自动归档或 TTL。 |
 
+使用偏好按固定顺序叠加为一次提交的默认值：Cluster defaults < project binding（解析后 project_root 最近的已绑定祖先）< 请求显式列出的 presets（按顺序）< 请求本身字段。resources/scheduling 按字段合并，env 按变量合并，cwd 取最后值。validate/preview 返回规范化 Spec 与 `applied`（project 与 presets）。Preset 可带 `note` 与 `cluster`（存稳定 ID）；未知 preset 或属于其他 Cluster 的 preset 返回 INVALID_INPUT。`jobs.validate` 没有 project_root，只应用 presets。Runtime 不根据排队、负载或历史自动选择或改写 partition/account/preset。
+`jobs.queue_wait` 按需从原生 accounting 与 live queue 派生当前目标用户作业的等待证据，按原生 partition/account/qos 分组：已开始数与 median/p90/max 等待秒数、当前 pending 数与最长等待、调度器最早开始预测。结果不缓存、不持久化，是调用方决策的证据。JobSnapshot 带原生 partition/account/qos；排队作业的调度器开始预测放在 `estimated_start_at`，`started_at` 保持 null。
 `jobs.validate` 只验证 schema 内部一致性及所选 Scheduler 能否准确表示，可返回规范化 Spec 和诊断；`jobs.preview` 如提供，必须使用同一 Scheduler renderer。校验不探测资源、队列、权限或 MPI/MPS 环境，也不保证原生调度器会接受。提交时重新校验并捕获配置 revision。
 
 Slurm 通过 `sbatch` 的 stdin 提交批处理脚本。作业目录在提交前创建，`--chdir`、`--output` 和 `--error` 通过命令行指向该目录及其日志文件，优先于提交环境中的 `SBATCH_*` 设置。
@@ -166,7 +168,7 @@ execution:
 首发最小语义建议：sequence首个失败后不启动后续；parallel等待已启动分支结束，按plan稳定次序合成失败退出码，全部成功才继续后续sequence。不新增自动retry、任意condition语言、跨allocation依赖执行器或后台execution controller。
 unit id唯一；plan所有引用存在、每个unit恰好出现一次、树深度/unit数有界；没有重复运行同一unit的隐式loop。资源使用/placement须符合allocation预算与Scheduler约束，不能silentoversubscribe；Scheduler无法精确表示的组合报错。
 MPI launch由所选Scheduler及明确launcher绑定渲染，不以试mpirun/srun决定机制。普通direct执行使用生成的allocation内脚本；特殊launcher与native step语义都在Scheduler。渲染复用runtime内部ExecutionPlan模块，不能在client再造plan interpreter。
-生成的wrapper/script随allocation运行、记录必要exit证据，不是一个新的molq服务或durable workflow engine。HPC JobState 仍由原生 scheduler/accounting 确认，不以某个unit的client-side状态直接推断allocation终态。
+生成的wrapper/script随allocation运行、记录必要exit证据，不是一个新的molq服务或durable workflow engine。可选 `execution.watchdog.gpu` 在同一脚本内、首节点上随 plan 采样 GPU 利用率，将样本与判定写入运行目录的 `gpu`/`watchdog`（经 `logs.read` 读取）；采样失败 fail-open，`terminate` 只向脚本进程组发 TERM，不重试、不重提交，终态仍以原生调度器为准。多节点（Slurm 须显式 `nodes: 1`）在校验时拒绝；`terminate` 须申请 `gpu` accelerator，MPS 下拒绝。HPC JobState 仍由原生 scheduler/accounting 确认，不以某个unit的client-side状态直接推断allocation终态。
 公共Job schema没有extra_directives、raw dependency、opaque native submit options/flags 等后门。Scheduler内部配置只管实现绑定与映射，不把native syntax暴露为任务公共字段。
 用户可提供普通payload shell/script及任意合法env；它们描述运行程序，不作为用户手写原生调度脚本的标准接口。常见MPI/多程序场景被迫写sbatch/srun脚本时，应补schema与Scheduler；不会以“写shell即可”宣称正式支持。
 
@@ -221,7 +223,7 @@ cache key包括授权scope/Cluster/identity/window/filter，runtimeinstance重�
 | 数据 | 范围/恢复 |
 |---|---|
 | Cluster 目的地定义/defaults/必要渲染配置与 target paths | 必须 durable，由 Runtime registry 持有；不含观察/通知策略 |
-| Runtime settings/resource presets | 可 durable，固定 schema/namespace；client cadence/通知配置不属于 Cluster registry |
+| Runtime settings/resource presets/project bindings | 可 durable，固定 schema/namespace；client cadence/通知配置不属于 Cluster registry |
 | allocation使用统计 | 默认不纳入核心；有明确需求再opt-in独立范围，不含JobRef列表/状态 |
 | HPC JobState、accounting镜像、transition/retry lineage | 不默认durable |
 | queue/snapshots/health/freshness/baseline/events/cursors | 有界runtime内存，可丢弃，向原生调度器重查/resync |
@@ -229,9 +231,9 @@ cache key包括授权scope/Cluster/identity/window/filter，runtimeinstance重�
 | target scripts/logs/artifacts | 文件保留，静态manifest必要描述，无完整JobState/timeline镜像 |
 | Shell launch/process identity/exitreceipt | ShellScheduler 使用的 target 原始执行证据，不复制为通用JobStore |
 
-SQLite 保存 schema_meta、clusters 和 submission_operations。settings/presets 在 ~/.molcrafts/molq/config.json 或显式 YAML 里。没有 jobs、status_transitions、event、lease、retry 表，也不因旧 jobs.db 保留镜像。
+SQLite 保存 schema_meta、clusters 和 submission_operations。settings/presets/projects 在 ~/.molcrafts/molq/config.json 或显式 YAML 里。没有 jobs、status_transitions、event、lease、retry 表，也不因旧 jobs.db 保留镜像。
 Clients/Observer 不打开 Runtime DB。一个 registry 正常只由一个 active Runtime 服务；SQLite 短事务（如 BEGIN IMMEDIATE）、entity expected_revision 与有限 STATE_BUSY 返回保护 registry 写入，并防护意外、短暂的重叠访问，不构成多 Runtime 共享 registry 的服务保证。重叠实例的 cache/events/cursors 各自独立，不承诺 global revision 同步、跨 Runtime cache invalidation 或 event synchronization，也不建设分布式协调。需要共享这些状态的 clients 连接同一 endpoint；不同机器不共享 NFS 数据库。不在 DB 事务中执行 SSH/原生调度操作。
-JSON/YAML 是 settings/presets 的持久事实来源，经 serve 进程的 RPC 管理。从 schema 2 升级时一次性导入散落的提交凭证。WAL 需要本地磁盘。[SQLite WAL限制](https://sqlite.org/wal.html)
+JSON/YAML 是 settings/presets/projects 的持久事实来源，经 serve 进程的 RPC 管理。从 schema 2 升级时一次性导入散落的提交凭证。WAL 需要本地磁盘。[SQLite WAL限制](https://sqlite.org/wal.html)
 ShellScheduler 没有外部 accounting，必须有target原子launch/exitreceipt与process-startidentity，PID不可当稳定JobID；缺证据返回无法确认。receipt保留窗口可发现，active证据不能清理；不新建每Jobmonitor或target常驻agent。
 
 ### 9. Scheduler / Transport合同与资源映射（原则 28–32、45–47）

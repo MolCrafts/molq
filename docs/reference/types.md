@@ -13,4 +13,4 @@ task budgets are explicit. See [submit jobs](../jobs.md) for complete examples.
 ::: molq.domain
     options:
       show_root_heading: false
-      members: [JobSpec, Resources, Accelerator, Scheduling, Execution, ExecutionUnit, Launch, UnitRef, Sequence, Parallel]
+      members: [JobSpec, Resources, Accelerator, Scheduling, Execution, ExecutionUnit, Launch, UnitRef, Sequence, Parallel, Watchdog, GPUWatchdog]

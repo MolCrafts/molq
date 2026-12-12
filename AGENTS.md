@@ -12,7 +12,7 @@ Scheduler is the implementation abstraction. SlurmScheduler/PBSScheduler/LSFSche
 
 No capability inventory, probing, feature negotiation or fallback. Validation proves schema validity and exact representation only; real scheduling resources and permissions remain native decisions.
 
-The serve host uses one SQLite registry for `schema_meta`, `clusters` and `submission_operations`. The upgrade from schema 2 imports legacy key evidence once and reserves those keys. Settings and presets use the JSON or YAML config, default `~/.molcrafts/molq/config.json`. No mirrored Job state/history, event, lease or retry tables. Native scheduler/accounting and original Shell receipts are task truth. New submissions receive an explicit target project root and store default logs and Shell receipts beneath `<project_root>/.molq/jobs`. The project owner controls their lifetime. Observation and log reads never copy or delete job files. Explicit legacy maintenance only removes proven duplicates on the serve host and verified imported sidecars. Clients never open the registry. Do not read `MOLQ_*` environment variables.
+The serve host uses one SQLite registry for `schema_meta`, `clusters` and `submission_operations`. The upgrade from schema 2 imports legacy key evidence once and reserves those keys. Settings, presets and project bindings use the JSON or YAML config, default `~/.molcrafts/molq/config.json`. No mirrored Job state/history, event, lease or retry tables. Native scheduler/accounting and original Shell receipts are task truth. New submissions receive an explicit target project root and store default logs and Shell receipts beneath `<project_root>/.molq/jobs`. The project owner controls their lifetime. Observation and log reads never copy or delete job files. Explicit legacy maintenance only removes proven duplicates on the serve host and verified imported sidecars. Clients never open the registry. Do not read `MOLQ_*` environment variables.
 
 Cluster stores destination semantics only: ID/name, Scheduler/Transport binding, SSH alias, defaults and necessary site launcher/dialect configuration. No cadence or notification policies. One registry normally has one active serve process; temporary stdio is the no-service mode. Independent instances do not share cache/events/cursors.
 
@@ -28,22 +28,18 @@ Job is one allocation, with independent Resources/Scheduling/Execution. Executio
 
 Python request values are frozen dataclasses. Molq/Cluster/Job/JobCollection are RPC-only OOP handles. Before 1.0, the protocol has no independent version and no backward compatibility. RPC uses JSON-RPC 2.0 with named params, 1 MiB frames, 128-request batches and structured errors. CLI output is JSON with stable exit semantics. On a terminal, `cluster list` and `job list` print a table; `--json` or a pipe keeps the JSON object. `--help` is text. A transport failure keeps its own kind and diagnostic.
 
-Edit tools/build_contract.py for schemas and src/molq/client/objects.py and src/molq/client/jobs.py for the Python projection. Regenerate protocol/contract.json, protocol/types.py, the async projection and TypeScript types; do not edit generated files directly. The TypeScript build compiles the SDK only.
+Edit tools/build_contract.py for schemas and the mutation list, and src/molq/client/objects.py, jobs.py and preferences.py for the Python projection. Every client reads which methods are mutations from the contract; do not keep a separate list. Regenerate protocol/contract.json, protocol/types.py, the async projection and TypeScript types; do not edit generated files directly. The TypeScript build compiles the SDK only.
 
 ## Required checks
 
-    uv sync --extra dev
     uv run python tools/build_contract.py
     uv run python tools/generate_clients.py
-    npm --prefix sdk/typescript ci
-    npm --prefix sdk/typescript test
-    uv run python tools/check_generated.py
-    uv run ruff check src tests
-    uv run ruff format --check src tests
-    uv run ty check src/
-    CGO_ENABLED=0 go test ./...
-    uv run pytest --cov=molq --cov-report=xml
-    uv run python -m build
+    tools/ci.sh lint docs go race package python typescript
+
+tools/ci.sh is the one definition of the checks. CI and the git hooks call its
+tasks (lint before commit, every task before push), and
+tests/v09/test_ci_parity.py fails if a CI step bypasses it or the hooks skip a
+task. Change a check there, never in the workflow or hook config alone.
 
 Go tests cover the serve process, including scheduler fixtures and local Shell execution. Python tests in tests/v09 cover the client. Use real SQLite and temporary files. Do not claim fixture tests prove live HPC resources. Windows checks cover the remote control plane; POSIX/Bash local execution runs on Linux/macOS. The wheel build compiles the current platform binary into the package.
 

@@ -123,7 +123,7 @@ func (l *LSF) QueryMany(ctx context.Context, ids []string, _ string) (map[string
 	if len(ids) == 0 {
 		return map[string]Job{}, nil
 	}
-	argv := []string{"bjobs", "-a", "-json", "-o", "jobid stat submit_time exec_cwd output_file error_file job_name job_description exit_code"}
+	argv := []string{"bjobs", "-a", "-json", "-o", "jobid stat submit_time exec_cwd output_file error_file job_name job_description exit_code queue proj_name"}
 	text, err := l.native(ctx, append(argv, ids...), false, nil, false)
 	if err != nil {
 		return nil, err
@@ -132,7 +132,7 @@ func (l *LSF) QueryMany(ctx context.Context, ids []string, _ string) (map[string
 }
 
 func (l *LSF) List(ctx context.Context, _ string) ([]Job, error) {
-	text, err := l.native(ctx, []string{"bjobs", "-json", "-o", "jobid stat submit_time exec_cwd output_file error_file job_name job_description exit_code"}, false, nil, false)
+	text, err := l.native(ctx, []string{"bjobs", "-json", "-o", "jobid stat submit_time exec_cwd output_file error_file job_name job_description exit_code queue proj_name"}, false, nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -217,7 +217,8 @@ func parseLSF(text string) (map[string]Job, error) {
 			NativeID: identity, Incarnation: incarnation, State: state, Source: "accounting", RawState: raw,
 			ExitCode: code, Workdir: strPtr(workdir), Name: strPtr(stringField(row["JOB_NAME"])),
 			StdoutPath: blankNil(output), StderrPath: blankNil(errFile),
-			Comment: blankNil(stringField(row["JOB_DESCRIPTION"])),
+			Comment:   blankNil(stringField(row["JOB_DESCRIPTION"])),
+			Partition: blankNil(stringField(row["QUEUE"])), Account: blankNil(stringField(row["PROJ_NAME"])),
 		}
 	}
 	return jobs, nil

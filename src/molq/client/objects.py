@@ -12,6 +12,7 @@ from typing import Any
 
 from molq.client.jobs import Job, JobCollection
 from molq.client.path import Path as TargetPath
+from molq.client.preferences import Presets, Projects
 from molq.client.wire import Wire
 from molq.domain import JobSpec, Value
 from molq.errors import MolqError
@@ -172,6 +173,7 @@ class Molq:
             registry_id=registry_id,
         )
         self.clusters = ClusterRegistry(self)
+        self.presets = Presets(self)
 
     def __enter__(self) -> Molq:
         try:
@@ -308,6 +310,7 @@ class Cluster:
     ):
         self.molq, self.name = molq, name
         self._project_root = project_root
+        self.projects = Projects(molq, name)
 
     def _target_project(
         self, project_root: TargetPath | Path | str | None
@@ -449,6 +452,7 @@ class Cluster:
         *,
         project_root: TargetPath | Path | str | None = None,
         request_key: str | None = None,
+        presets: builtins.list[str] | None = None,
     ) -> Job | JobCollection:
         """Submit one allocation or a native array.
 
@@ -458,6 +462,8 @@ class Cluster:
                 when this handle was created.
             request_key (str | None): Optional durable key. Repeating the same
                 request reconciles the prior submission without resending it.
+            presets (list[str] | None): Saved presets to apply in order, under
+                the fields given in ``spec``.
 
         Returns:
             Job | JobCollection: One allocation or the accepted array elements.
@@ -481,6 +487,7 @@ class Cluster:
             cluster=self.name,
             spec=wire_spec,
             request_key=request_key,
+            presets=presets,
             **self._target_project(project),
         )
         if "refs" in result:
@@ -527,11 +534,15 @@ class Cluster:
             timeout_seconds=timeout,
         )
 
-    def validate(self, spec: JobSpec) -> dict:
+    def validate(
+        self, spec: JobSpec, *, presets: builtins.list[str] | None = None
+    ) -> dict:
         """Validate schema and exact native representation through the runtime.
 
         Args:
             spec (JobSpec): Allocation specification to validate.
+            presets (list[str] | None): Saved presets to apply in order. Project
+                bindings need a project root, so only preview and submit apply them.
 
         Returns:
             dict: Runtime validation result; it does not prove resource availability
@@ -541,19 +552,27 @@ class Cluster:
             MolqError: The specification is invalid, cannot be represented, or the
                 RPC fails.
         """
-        return self.molq.rpc("jobs.validate", cluster=self.name, spec=_job_spec(spec))
+        return self.molq.rpc(
+            "jobs.validate", cluster=self.name, spec=_job_spec(spec), presets=presets
+        )
 
     def preview(
-        self, spec: JobSpec, *, project_root: TargetPath | Path | str | None = None
+        self,
+        spec: JobSpec,
+        *,
+        project_root: TargetPath | Path | str | None = None,
+        presets: builtins.list[str] | None = None,
     ) -> dict:
         """Preview an allocation using the scheduler's submission renderer.
 
         Args:
             spec (JobSpec): Allocation specification to render.
             project_root: Existing target directory or the bound project.
+            presets (list[str] | None): Saved presets to apply in order.
 
         Returns:
-            dict: Runtime-rendered submission content without a native submission.
+            dict: Runtime-rendered submission content without a native submission,
+                with ``applied`` naming the project binding and presets used.
 
         Raises:
             MolqError: The specification is invalid, cannot be represented, or the
@@ -567,6 +586,7 @@ class Cluster:
             "jobs.preview",
             cluster=self.name,
             spec=wire_spec,
+            presets=presets,
             **self._target_project(project),
         )
 
@@ -639,6 +659,27 @@ class Cluster:
             states=states,
             name=name,
             limit=limit,
+        )
+
+    def queue_wait(self, *, since: str | None = None, until: str | None = None) -> dict:
+        """Summarize the target user's queue waits by partition, account and QoS.
+
+        Args:
+            since (str | None): Inclusive RFC3339 start-time lower bound, defaulting
+                to until minus 24 hours.
+            until (str | None): Exclusive RFC3339 upper bound, defaulting to now.
+
+        Returns:
+            dict: ``groups`` with started counts, wait-second statistics, pending
+                counts and the scheduler's earliest start forecast, plus coverage.
+                It is evidence for the caller's choice; molq changes nothing.
+
+        Raises:
+            MolqError: The window is invalid, both accounting and queue are
+                unavailable, or the RPC fails.
+        """
+        return self.molq.rpc(
+            "jobs.queue_wait", cluster=self.name, since=since, until=until
         )
 
     def observe(

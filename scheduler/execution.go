@@ -113,7 +113,7 @@ func RenderExecution(spec map[string]any, launch func(map[string]any, string) (s
 	if err != nil {
 		return "", err
 	}
-	lines = append(lines, root, `exit "$?"`)
+	lines = append(lines, watchdogRun(execution, root)...)
 	return strings.Join(lines, "\n") + "\n", nil
 }
 

@@ -84,7 +84,7 @@ submitted allocation. Save `job.ref` to return later. Results are dictionaries;
 request values are frozen dataclasses. All durations are seconds. SDK calls are silent; serialize returned values with
 `json.dumps(...)` for machine-readable stdout.
 
-A destination also exposes `submit(spec, project_root=...)`, `validate(spec)`, and `preview(spec, project_root=...)`;
+A destination also exposes `submit(spec, project_root=..., presets=...)`, `validate(spec, presets=...)`, and `preview(spec, project_root=..., presets=...)`;
 all three require a `JobSpec`. `transfer(source_path, destination,
 destination_path, *options)` copies a path to another destination handle with
 one rsync run. Close the destination when finished. For file I/O on a cluster,
@@ -105,6 +105,36 @@ try:
     print(json.dumps(mq.clusters.list(), ensure_ascii=False))
 finally:
     mq.close()
+```
+
+### Usage preferences
+
+`mq.presets` stores named request fragments; `cluster.projects` binds defaults
+such as the account to a target project directory. Submissions name presets
+explicitly, and `cluster.queue_wait()` returns the wait evidence for choosing
+between them. See [preferences](configuration.md#preferences).
+
+```python
+import json
+
+from molq import JobSpec, Molq, Scheduling
+
+with Molq(config="./config.json") as mq:
+    hpc = mq.cluster("hpc")
+    mq.presets.set(
+        "lammps-gpu",
+        scheduling=Scheduling(partition="gpu"),
+        note="KOKKOS build is 3x faster on one A100",
+        cluster="hpc",
+    )
+    hpc.projects.set("/home/me/proj", scheduling=Scheduling(account="chem-2026"))
+    preview = hpc.preview(
+        JobSpec.argv(["lmp", "-in", "in.lmp"]),
+        project_root="/home/me/proj",
+        presets=["lammps-gpu"],
+    )
+    print(json.dumps(preview["applied"]))
+    print(json.dumps(hpc.queue_wait(since="2026-12-01T00:00:00Z")["groups"]))
 ```
 
 Pass `endpoint`, `token`, `registry`, or `config` to `submit`, `asubmit`, or the

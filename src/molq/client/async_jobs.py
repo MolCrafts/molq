@@ -92,7 +92,8 @@ class AsyncJob:
         """Read a finite target log chunk through the runtime.
 
         Args:
-            stream (str): "stdout" or "stderr".
+            stream (str): "stdout", "stderr", or a GPU watchdog file:
+                "gpu" (samples) or "watchdog" (verdict).
             offset (int): Nonnegative byte offset in the selected log.
             limit (int): Maximum bytes to read, up to 262144.
 

@@ -2,7 +2,7 @@
   "name": "@molcrafts/molq",
   "version": "0.9.0",
   "description": "Peer molq RPC client for Node.js and browsers",
-  "license": "MIT",
+  "license": "BSD-3-Clause",
   "type": "module",
   "exports": {
     ".": {
