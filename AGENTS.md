@@ -38,8 +38,8 @@ Edit tools/build_contract.py for schemas and the mutation list, and src/molq/cli
     npm --prefix sdk/typescript ci
     npm --prefix sdk/typescript test
     uv run python tools/check_generated.py
-    uv run ruff check src tests
-    uv run ruff format --check src tests
+    uv run ruff check src tests tools examples
+    uv run ruff format --check src tests tools examples
     uv run ty check src/
     CGO_ENABLED=0 go test ./...
     uv run pytest --cov=molq --cov-report=xml

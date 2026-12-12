@@ -222,9 +222,7 @@ note = {"type": "string", "minLength": 1, "maxLength": 2048}
 defs["Preset"] = obj(
     {**defs["Defaults"]["properties"], "note": note, "cluster": string}
 )
-defs["ProjectBinding"] = obj(
-    {"defaults": ref("Defaults"), "note": note}, ["defaults"]
-)
+defs["ProjectBinding"] = obj({"defaults": ref("Defaults"), "note": note}, ["defaults"])
 
 defs.update(
     {
@@ -599,9 +597,7 @@ params = {
         },
         ["cluster", "path", "defaults"],
     ),
-    "projects.remove": obj(
-        {"cluster": string, "path": file_path}, ["cluster", "path"]
-    ),
+    "projects.remove": obj({"cluster": string, "path": file_path}, ["cluster", "path"]),
     "jobs.queue_wait": obj(
         {"cluster": string, "since": string, "until": string}, ["cluster"]
     ),
