@@ -33,3 +33,16 @@ func TestEmbeddedContractMatchesSource(t *testing.T) {
 		t.Fatal("expected schema rejection")
 	}
 }
+
+func TestMutationsComeFromTheContract(t *testing.T) {
+	for _, method := range []string{"jobs.submit", "files.chmod", "files.symlink", "projects.set"} {
+		if !Current().IsMutation(method) {
+			t.Errorf("%s should be a mutation", method)
+		}
+	}
+	for _, method := range []string{"jobs.get", "projects.list", "jobs.queue_wait", "no.such"} {
+		if Current().IsMutation(method) {
+			t.Errorf("%s should not be a mutation", method)
+		}
+	}
+}

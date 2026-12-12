@@ -22,13 +22,14 @@ scheduler resources.
 | Connection | `molq.hello`, `schema.discover` |
 | Clusters | `clusters.list`, `get`, `register`, `update`, `remove` |
 | Submission | `jobs.validate`, `preview`, `submit` |
-| State | `jobs.get`, `get_many`, `list`, `history`, `observe` |
+| State | `jobs.get`, `get_many`, `list`, `history`, `queue_wait`, `observe` |
 | Native job control | `jobs.cancel`, `cancel_many`, `requeue` |
 | Legacy maintenance | `maintenance.inspect`, `maintenance.prune`, `maintenance.prune_submissions` |
 | Events | `events.subscribe` |
 | Files | `logs.read`, `files.transfer`, `stat`, `list`, `read`, `write`, `mkdir`, `remove`, `rename`, `touch` |
 | Settings | `config.get`, `set`, `reload` |
-| Presets | `presets.list`, `get`, `set` |
+| Presets | `presets.list`, `get`, `set`, `remove` |
+| Project bindings | `projects.list`, `set`, `remove` |
 
 Names in a row share the first method's prefix. Subscriptions passively deliver
 already observed events; they do not sample the scheduler.

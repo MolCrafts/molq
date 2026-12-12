@@ -42,6 +42,14 @@ Jobs:
   molq job cancel --ref JSON
   molq job logs --ref JSON
   molq job wait --ref JSON
+  molq job queue-wait CLUSTER [--since TIME] [--until TIME]
+
+Preferences:
+  molq preset list | get NAME | set NAME --value JSON | remove NAME
+  molq project list [CLUSTER]
+  molq project set CLUSTER PATH --account ACCOUNT [--note TEXT]
+  molq project remove CLUSTER PATH
+  Add --preset NAME to job submit or preview; repeat it to stack presets.
 
 Files:
   molq transfer [--transfer-deadline SECONDS] [RSYNC_OPTION...] SRC... DEST
@@ -94,9 +102,9 @@ var commandHelp = map[string]string{
   --definition is a cluster object, or @file. update and remove require the
   revision you last read. On a terminal, list prints a table; --json prints
   the JSON object.`,
-	"job": `molq job submit CLUSTER --project-root PATH -- ARGV
-  molq job submit CLUSTER --project-root PATH --spec JSON [--request-key KEY]
-  molq job preview CLUSTER --project-root PATH [--spec JSON | -- ARGV]
+	"job": `molq job submit CLUSTER --project-root PATH [--preset NAME]... -- ARGV
+  molq job submit CLUSTER --project-root PATH [--preset NAME]... --spec JSON [--request-key KEY]
+  molq job preview CLUSTER --project-root PATH [--preset NAME]... [--spec JSON | -- ARGV]
   molq job list CLUSTER [--project-root PATH] [--state STATE] [--name NAME]
   molq job status --ref JSON [--consistency live|bounded|cached]
   molq job history CLUSTER [--since TIME] [--until TIME] [--state STATE] [--name NAME] [--limit N]
@@ -106,6 +114,7 @@ var commandHelp = map[string]string{
   molq job requeue --ref JSON
   molq job logs --ref JSON [--stream stdout|stderr] [--offset N] [--limit N]
   molq job wait --ref JSON [--timeout SECONDS] [--interval SECONDS]
+  molq job queue-wait CLUSTER [--since TIME] [--until TIME]
 
   CLUSTER is a name or id. list shows jobs the scheduler currently knows.
   --state may be repeated. On a terminal, list prints a table; --json prints
@@ -118,7 +127,31 @@ var commandHelp = map[string]string{
   History times are RFC3339 with a timezone. --refs cannot be combined with
   range filters. wait polls until the job is confirmed finished or the timeout
   expires; the job keeps running if this command stops. cancel asks the
-  scheduler to cancel. An accepted result is not proof the job has stopped.`,
+  scheduler to cancel. An accepted result is not proof the job has stopped.
+  --preset applies a saved preset; see molq preset --help. preview prints the
+  merged spec and an applied object naming the project binding and presets.
+  queue-wait groups your own jobs by native partition, account and QoS and
+  reports how long they waited (default window: the last 24 hours) plus what
+  is pending now. It reports evidence only; molq never changes a request.`,
+	"preset": `molq preset list
+  molq preset get NAME
+  molq preset set NAME --value JSON
+  molq preset remove NAME
+
+  A preset is a named request fragment, such as the resources a program needs
+  on GPU nodes. --value is a JSON object, @file or @-: resources, scheduling,
+  env and cwd as in cluster defaults, plus an optional "note" explaining the
+  choice and an optional "cluster" that limits the preset to one destination.
+  Apply presets with job submit/preview --preset NAME. Later presets override
+  earlier ones; fields given in the request override all presets.`,
+	"project": `molq project list [CLUSTER]
+  molq project set CLUSTER PATH [--account A] [--partition P] [--qos Q] [--defaults JSON] [--note TEXT]
+  molq project remove CLUSTER PATH
+
+  A project binding applies defaults, usually the account to charge, to every
+  submission on CLUSTER whose --project-root is PATH or lies under it. PATH is
+  the absolute target path; the nearest bound ancestor wins. Order of
+  precedence: cluster defaults, project binding, presets, then the request.`,
 	"transfer": `molq transfer [--transfer-deadline SECONDS] [RSYNC_OPTION...] SRC... DEST
 
   rsync syntax. SRC and DEST are CLUSTER:PATH or a local PATH, the way rsync

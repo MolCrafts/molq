@@ -103,10 +103,10 @@ execution plan, supply a full `JobSpec` object. Request fields use snake_case.
 
 | Object | Operations |
 |---|---|
-| Destination | Decorate a function; `submit`, `validate`, `preview`, `list`, `history`, `observe`, `definition`, `update`, `remove`, `close` |
+| Destination | Decorate a function; `submit`, `validate`, `preview` (each takes `presets`), `list`, `history`, `queueWait`, `observe`, `definition`, `update`, `remove`, `close`; `projects.list`, `set`, `remove` |
 | `Job` | `status`, `wait`, `logs`, `cancel`, `requeue` |
 | `JobCollection` | `status`, `observe`, `wait`, `cancel` |
-| `Molq` | Registry, saved references, batches, direct RPC and connection lifetime |
+| `Molq` | Registry, `presets.list`, `get`, `set`, `remove`, saved references, batches, direct RPC and connection lifetime |
 
 All durations, including wait, RPC timeout and status `maxAge`, are **seconds**. Save
 `job.ref` to return later. Array submissions return a `JobCollection` with

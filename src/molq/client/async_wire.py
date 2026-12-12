@@ -19,6 +19,7 @@ from molq.client.codec import (
     validate_hello,
 )
 from molq.errors import MolqError
+from molq.protocol import mutations
 
 
 class AsyncWire:
@@ -74,26 +75,7 @@ class AsyncWire:
     async def _request(self, method: str, params: dict) -> Any:
         self.sequence += 1
         data = encode_request(method, params, self.sequence)
-        mutation = method in {
-            "clusters.register",
-            "clusters.update",
-            "clusters.remove",
-            "config.set",
-            "config.reload",
-            "presets.set",
-            "jobs.submit",
-            "jobs.cancel",
-            "jobs.requeue",
-            "jobs.cancel_many",
-            "maintenance.prune",
-            "maintenance.prune_submissions",
-            "files.transfer",
-            "files.write",
-            "files.mkdir",
-            "files.remove",
-            "files.rename",
-            "files.touch",
-        }
+        mutation = method in mutations()
         try:
             async with asyncio.timeout(self.timeout):
                 if self.endpoint:

@@ -82,3 +82,23 @@ test('HTTP peer shares Runtime semantics and structured authentication errors', 
     await rm(temp,{recursive:true,force:true});
   }
 });
+
+test('Preference handles map onto their RPC params', async()=>{
+  const {realpath} = await import('node:fs/promises');
+  const temp=await mkdtemp(join(tmpdir(),'molq-ts-prefs-'));
+  const python=process.env.MOLQ_TEST_PYTHON || resolve('../../.venv/bin/python');
+  const mq=new Molq(new StdioWire([python,'-m','molq','serve','--stdio','--registry',join(temp,'registry.db'),'--config',join(temp,'config.json')]));
+  try{
+    const project=await realpath(temp);
+    const hpc=await mq.clusters.register({name:'hpc',scheduler:'slurm'});
+    await mq.presets.set('gpu',{scheduling:{partition:'gpu'},note:'faster'});
+    assert.deepEqual(await mq.presets.get('gpu'),{scheduling:{partition:'gpu'},note:'faster'});
+    assert.equal(await mq.presets.get('missing'),null);
+    await hpc.projects.set(project,{scheduling:{account:'chem'}},'grant');
+    assert.equal((await hpc.projects.list()).length,1);
+    assert.deepEqual((await hpc.validate(JobSpec.argv(['true']),['gpu'])).applied.presets,['gpu']);
+    assert.deepEqual((await hpc.preview(JobSpec.argv(['true']),project,['gpu'])).applied,{project,presets:['gpu']});
+    assert.equal((await mq.presets.remove('gpu')).removed,true);
+    assert.equal((await hpc.projects.remove(project)).removed,true);
+  }finally{await mq.close();await rm(temp,{recursive:true,force:true});}
+});

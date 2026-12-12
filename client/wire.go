@@ -147,7 +147,7 @@ func (c *Wire) request(ctx context.Context, method string, params map[string]any
 	if err != nil || len(payload) > maxFrame {
 		return nil, protocol.Fail("INVALID_INPUT", "Invalid or oversized RPC frame", nil)
 	}
-	mutation := isMutation(method)
+	mutation := protocol.Current().IsMutation(method)
 	var frame []byte
 	if c.options.Endpoint != "" {
 		request, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.options.Endpoint, "/")+"/rpc", bytes.NewReader(payload))
@@ -261,15 +261,6 @@ func connectionError(mutation bool) error {
 		return protocol.FailOutcome("OUTCOME_UNKNOWN", "RPC connection failed", "unknown", nil)
 	}
 	return protocol.Fail("RUNTIME_UNAVAILABLE", "RPC connection failed", nil)
-}
-
-func isMutation(method string) bool {
-	switch method {
-	case "clusters.register", "clusters.update", "clusters.remove", "config.set", "config.reload", "presets.set", "jobs.submit", "jobs.cancel", "jobs.requeue", "jobs.cancel_many", "maintenance.prune", "maintenance.prune_submissions", "files.transfer", "files.write", "files.mkdir", "files.remove", "files.rename", "files.touch":
-		return true
-	default:
-		return false
-	}
 }
 
 func (c *Wire) abort() {

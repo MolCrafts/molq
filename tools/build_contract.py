@@ -218,6 +218,14 @@ defs["SchedulingDefaults"] = obj(
     }
 )
 
+note = {"type": "string", "minLength": 1, "maxLength": 2048}
+defs["Preset"] = obj(
+    {**defs["Defaults"]["properties"], "note": note, "cluster": string}
+)
+defs["ProjectBinding"] = obj(
+    {"defaults": ref("Defaults"), "note": note}, ["defaults"]
+)
+
 defs.update(
     {
         "ErrorData": obj(
@@ -292,6 +300,10 @@ defs.update(
                         "submitted_at",
                         "started_at",
                         "ended_at",
+                        "estimated_start_at",
+                        "partition",
+                        "account",
+                        "qos",
                     )
                 },
                 "error": ref("ErrorData"),
@@ -379,6 +391,12 @@ query = {
     "consistency": consistency,
     "max_age": {"type": "number", "minimum": 0, "maximum": 86400},
 }
+preset_names = {
+    "type": "array",
+    "items": identifier,
+    "maxItems": 16,
+    "uniqueItems": True,
+}
 params = {
     "molq.hello": obj({}),
     "schema.discover": obj({}),
@@ -398,12 +416,14 @@ params = {
         ["cluster", "expected_revision"],
     ),
     "jobs.validate": obj(
-        {"cluster": string, "spec": ref("JobSpec")}, ["cluster", "spec"]
+        {"cluster": string, "spec": ref("JobSpec"), "presets": preset_names},
+        ["cluster", "spec"],
     ),
     "jobs.preview": obj(
         {
             "cluster": string,
             "spec": ref("JobSpec"),
+            "presets": preset_names,
             "project_root": file_path,
             "project_scope": file_path,
         },
@@ -413,6 +433,7 @@ params = {
         {
             "cluster": string,
             "spec": ref("JobSpec"),
+            "presets": preset_names,
             "request_key": identifier,
             "project_root": file_path,
             "project_scope": file_path,
@@ -566,7 +587,24 @@ params = {
     "config.set": obj({"key": identifier, "value": {}}, ["key", "value"]),
     "presets.list": obj({}),
     "presets.get": obj({"key": identifier}, ["key"]),
-    "presets.set": obj({"key": identifier, "value": ref("Defaults")}, ["key", "value"]),
+    "presets.set": obj({"key": identifier, "value": ref("Preset")}, ["key", "value"]),
+    "presets.remove": obj({"key": identifier}, ["key"]),
+    "projects.list": obj({"cluster": string}),
+    "projects.set": obj(
+        {
+            "cluster": string,
+            "path": file_path,
+            "defaults": ref("Defaults"),
+            "note": note,
+        },
+        ["cluster", "path", "defaults"],
+    ),
+    "projects.remove": obj(
+        {"cluster": string, "path": file_path}, ["cluster", "path"]
+    ),
+    "jobs.queue_wait": obj(
+        {"cluster": string, "since": string, "until": string}, ["cluster"]
+    ),
     "events.subscribe": obj({"cursor": string}),
 }
 # Generic target I/O: no workspace vocabulary or scheduler initialization.
@@ -617,11 +655,43 @@ params["files.transfer"]["properties"]["timeout_seconds"] = {
 }
 defs["FileLocation"]["properties"]["root"] = file_path
 
+# Methods that may change state. A connection failure after dispatch leaves
+# their outcome unknown, and they are never sent as JSON-RPC notifications.
+mutations = [
+    "clusters.register",
+    "clusters.update",
+    "clusters.remove",
+    "config.set",
+    "config.reload",
+    "presets.set",
+    "presets.remove",
+    "projects.set",
+    "projects.remove",
+    "jobs.submit",
+    "jobs.cancel",
+    "jobs.requeue",
+    "jobs.cancel_many",
+    "maintenance.prune",
+    "maintenance.prune_submissions",
+    "files.transfer",
+    "files.write",
+    "files.mkdir",
+    "files.remove",
+    "files.rename",
+    "files.touch",
+    "files.chmod",
+    "files.symlink",
+]
+unknown = set(mutations) - set(params)
+if unknown:
+    raise SystemExit(f"Mutations name unknown methods: {sorted(unknown)}")
+
 contract = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$id": "https://molcrafts.org/molq/protocol",
     "$defs": defs,
     "methods": params,
+    "mutations": mutations,
     "release": "0.9.0",
 }
 text = json.dumps(contract, indent=2) + "\n"

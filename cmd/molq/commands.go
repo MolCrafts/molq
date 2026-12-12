@@ -91,14 +91,18 @@ func dispatchCommand(client *caller, command string, flags map[string][]string, 
 		return jobCommand(client, positionals, flags)
 	case "transfer":
 		return transferCommand(client, positionals, transferSeconds)
+	case "preset":
+		return presetCommand(client, positionals, flags)
+	case "project":
+		return projectCommand(client, positionals, flags)
 	default:
-		return nil, protocol.Fail("INVALID_INPUT", "usage: molq cluster|job|transfer|discover|serve|rpc|watch|ping|health|doctor", nil)
+		return nil, protocol.Fail("INVALID_INPUT", "usage: molq cluster|job|preset|project|transfer|discover|serve|rpc|watch|ping|health|doctor", nil)
 	}
 }
 
 func jobCommand(client *caller, positionals []string, flags map[string][]string) (any, error) {
 	if len(positionals) == 0 {
-		return nil, protocol.Fail("INVALID_INPUT", "usage: molq job list|submit|preview|status|cancel|requeue|logs|wait|history|observe", nil)
+		return nil, protocol.Fail("INVALID_INPUT", "usage: molq job list|submit|preview|status|cancel|requeue|logs|wait|history|observe|queue-wait", nil)
 	}
 	verb, rest := positionals[0], positionals[1:]
 	switch verb {
@@ -164,9 +168,11 @@ func jobCommand(client *caller, positionals []string, flags map[string][]string)
 		return client.Call("jobs.observe", params)
 	case "history":
 		return historyCommand(client, rest, flags)
+	case "queue-wait":
+		return queueWaitCommand(client, rest, flags)
 
 	default:
-		return nil, protocol.Fail("INVALID_INPUT", "usage: molq job list|submit|preview|status|cancel|requeue|logs|wait|history|observe", nil)
+		return nil, protocol.Fail("INVALID_INPUT", "usage: molq job list|submit|preview|status|cancel|requeue|logs|wait|history|observe|queue-wait", nil)
 	}
 }
 
@@ -222,6 +228,9 @@ func jobSubmission(verb string, positionals []string, flags map[string][]string)
 	scheduling := map[string]any{}
 	resources := map[string]any{}
 	for flag, values := range flags {
+		if flag == "--preset" {
+			continue
+		}
 		if len(values) != 1 || values[0] == "" {
 			return nil, protocol.Fail("INVALID_INPUT", "Expected exactly one option value", map[string]any{"option": flag})
 		}
@@ -269,6 +278,14 @@ func jobSubmission(verb string, positionals []string, flags map[string][]string)
 		spec = body
 	}
 	params := map[string]any{"cluster": positionals[0], "spec": spec, "project_root": first(flags["--project-root"])}
+	if presets := flags["--preset"]; len(presets) > 0 {
+		for _, name := range presets {
+			if name == "" {
+				return nil, protocol.Fail("INVALID_INPUT", "Expected exactly one option value", map[string]any{"option": "--preset"})
+			}
+		}
+		params["presets"] = anyList(presets)
+	}
 	if key := first(flags["--request-key"]); key != "" {
 		if verb != "submit" {
 			return nil, protocol.Fail("INVALID_INPUT", "--request-key requires job submit", nil)

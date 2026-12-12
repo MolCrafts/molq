@@ -103,6 +103,9 @@ for name, schema in contract["methods"].items():
 ts.append(
     "export const methods = " + json.dumps(list(contract["methods"])) + " as const;"
 )
+ts.append(
+    "export const mutations = " + json.dumps(contract["mutations"]) + " as const;"
+)
 (ROOT / "src/molq/protocol/types.py").write_text("\n".join(py) + "\n")
 (ROOT / "sdk/typescript/src/types.ts").write_text("\n".join(ts) + "\n")
 async_names = {
@@ -130,6 +133,9 @@ async_names = {
     "requeue",
     "wait",
     "logs",
+    "get",
+    "set",
+    "queue_wait",
 }
 
 
@@ -161,13 +167,14 @@ class MakeAsync(ast.NodeTransformer):
 
 
 projection_paths = []
-for name in ("objects", "jobs"):
+for name in ("objects", "jobs", "preferences"):
     source = (
         (ROOT / f"src/molq/client/{name}.py")
         .read_text()
         .replace("molq.client.wire", "molq.client.async_wire")
         .replace("molq.client.jobs", "molq.client.async_jobs")
         .replace("molq.client.objects", "molq.client.async_objects")
+        .replace("molq.client.preferences", "molq.client.async_preferences")
         .replace("def __enter__", "def __aenter__")
         .replace("def __exit__", "def __aexit__")
         .replace("import time", "import time\nimport asyncio")
@@ -179,6 +186,8 @@ for name in ("objects", "jobs"):
         ("Cluster", "AsyncCluster"),
         ("Job", "AsyncJob"),
         ("Wire", "AsyncWire"),
+        ("Presets", "AsyncPresets"),
+        ("Projects", "AsyncProjects"),
     ]:
         source = re.sub(r"\b" + old + r"\b", new, source)
     tree = ast.parse(source)

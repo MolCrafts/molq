@@ -1,6 +1,6 @@
 /** Equal OOP projections of molq's public RPC contract. */
 import { HttpWire, Wire, MolqError } from "./wire.js";
-import type { JobSpec as RequestSpec, JobRef, ClusterDefinition, ObservationResult, JobsListParams, JobsHistoryParams } from "./types.js";
+import type { JobSpec as RequestSpec, JobRef, ClusterDefinition, ObservationResult, JobsListParams, JobsHistoryParams, Preset, Defaults } from "./types.js";
 export * from "./types.js";
 export { HttpWire, MolqError };
 export type { Wire };
@@ -28,6 +28,7 @@ export async function submit(name: string, kindOrOptions?: ClusterDefinition["sc
 }
 export class Molq {
     readonly clusters = new ClusterRegistry(this);
+    readonly presets = new Presets(this);
     private hello?: any;
     private connecting?: Promise<any>;
     constructor(public wire: Wire, public registryId?: string) {
@@ -78,8 +79,32 @@ export class ClusterRegistry {
     /** List results through the public RPC contract. */
     list(): Promise<unknown[]> { return this.molq.rpc("clusters.list"); }
 }
+/** Named request fragments that submissions apply explicitly with `presets`. */
+export class Presets {
+    constructor(private molq: Molq) { }
+    /** List presets in name order. */
+    list(): Promise<{ key: string; value: Preset }[]> { return this.molq.rpc("presets.list"); }
+    /** Read one preset; the value is null when it does not exist. */
+    async get(name: string): Promise<Preset | null> { return (await this.molq.rpc<{ value: Preset | null }>("presets.get", { key: name })).value; }
+    /** Create or replace one preset; `cluster` limits it to one destination. */
+    set(name: string, value: Preset): Promise<{ key: string; value: Preset }> { return this.molq.rpc("presets.set", { key: name, value }); }
+    /** Delete one preset. */
+    remove(name: string): Promise<{ key: string; removed: boolean }> { return this.molq.rpc("presets.remove", { key: name }); }
+}
+/** Defaults bound to submissions under one target project directory. */
+export class Projects {
+    constructor(private molq: Molq, private cluster: string) { }
+    /** List this destination's bindings in path order. */
+    list(): Promise<unknown[]> { return this.molq.rpc("projects.list", { cluster: this.cluster }); }
+    /** Bind defaults, usually the account, to an absolute target project path. */
+    set(path: string, defaults: Defaults, note?: string): Promise<unknown> { return this.molq.rpc("projects.set", { cluster: this.cluster, path, defaults, ...(note ? { note } : {}) }); }
+    /** Delete one binding. */
+    remove(path: string): Promise<{ removed: boolean }> { return this.molq.rpc("projects.remove", { cluster: this.cluster, path }); }
+}
+type SubmitFlags = { projectRoot?: string; requestKey?: string; presets?: string[] };
 export class Cluster {
-    constructor(private molq: Molq, public name: string, private projectRoot?: string) { }
+    readonly projects: Projects;
+    constructor(private molq: Molq, public name: string, private projectRoot?: string) { this.projects = new Projects(molq, name); }
     /** Release this connection without cancelling accepted allocations. */
     close(): Promise<void> { return this.molq.close(); }
     /** Answer one bounded SSH authentication prompt; the response is never persisted. */
@@ -101,28 +126,30 @@ export class Cluster {
         });
     }
     /** Submit one allocation or a native array. A supplied key survives restart. */
-    submit(spec: JobSpec & { scheduling?: { array?: undefined } }, options?: { projectRoot?: string; requestKey?: string }): Promise<Job>;
-    submit(spec: JobSpec & { scheduling: { array: NonNullable<NonNullable<JobSpec["scheduling"]>["array"]> } }, options?: { projectRoot?: string; requestKey?: string }): Promise<JobCollection>;
-    submit(spec: JobSpec, options?: { projectRoot?: string; requestKey?: string }): Promise<Job | JobCollection>;
-    async submit(spec: JobSpec, options?: { projectRoot?: string; requestKey?: string }): Promise<Job | JobCollection> {
+    submit(spec: JobSpec & { scheduling?: { array?: undefined } }, options?: SubmitFlags): Promise<Job>;
+    submit(spec: JobSpec & { scheduling: { array: NonNullable<NonNullable<JobSpec["scheduling"]>["array"]> } }, options?: SubmitFlags): Promise<JobCollection>;
+    submit(spec: JobSpec, options?: SubmitFlags): Promise<Job | JobCollection>;
+    async submit(spec: JobSpec, options?: SubmitFlags): Promise<Job | JobCollection> {
         checkSpec(spec);
         const projectRoot = options?.projectRoot ?? this.projectRoot;
         if (!projectRoot)
             throw new MolqError({ kind: "INVALID_INPUT", message: "Submission requires project_root", outcome: "not_applied", context: {} });
         const requestKey = options?.requestKey;
         const value = await this.molq.rpc<{ref: JobRef} | {refs: JobRef[]}>(
-            "jobs.submit", { cluster: this.name, spec, project_root: projectRoot, ...(requestKey ? { request_key: requestKey } : {}) });
+            "jobs.submit", { cluster: this.name, spec, project_root: projectRoot, ...(requestKey ? { request_key: requestKey } : {}), ...presetParams(options?.presets) });
         return "refs" in value ? this.molq.jobs(value.refs) : this.molq.job(value.ref);
     }
     /** Validate schema and native representation without probing resources. */
-    async validate(spec: RequestSpec): Promise<unknown> { checkSpec(spec); return this.molq.rpc("jobs.validate", { cluster: this.name, spec }); }
-    /** Render one JobSpec without submitting an allocation. */
-    async preview(spec: RequestSpec, projectRoot = this.projectRoot): Promise<unknown> {
+    async validate(spec: RequestSpec, presets?: string[]): Promise<unknown> { checkSpec(spec); return this.molq.rpc("jobs.validate", { cluster: this.name, spec, ...presetParams(presets) }); }
+    /** Render one JobSpec without submitting; `applied` names the preferences used. */
+    async preview(spec: RequestSpec, projectRoot = this.projectRoot, presets?: string[]): Promise<unknown> {
         checkSpec(spec);
         if (!projectRoot)
             throw new MolqError({ kind: "INVALID_INPUT", message: "Preview requires project_root", outcome: "not_applied", context: {} });
-        return this.molq.rpc("jobs.preview", { cluster: this.name, spec, project_root: projectRoot });
+        return this.molq.rpc("jobs.preview", { cluster: this.name, spec, project_root: projectRoot, ...presetParams(presets) });
     }
+    /** Summarize the target user's queue waits by native partition, account and QoS. */
+    queueWait(window: { since?: string; until?: string } = {}): Promise<unknown> { return this.molq.rpc("jobs.queue_wait", { cluster: this.name, ...window }); }
     /** List results through the public RPC contract. */
     list(filters: Omit<JobsListParams, "cluster"> = {}): Promise<Observation> { return this.molq.rpc("jobs.list", { cluster: this.name, ...(this.projectRoot ? { project_root: this.projectRoot } : {}), ...filters }); }
     /** Query native accounting history; coverage is returned with observations. */
@@ -176,6 +203,9 @@ export class JobCollection {
             await new Promise(resolve => setTimeout(resolve, Math.min(interval * 1000, remaining)));
         }
     }
+}
+function presetParams(presets?: string[]): { presets?: string[] } {
+    return presets && presets.length > 0 ? { presets: [...presets] } : {};
 }
 function checkSpec(spec: RequestSpec): void {
     if (!spec || typeof spec !== "object" || Array.isArray(spec) || !("execution" in spec)) {

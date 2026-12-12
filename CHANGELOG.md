@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+Usage preferences. Presets gain an optional `note` and `cluster` and can be
+applied at submit time: `job submit|preview --preset NAME` (repeatable), and
+`presets=` / `presets` in Python and TypeScript. Project bindings
+(`molq project set CLUSTER PATH --account A`, `projects.*` RPC,
+`cluster.projects`) give a destination's defaults to submissions under a
+target project directory. A submission layers cluster defaults, the project
+binding, presets in order, then the request; preview reports the merged spec
+and an `applied` object. `molq preset list|get|set|remove` replaces raw
+`presets.*` RPC calls. `job queue-wait` (`jobs.queue_wait`) groups the target
+user's jobs by native partition, account and QoS and reports wait statistics,
+pending jobs and the scheduler's start forecast. It is evidence only; molq
+does not choose a partition or account itself.
+
+Job snapshots carry native `partition`, `account`, `qos` and
+`estimated_start_at`. A pending Slurm job's start forecast is no longer
+reported as `started_at`.
+
+The contract lists the methods that may change state, and every client reads
+that list instead of keeping its own copy. `files.chmod` and `files.symlink`
+were missing from those copies, so a lost response reported `not_applied`
+when the change may have happened; they now report an unknown outcome.
+Saving settings or presets no longer adds empty `client` and `serve` sections
+to the configuration file.
+
 Wheels are tagged `py3-none-<platform>` and published for Linux (glibc and
 musl), macOS 12+, and Windows on x86_64 and arm64, so any Python 3.12+ installs
 the compiled service without Go.

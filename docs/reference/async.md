@@ -19,3 +19,8 @@ decorated call. Yield a `JobSpec`; each yield receives an `AsyncJob`.
     options:
       show_root_heading: false
       members: [AsyncMolq, AsyncClusterRegistry, AsyncCluster, AsyncJob, AsyncJobCollection]
+
+::: molq.client.async_preferences
+    options:
+      show_root_heading: false
+      members: [AsyncPresets, AsyncProjects]

@@ -535,6 +535,11 @@ func slurmJob(row map[string]any, source string) (Job, error) {
 		started = slurmTime(times["start"])
 		ended = slurmTime(times["end"])
 	}
+	var estimated *string
+	if token == "PENDING" {
+		// squeue reports its start forecast in start_time for pending jobs.
+		estimated, started = started, nil
+	}
 	exitCode := slurmExitCode(row)
 	if !Terminal(state) {
 		ended = nil
@@ -573,6 +578,8 @@ func slurmJob(row map[string]any, source string) (Job, error) {
 		StdoutPath: strPtr(stdout), StderrPath: strPtr(stderr),
 		FailureReason: slurmFailureReason(token, row), NativeDiagnostic: slurmDiagnostic(row, source),
 		Comment: commentPtr, SubmittedAt: submitted, StartedAt: started, EndedAt: ended,
+		EstimatedStartAt: estimated, Partition: strPtr(stringField(row["partition"])),
+		Account: strPtr(stringField(row["account"])), QOS: strPtr(stringField(row["qos"])),
 	}, nil
 }
 
