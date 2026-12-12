@@ -1,36 +1,52 @@
-"""The pre-commit hooks run the same checks as CI, so a push CI rejects is
-rejected locally first."""
+"""CI and the git hooks run the same checks: both call tools/ci.sh, and a push
+CI would reject is rejected locally first."""
 
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-# Commands whose arguments decide what is checked; CI adds reporting flags to
-# pytest, so only its common prefix is compared.
-CHECKED = ("uv run ruff ", "uv run ty ", "uv run python tools/check_generated.py")
-REQUIRED = (
-    "go test ./...",
-    "go build -o src/molq/_bin/molq ./cmd/molq",
-    "uv run pytest -q",
-    "npm --prefix sdk/typescript test",
-)
+TASK_CALL = re.compile(r"tools/ci\.sh((?: [a-z]+)+)")
+# Jobs a developer machine cannot reproduce: the Windows runner and the
+# summary of the other jobs' results.
+CI_ONLY_JOBS = {"windows", "result"}
 
 
-def _workflow_commands() -> list[str]:
-    text = (ROOT / ".github/workflows/test.yml").read_text()
-    lines = (line.strip().removeprefix("- run: ") for line in text.splitlines())
-    return [line for line in lines if line.startswith(CHECKED)]
+def _tasks(text: str, key: str) -> set[str]:
+    """Collect the tasks named by tools/ci.sh calls on `key:` lines."""
+    lines = (line for line in text.splitlines() if f"{key}: " in line)
+    return {
+        task
+        for line in lines
+        for call in TASK_CALL.findall(line)
+        for task in call.split()
+    }
 
 
-def test_hooks_run_every_ci_lint_command():
-    hooks = (ROOT / ".pre-commit-config.yaml").read_text()
-    commands = _workflow_commands()
-    assert len(commands) >= 4
-    assert [c for c in commands if c not in hooks] == []
+def _workflow_runs() -> dict[str, list[str]]:
+    runs: dict[str, list[str]] = {}
+    job = None
+    for line in (ROOT / ".github/workflows/test.yml").read_text().splitlines():
+        if match := re.fullmatch(r"  ([a-z][\w-]*):", line):
+            job = match.group(1)
+        elif job and re.match(r"\s+(- )?run: ", line):
+            runs.setdefault(job, []).append(line.split("run: ", 1)[1])
+    return runs
 
 
-def test_hooks_run_ci_test_commands():
-    workflow = (ROOT / ".github/workflows/test.yml").read_text()
-    hooks = (ROOT / ".pre-commit-config.yaml").read_text()
-    for command in REQUIRED:
-        assert command in workflow, f"CI no longer runs {command!r}"
-        assert command in hooks, f"hooks do not run {command!r}"
+def test_ci_runs_checks_only_through_the_shared_script():
+    runs = _workflow_runs()
+    stray = {
+        job: commands
+        for job, commands in runs.items()
+        if job not in CI_ONLY_JOBS
+        and any(not command.startswith("tools/ci.sh ") for command in commands)
+    }
+    assert stray == {}
+
+
+def test_hooks_run_every_ci_task():
+    workflow = _tasks((ROOT / ".github/workflows/test.yml").read_text(), "run")
+    script = (ROOT / "tools/ci.sh").read_text()
+    defined = set(re.findall(r"^task_([a-z]+)\(\)", script, re.MULTILINE))
+    hooks = _tasks((ROOT / ".pre-commit-config.yaml").read_text(), "entry")
+    assert workflow == defined == hooks

@@ -32,18 +32,14 @@ Edit tools/build_contract.py for schemas and the mutation list, and src/molq/cli
 
 ## Required checks
 
-    uv sync --extra dev
     uv run python tools/build_contract.py
     uv run python tools/generate_clients.py
-    npm --prefix sdk/typescript ci
-    npm --prefix sdk/typescript test
-    uv run python tools/check_generated.py
-    uv run ruff check src tests tools examples
-    uv run ruff format --check src tests tools examples
-    uv run ty check src/
-    CGO_ENABLED=0 go test ./...
-    uv run pytest --cov=molq --cov-report=xml
-    uv run python -m build
+    tools/ci.sh lint docs go race package python typescript
+
+tools/ci.sh is the one definition of the checks. CI and the git hooks call its
+tasks (lint before commit, every task before push), and
+tests/v09/test_ci_parity.py fails if a CI step bypasses it or the hooks skip a
+task. Change a check there, never in the workflow or hook config alone.
 
 Go tests cover the serve process, including scheduler fixtures and local Shell execution. Python tests in tests/v09 cover the client. Use real SQLite and temporary files. Do not claim fixture tests prove live HPC resources. Windows checks cover the remote control plane; POSIX/Bash local execution runs on Linux/macOS. The wheel build compiles the current platform binary into the package.
 
