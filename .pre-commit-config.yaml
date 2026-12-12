@@ -25,17 +25,33 @@ repos:
 
   - repo: local
     hooks:
+      # Commands copied verbatim from .github/workflows/test.yml;
+      # tests/v09/test_ci_parity.py fails when the two drift apart.
       - id: ci-lint
-        name: "CI lint (same as test.yml)"
-        entry: bash -c 'uv sync --extra dev && uv run ruff check src tests && uv run ruff format --check src tests && uv run ty check src/'
+        name: "CI lint (same as test.yml lint job)"
+        entry: >-
+          bash -c 'set -e;
+          uv sync --extra dev;
+          uv run python tools/check_generated.py;
+          uv run ruff check src tests tools examples;
+          uv run ruff format --check src tests tools examples;
+          uv run ty check src/'
         language: system
         pass_filenames: false
         always_run: true
         stages: [pre-commit, pre-push]
 
       - id: ci-test
-        name: "CI test (same as test.yml)"
-        entry: bash -c 'uv sync --extra dev && uv run pytest -q --cov=molq --cov-report=xml'
+        name: "CI test (same as test.yml go, test and typescript jobs)"
+        entry: >-
+          bash -c 'set -e;
+          export CGO_ENABLED=0;
+          go test ./...;
+          mkdir -p src/molq/_bin;
+          go build -o src/molq/_bin/molq ./cmd/molq;
+          uv sync --extra dev;
+          uv run pytest -q;
+          npm --prefix sdk/typescript test'
         language: system
         pass_filenames: false
         always_run: true
