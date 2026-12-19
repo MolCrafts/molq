@@ -143,6 +143,22 @@ class Plan1(TypedDict):
 Plan = Plan0 | Plan1
 
 
+class GPUWatchdog(TypedDict):
+    """Canonical wire shape."""
+
+    interval_seconds: NotRequired[int]
+    grace_seconds: NotRequired[int]
+    idle_below_percent: NotRequired[int]
+    idle_seconds: NotRequired[int]
+    action: NotRequired[Literal["record", "terminate"]]
+
+
+class Watchdog(TypedDict):
+    """Canonical wire shape."""
+
+    gpu: GPUWatchdog
+
+
 class Execution(TypedDict):
     """Canonical wire shape."""
 
@@ -150,6 +166,7 @@ class Execution(TypedDict):
     plan: NotRequired[Plan]
     env: NotRequired[dict[str, str]]
     cwd: NotRequired[str]
+    watchdog: NotRequired[Watchdog]
 
 
 class JobSpec(TypedDict):
@@ -211,6 +228,24 @@ class SchedulingDefaults(TypedDict):
     dependencies: NotRequired[list[Dependency]]
 
 
+class Preset(TypedDict):
+    """Canonical wire shape."""
+
+    resources: NotRequired[Resources]
+    scheduling: NotRequired[SchedulingDefaults]
+    env: NotRequired[dict[str, str]]
+    cwd: NotRequired[str]
+    note: NotRequired[str]
+    cluster: NotRequired[str]
+
+
+class ProjectBinding(TypedDict):
+    """Canonical wire shape."""
+
+    defaults: Defaults
+    note: NotRequired[str]
+
+
 class ErrorData(TypedDict):
     """Canonical wire shape."""
 
@@ -265,6 +300,10 @@ class JobSnapshot(TypedDict):
     submitted_at: NotRequired[str | None]
     started_at: NotRequired[str | None]
     ended_at: NotRequired[str | None]
+    estimated_start_at: NotRequired[str | None]
+    partition: NotRequired[str | None]
+    account: NotRequired[str | None]
+    qos: NotRequired[str | None]
     error: NotRequired[ErrorData]
     last_known: NotRequired[JobSnapshot]
 
@@ -372,6 +411,7 @@ class JobsValidateParams(TypedDict):
 
     cluster: str
     spec: JobSpec
+    presets: NotRequired[list[str]]
 
 
 class JobsPreviewParams(TypedDict):
@@ -379,6 +419,7 @@ class JobsPreviewParams(TypedDict):
 
     cluster: str
     spec: JobSpec
+    presets: NotRequired[list[str]]
     project_root: str
     project_scope: NotRequired[str]
 
@@ -388,6 +429,7 @@ class JobsSubmitParams(TypedDict):
 
     cluster: str
     spec: JobSpec
+    presets: NotRequired[list[str]]
     request_key: NotRequired[str]
     project_root: str
     project_scope: NotRequired[str]
@@ -507,7 +549,7 @@ class LogsReadParams(TypedDict):
     """Canonical wire shape."""
 
     ref: JobRef
-    stream: NotRequired[Literal["stdout", "stderr"]]
+    stream: NotRequired[Literal["stdout", "stderr", "gpu", "watchdog"]]
     offset: NotRequired[int]
     limit: NotRequired[int]
 
@@ -634,7 +676,43 @@ class PresetsSetParams(TypedDict):
     """Canonical wire shape."""
 
     key: str
-    value: Defaults
+    value: Preset
+
+
+class PresetsRemoveParams(TypedDict):
+    """Canonical wire shape."""
+
+    key: str
+
+
+class ProjectsListParams(TypedDict):
+    """Canonical wire shape."""
+
+    cluster: NotRequired[str]
+
+
+class ProjectsSetParams(TypedDict):
+    """Canonical wire shape."""
+
+    cluster: str
+    path: str
+    defaults: Defaults
+    note: NotRequired[str]
+
+
+class ProjectsRemoveParams(TypedDict):
+    """Canonical wire shape."""
+
+    cluster: str
+    path: str
+
+
+class JobsQueue_WaitParams(TypedDict):
+    """Canonical wire shape."""
+
+    cluster: str
+    since: NotRequired[str]
+    until: NotRequired[str]
 
 
 class EventsSubscribeParams(TypedDict):

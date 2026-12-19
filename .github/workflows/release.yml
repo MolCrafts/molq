@@ -18,7 +18,7 @@ jobs:
     permissions:
       contents: read
     name: release
-    uses: MolCrafts/molcrafts-ci/.github/workflows/context.yml@3cc26f4ff1b8b6d09365d677c4a05cc8cbb70a76
+    uses: MolCrafts/molcrafts-ci/.github/workflows/context.yml@f545bed45f7b6314d81b926fdb7e819f040eeafd
 
   verify:
     if: needs.context.outputs.skip-pr != 'true'
@@ -36,7 +36,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: MolCrafts/molcrafts-ci/actions/setup-python@3cc26f4ff1b8b6d09365d677c4a05cc8cbb70a76
+      - uses: MolCrafts/molcrafts-ci/actions/setup-python@f545bed45f7b6314d81b926fdb7e819f040eeafd
         with:
           python-version: "3.12"
       - name: Tag matches version
@@ -59,7 +59,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version-file: go.mod
-      - uses: MolCrafts/molcrafts-ci/actions/setup-python@3cc26f4ff1b8b6d09365d677c4a05cc8cbb70a76
+      - uses: MolCrafts/molcrafts-ci/actions/setup-python@f545bed45f7b6314d81b926fdb7e819f040eeafd
         with:
           python-version: "3.12"
       - run: python -m pip install build twine

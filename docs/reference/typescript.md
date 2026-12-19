@@ -8,7 +8,7 @@ return your result. Node operations use `async/await`.
 Install molq so its executable is on your PATH. Then:
 
 ```typescript
-import {submit, JobSpec} from "@molcrafts/molq";
+import {Job, JobSpec, submit} from "@molcrafts/molq";
 
 const local = await submit("dev", "local", {projectRoot: "/absolute/project"});
 
@@ -20,7 +20,7 @@ const hello = local(function* (name: string) {
 try {
   const job = await hello("molq");
   await job.wait(30);
-  console.log(JSON.stringify(await job.logs()));
+  if (job instanceof Job) console.log(JSON.stringify(await job.logs()));
 } finally {
   await local.close();
 }
@@ -103,10 +103,10 @@ execution plan, supply a full `JobSpec` object. Request fields use snake_case.
 
 | Object | Operations |
 |---|---|
-| Destination | Decorate a function; `submit`, `validate`, `preview`, `list`, `history`, `observe`, `definition`, `update`, `remove`, `close` |
+| Destination | Decorate a function; `submit`, `validate`, `preview` (each takes `presets`), `list`, `history`, `queueWait`, `observe`, `definition`, `update`, `remove`, `close`; `projects.list`, `set`, `remove` |
 | `Job` | `status`, `wait`, `logs`, `cancel`, `requeue` |
 | `JobCollection` | `status`, `observe`, `wait`, `cancel` |
-| `Molq` | Registry, saved references, batches, direct RPC and connection lifetime |
+| `Molq` | Registry, `presets.list`, `get`, `set`, `remove`, saved references, batches, direct RPC and connection lifetime |
 
 All durations, including wait, RPC timeout and status `maxAge`, are **seconds**. Save
 `job.ref` to return later. Array submissions return a `JobCollection` with

@@ -85,6 +85,9 @@ func Normalize(spec, defaults map[string]any) (map[string]any, error) {
 			}
 		}
 	}
+	if err := normalizeWatchdog(execution, resources); err != nil {
+		return nil, err
+	}
 	return result, nil
 }
 

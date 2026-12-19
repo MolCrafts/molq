@@ -17,7 +17,7 @@ func Snapshot(ref map[string]any, job *scheduler.Job, failure map[string]any) ma
 	source := "absent"
 	raw := ""
 	var exit any
-	var name, comment, submitted, started, ended any
+	var name, comment, submitted, started, ended, estimated, partition, account, qos any
 	if job != nil {
 		state = job.State
 		source = job.Source
@@ -28,6 +28,10 @@ func Snapshot(ref map[string]any, job *scheduler.Job, failure map[string]any) ma
 		submitted = textValue(job.SubmittedAt)
 		started = textValue(job.StartedAt)
 		ended = textValue(job.EndedAt)
+		estimated = textValue(job.EstimatedStartAt)
+		partition = textValue(job.Partition)
+		account = textValue(job.Account)
+		qos = textValue(job.QOS)
 	} else if failure != nil {
 		source = "unavailable"
 	}
@@ -37,7 +41,8 @@ func Snapshot(ref map[string]any, job *scheduler.Job, failure map[string]any) ma
 		"freshness":   map[string]any{"status": "live", "age_seconds": 0},
 		"source":      source, "raw_state": raw, "exit_code": exit,
 		"name": name, "comment": comment, "submitted_at": submitted,
-		"started_at": started, "ended_at": ended,
+		"started_at": started, "ended_at": ended, "estimated_start_at": estimated,
+		"partition": partition, "account": account, "qos": qos,
 	}
 	if job != nil && len(job.NativeDiagnostic) > 0 {
 		result["native_diagnostic"] = job.NativeDiagnostic

@@ -55,15 +55,17 @@ func (e *Error) Data() map[string]any {
 
 // Contract is the embedded protocol document.
 type Contract struct {
-	raw     []byte
-	release string
-	methods []string
-	schemas map[string]*jsonschema.Schema
+	raw       []byte
+	release   string
+	methods   []string
+	mutations map[string]bool
+	schemas   map[string]*jsonschema.Schema
 }
 
 var load = sync.OnceValue(func() *Contract {
 	var doc struct {
-		Release string `json:"release"`
+		Release   string   `json:"release"`
+		Mutations []string `json:"mutations"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		panic(err)
@@ -88,11 +90,19 @@ var load = sync.OnceValue(func() *Contract {
 		}
 		schemas[name] = compiled
 	}
+	mutations := make(map[string]bool, len(doc.Mutations))
+	for _, name := range doc.Mutations {
+		if schemas[name] == nil {
+			panic("mutation names an unknown method: " + name)
+		}
+		mutations[name] = true
+	}
 	return &Contract{
-		raw:     bytes.Clone(raw),
-		release: doc.Release,
-		methods: names,
-		schemas: schemas,
+		raw:       bytes.Clone(raw),
+		release:   doc.Release,
+		methods:   names,
+		mutations: mutations,
+		schemas:   schemas,
 	}
 })
 
@@ -107,6 +117,10 @@ func (c *Contract) Release() string { return c.release }
 
 // Methods lists RPC methods in schema order.
 func (c *Contract) Methods() []string { return c.methods }
+
+// IsMutation reports whether a method may change state, so a lost response
+// leaves its outcome unknown.
+func (c *Contract) IsMutation(method string) bool { return c.mutations[method] }
 
 // ValidateDocument checks one value against a schema pointer such as #/$defs/JobSpec.
 func (c *Contract) ValidateDocument(value any, pointer string) error {

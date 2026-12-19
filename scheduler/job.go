@@ -24,6 +24,12 @@ type Job struct {
 	SubmittedAt      *string
 	StartedAt        *string
 	EndedAt          *string
+	// EstimatedStartAt is the scheduler's own start forecast for a queued job.
+	EstimatedStartAt *string
+	// Partition, Account and QOS echo the native placement the scheduler reports.
+	Partition *string
+	Account   *string
+	QOS       *string
 }
 
 // Terminal reports a confirmed finished state.

@@ -123,7 +123,10 @@ func (s *Service) dispatch(method string, params map[string]any) (any, error) {
 		return s.transfer(ctx, params)
 	case "files.stat", "files.list", "files.read", "files.write", "files.mkdir", "files.remove", "files.rename", "files.touch", "files.resolve", "files.chmod", "files.symlink":
 		return s.files(ctx, method, params)
-	case "config.reload", "config.get", "config.set", "presets.list", "presets.get", "presets.set":
+	case "jobs.queue_wait":
+		return s.queueWait(ctx, params)
+	case "config.reload", "config.get", "config.set", "presets.list", "presets.get", "presets.set", "presets.remove",
+		"projects.list", "projects.set", "projects.remove":
 		return s.configure(method, params)
 	default:
 		return nil, protocol.Fail("METHOD_NOT_FOUND", "Method is not implemented", map[string]any{"method": method})
@@ -196,16 +199,22 @@ func (s *Service) submit(ctx context.Context, method string, params map[string]a
 	if err != nil {
 		return nil, err
 	}
-	spec, err := Normalize(mapValue(params["spec"]), mapValue(cluster["defaults"]))
-	if err != nil {
-		return nil, err
-	}
-	if err := item.Validate(spec); err != nil {
-		return nil, err
-	}
 	revision, _ := asInt(cluster["revision"])
 	if method == "jobs.validate" {
-		return map[string]any{"spec": spec, "cluster_revision": revision}, nil
+		spec, applied, err := s.plan(cluster, item, params)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"spec": spec, "cluster_revision": revision, "applied": applied}, nil
+	}
+	// Reject a malformed request or unknown preset before any target I/O. A
+	// project binding only adds defaults the request itself overrides, so a
+	// request that fails on its own fails with any binding too.
+	if _, err := Normalize(mapValue(params["spec"]), nil); err != nil {
+		return nil, err
+	}
+	if _, _, err := s.defaultsFor(cluster, anySlice(params["presets"])); err != nil {
+		return nil, err
 	}
 	id, _ := cluster["id"].(string)
 	release, err := s.acquire(ctx, id)
@@ -214,6 +223,10 @@ func (s *Service) submit(ctx context.Context, method string, params map[string]a
 	}
 	defer release()
 	project, err := resolveProject(ctx, cluster, stringField(params["project_root"]), stringField(params["project_scope"]))
+	if err != nil {
+		return nil, err
+	}
+	spec, applied, err := s.plan(cluster, item, params, project, stringField(params["project_root"]))
 	if err != nil {
 		return nil, err
 	}
@@ -227,7 +240,7 @@ func (s *Service) submit(ctx context.Context, method string, params map[string]a
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"spec": spec, "script": script, "cluster_revision": revision}, nil
+		return map[string]any{"spec": spec, "script": script, "cluster_revision": revision, "applied": applied}, nil
 	}
 	for _, edge := range anySlice(mapValue(spec["scheduling"])["dependencies"]) {
 		ref := mapValue(mapValue(edge)["ref"])
@@ -256,6 +269,23 @@ func (s *Service) submit(ctx context.Context, method string, params map[string]a
 		return nil, err
 	}
 	return s.submissionResult(cluster, job, revision, directory)
+}
+
+// plan layers preferences under the request, then checks the allocation.
+// roots are the project paths a binding may match, most canonical first.
+func (s *Service) plan(cluster map[string]any, item scheduler.Scheduler, params map[string]any, roots ...string) (map[string]any, map[string]any, error) {
+	defaults, applied, err := s.defaultsFor(cluster, anySlice(params["presets"]), roots...)
+	if err != nil {
+		return nil, nil, err
+	}
+	spec, err := Normalize(mapValue(params["spec"]), defaults)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := item.Validate(spec); err != nil {
+		return nil, nil, err
+	}
+	return spec, applied, nil
 }
 
 func (s *Service) submissionResult(cluster map[string]any, job scheduler.Job, revision int, directory string) (map[string]any, error) {
@@ -385,6 +415,10 @@ func (s *Service) logs(ctx context.Context, params map[string]any) (any, error) 
 		stream = "stdout"
 	}
 	project := stringField(ref["project_root"])
+	if project == "" && (stream == "gpu" || stream == "watchdog") {
+		// Only project runs have a molq run directory with watchdog files.
+		return nil, protocol.Fail("FILE_UNAVAILABLE", "Watchdog files exist only for project submissions", nil)
+	}
 	var location string
 	if project != "" && job.Workdir != nil {
 		location = path.Join(*job.Workdir, stream)

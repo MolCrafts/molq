@@ -18,3 +18,8 @@ Use `local = submit("name", project_root="/shared/project")` and `@local`. Yield
     options:
       show_root_heading: false
       members: [Molq, ClusterRegistry, Cluster, Job, JobCollection]
+
+::: molq.client.preferences
+    options:
+      show_root_heading: false
+      members: [Presets, Projects]

@@ -73,30 +73,101 @@ For HTTP connections, the registry and settings file belong to the service.
 `Molq(config=...)` selects a temporary service's file; it does not select an HTTP
 endpoint from the file's `client` section. The CLI does read that section.
 
-## Settings and presets
-
-Cluster defaults apply to submissions on that destination. Presets are reusable
-request fragments; retrieve one and apply its fields explicitly.
+## Settings
 
 ```json
 {
-  "settings": {"cache_max_entries": 4096, "cache_max_age": 5},
-  "presets": {"small": {"resources": {"tasks": 1, "cpus_per_task": 2}}}
+  "settings": {"cache_max_entries": 4096, "cache_max_age": 5}
 }
 ```
-
-Manage these through the service:
 
 ```sh
 molq rpc config.get --params '{"key":"cache_max_age"}'
 molq rpc config.set --params '{"key":"cache_max_age","value":5}'
-molq rpc presets.get --params '{"key":"small"}'
 molq rpc config.reload
 ```
 
 `config.reload` applies external edits and resets observation cursors. Invalid
 edits leave the previous settings active. `default_cluster` is a saved preference;
 RPC operations still require an explicit scope.
+
+## Preferences
+
+Preferences record how you, or an agent working for you, use a destination.
+They live in the configuration file beside settings and go through the
+service like any other request. molq applies them only as described here and
+never chooses a partition, account or preset on its own.
+
+A **preset** is a named request fragment: resources, scheduling, env and cwd,
+as in cluster defaults. Add a `note` to explain the choice and `cluster` to
+limit the preset to one destination, since partition names are site-specific.
+`preset set` stores that destination's ID; a hand-edited file may use its name.
+Submissions name presets explicitly.
+
+```sh
+molq preset set lammps-gpu --value '{
+  "scheduling": {"partition": "gpu"},
+  "resources": {"accelerators": [{"kind": "gpu", "quantity": 1, "scope": "per_node"}]},
+  "note": "KOKKOS build is 3x faster on one A100 than on 64 cores",
+  "cluster": "hpc"
+}'
+molq preset set cp2k-cpu --value '{"resources": {"tasks": 64}, "scheduling": {"partition": "cpu"}}'
+molq preset list
+molq job submit hpc --project-root /home/me/proj --preset lammps-gpu -- lmp -in in.lmp
+```
+
+A **project binding** gives one destination's defaults, usually the account to
+charge, to every submission whose project root is the bound path or lies under
+it. The nearest bound ancestor wins. Use an absolute path on the target. molq
+first matches the resolved project root (symlinks followed), then the path as
+given to `--project-root`, so binding either form works.
+
+```sh
+molq project set hpc /home/me/proj --account chem-2026 --note "grant 42"
+molq project list hpc
+molq project remove hpc /home/me/proj
+```
+
+A submission starts from these layers, each overriding the one before:
+
+1. cluster `defaults`;
+2. the project binding;
+3. presets, in the order named;
+4. the fields in the request itself.
+
+`resources` and `scheduling` merge per field, `env` per variable, and `cwd`
+takes the last value. `job preview` prints the merged spec and an `applied`
+object naming the project binding and presets. `jobs.validate` has no project
+root, so it applies presets only. A missing preset, or one limited to another
+cluster, is `INVALID_INPUT`.
+
+### Queue waits
+
+`molq job queue-wait CLUSTER` groups your own jobs by native partition,
+account and QoS. For each group it reports how many started in the window
+and their wait statistics (`median`, `p90`, `max` seconds from submission to
+start), how many are pending now with the longest current wait, and the
+scheduler's earliest start forecast. The window defaults to the last 24 hours;
+pass `--since` and `--until` as RFC3339 times. The figures come from native
+accounting and the live queue each time. Nothing is stored. Use them to decide
+whether a preset or project binding should change, then change it explicitly.
+
+```json
+{"partition": "gpu", "account": "chem-2026", "qos": "normal",
+ "started": 12, "wait_seconds": {"median": 840, "p90": 5400, "max": 9000},
+ "pending": 2, "pending_wait_seconds_max": 3100,
+ "next_estimated_start_at": "2026-12-12T15:00:00Z"}
+```
+
+Job snapshots carry the same native `partition`, `account`, `qos` and, for
+queued Slurm and PBS jobs, `estimated_start_at`. A queued job's
+`started_at` stays null; the forecast is not a start.
+
+Python and TypeScript expose the same operations as `mq.presets` and
+`cluster.projects`, a `presets` argument on submit, preview and validate, and
+`cluster.queue_wait()` / `cluster.queueWait()`. Raw RPC: `presets.list`,
+`presets.get`, `presets.set`, `presets.remove`, `projects.list`,
+`projects.set`, `projects.remove` and `jobs.queue_wait`.
 
 ## Layout upgrade and legacy maintenance
 

@@ -229,7 +229,14 @@ func parsePBS(text, source string) (map[string]Job, error) {
 			ExitCode: code, Workdir: strPtr(workdir), Name: strPtr(stringField(row["Job_Name"])),
 			StdoutPath: strPtr(outputPath), StderrPath: strPtr(errorPath[len(errorPath)-1]),
 			SubmittedAt: unixStamp(row["ctime"]), StartedAt: unixStamp(row["stime"]),
-			EndedAt: endedStamp(row["obittime"], state),
+			EndedAt:   endedStamp(row["obittime"], state),
+			Partition: strPtr(stringField(row["queue"])), Account: strPtr(stringField(row["Account_Name"])),
+		}
+		if state == "queued" {
+			job := jobs[identity]
+			job.StartedAt = nil
+			job.EstimatedStartAt = unixStamp(mapAny(row["estimated"])["start_time"])
+			jobs[identity] = job
 		}
 	}
 	return jobs, nil

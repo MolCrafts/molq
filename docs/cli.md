@@ -45,7 +45,9 @@ Use either `--spec` or argv after `--`. In argv mode, use `--name`, `--comment`,
 `--partition`, and `--account` for scheduling. Use `--nodes`, `--tasks`,
 `--cpus-per-task`, `--memory-bytes` (decimal bytes per node), and
 `--time-limit-seconds` for resources. With a spec, include these in the
-`scheduling` and `resources` objects. `--spec @-` reads JSON from stdin.
+`scheduling` and `resources` objects. `--gpu-watchdog JSON` adds a
+[GPU watchdog](nvidia-mps.md#gpu-watchdog) in argv mode; with a spec, set
+`execution.watchdog.gpu`. `--spec @-` reads JSON from stdin.
 Slurm and LSF support comments. Each scheduler validates the representation.
 
 `job preview` takes the same project and specification or argv and returns
@@ -59,6 +61,10 @@ molq job preview "$CLUSTER" --project-root "$PROJECT" \
   --tasks 1 --cpus-per-task 1 --time-limit-seconds 120 -- \
   apptainer exec --bind "$PROJECT:/work" --pwd /work -- "$SIF" /bin/sh inputs/run.sh
 ```
+
+Add `--preset NAME`, repeatable, to apply saved presets; a project binding
+for the project root applies by itself. The preview's `applied` object names
+both. See [preferences](configuration.md#preferences).
 
 Use the same arguments with `job submit` when ready. Pass a
 `--request-key KEY` to reconcile that exact submission if the response is lost.
@@ -76,6 +82,7 @@ molq job list hpc --state running --name simulation
 molq job history hpc --state failed --limit 100
 molq job history hpc --refs @refs.json
 molq job observe hpc
+molq job queue-wait hpc --since 2026-12-01T00:00:00Z
 molq watch --cluster hpc --interval 5
 molq job requeue --ref @ref.json
 ```
@@ -87,6 +94,25 @@ See [monitoring](monitoring.md) for coverage and cursor semantics.
 For Shell, pass `--project-root PATH` to `job list`, `job observe`, and
 `watch`. See [legacy maintenance](configuration.md#layout-upgrade-and-legacy-maintenance)
 to inspect old archives.
+
+`job queue-wait CLUSTER [--since TIME] [--until TIME]` summarizes how long your
+jobs waited, grouped by native partition, account and QoS. It reports
+evidence and changes nothing. See [queue waits](configuration.md#queue-waits).
+
+## Preferences
+
+```sh
+molq preset set lammps-gpu --value @lammps-gpu.json
+molq preset list
+molq preset remove lammps-gpu
+molq project set hpc /home/me/proj --account chem-2026 --note "grant 42"
+molq project list hpc
+molq project remove hpc /home/me/proj
+```
+
+`project set` takes `--account`, `--partition` and `--qos` shortcuts or a full
+`--defaults JSON`. See [preferences](configuration.md#preferences) for the
+precedence order.
 
 ## Destinations and diagnostics
 
