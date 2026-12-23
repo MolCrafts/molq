@@ -1,138 +1,452 @@
 # Lavas
 
-Lavas is an [external Scheduler](external-schedulers.md) shipped in the molq package as `molq.lavas`. molq's Go serve process starts
-`molq-scheduler-lavas` as a long-lived child process for each Lavas cluster.
-It forwards every Scheduler call to the child as JSON-RPC 2.0 over stdio, using
-the `scheduler.*` methods in molq's contract. The Go core has no Lavas code.
+Lavas support in the molq package (`molq.lavas`) is built on molq's two hooks:
+
+- **Job submission**: an [external Scheduler](external-schedulers.md)
+  (`molq-scheduler-lavas`) that runs each Job on a Lavas agent sandbox.
+- **Image building**: the `lavas` [image preparer](external-schedulers.md#image-preparation)
+  (`molq.image_preparers` entry point, `molq.lavas.image:LavasImagePreparer`),
+  which builds digest-addressed images with Lavas ImageBuild.
+
+Lavas is an external Scheduler shipped in the molq package as `molq.lavas`. molq's Go serve process starts `molq-scheduler-lavas`
+as a long-lived child process for each Lavas cluster and forwards every
+Scheduler call to it as JSON-RPC 2.0 over stdio (the `scheduler.*` methods in
+molq's contract). The Go core has no Lavas code.
+
+Each molq Job runs on one **Lavas agent sandbox**, following the
+willmat-pipeline agent-sandbox specification (`scheduler/adapters/rollout.py`
+`make_config` and the question-review `run`, `scheduler/service/cpu_budget.py`).
+The sandbox mounts no shared storage: the run directory is staged in through
+the sandbox file API and staged back out before the sandbox is deleted. The
+plugin talks raw HTTP and does not depend on the `lavas` SDK; the wire shapes
+below are confirmed from the SDK source (lavas 0.12.0) and runara's Lavas
+backend, which willmat/taskpipeline use.
+
+## Lifecycle
+
+```
+submit      whoami == owner -> [CPU reservation] -> CreateSandboxTemplate molq-<run_id>
+            -> CreateAgentSandbox (labels) -> state queued
+query       PENDING                      -> queued
+            RUNNING, nothing started     -> upload bundle, start script:
+                                            lock, guard, unpack, launch detached -> running
+            RUNNING, command running     -> running
+            RUNNING, exit code recorded  -> stage out (tar, sha256, safe unpack)
+                                            -> receipt -> verified cleanup -> terminal
+            EXPIRED / FAILED / DELETED   -> receipt -> verified cleanup -> timed_out/failed
+cancel      whoami == owner -> receipt (cancelled) -> verified cleanup -> accepted
+```
+
+The plugin keeps no memory between calls. Everything it needs is on the
+platform or in the run directory, so each step is idempotent: repeated
+queries, concurrent queries and a restarted plugin all continue where the last
+call stopped.
+
+- **Start lock.** The start script creates `/var/tmp/molq-lavas/<run_id>` in
+  the sandbox with `mkdir`; only the call that creates it unpacks and launches.
+  A second call finds it and removes only its own upload.
+- **Host lock.** Within the serve host, one `flock` per run
+  (`$TMPDIR/molq-lavas-locks/<run_id>.lock`) serializes start, stage-out,
+  cleanup and cancel. A query that finds the run locked reports it as is
+  (`native_diagnostic.phase = "busy"`) without waiting. The lock dies with
+  the process.
+- **Receipt.** `<run dir>/.molq-lavas.json` records the outcome (state, exit
+  code, failure reason) before cleanup, and `cleanup_verified` after it. A
+  terminal state is reported only from a receipt whose cleanup is verified.
+- **Submission record.** `<run dir>/.molq-lavas-submit.json` holds the job
+  spec and molq's allocation script, which the start step needs.
+
+Staging runs inside a query. The serve process waits at most
+`external.timeout_seconds` (set it above `transfer_timeout_seconds`, for
+example 600) and 120 s for one shared query. If it stops waiting, the plugin
+still finishes the step; the next query either finds the run busy or reports
+the outcome from the receipt. Nothing is lost by an interrupted query: an
+unfinished step is redone.
+
+Lavas removes a deleted sandbox from `ListAgentSandboxes`. A query for a
+sandbox Lavas no longer lists is answered from the receipt in the project's
+run directories, so a finished run stays observable (and an unverified
+cleanup is retried) after its sandbox is gone. Lock files are small and stay
+in `$TMPDIR` until the OS cleans it.
 
 ## Mapping
 
-| molq | Lavas job |
+| molq | Lavas agent sandbox |
 |---|---|
-| `execution.container.image` (digest only) | `HeadSpec.Image`. `validate` rejects a Job without `container` |
-| `execution.container.env` / `.workdir` | `HeadSpec.Env` / `cd` in the wrapper (Lavas has no workdir field) |
-| `resources.tasks × cpus_per_task`, `memory_bytes` | `HeadSpec.Resources.Cpu`, `.Memory` (GiB, rounded up). GPU, `nodes > 1` and `time_limit_seconds` are rejected |
-| units | A single plain argv unit is executed directly. Anything else runs molq's own allocation script (sequence/parallel/env/MPI launcher), received as `allocation_script` |
-| `request_key` | label `molq-request-key`. `recover_submission` looks jobs up by name, run-ID label and this label |
-| job name | `molq-<run_id>` (deterministic) |
-| platform retries | `RetryCount = 0`, `MaxRetryTimes = 0` |
-| storage | `StorageSpec` from `config.storage`. The job directory must lie under `storage.shared_roots`. With `isolate: "job_dir"` (default) only the run directory is mounted (see below) |
-| `execution.container.mounts` | Extra `MountOverrides` (for example a read-only input). `target` must equal the shared root that contains `source` |
-| state | `JOB_STATE_*` normalised to molq states. The raw value goes in `raw_state`, and `Message`/`Reason` go in `native_diagnostic` |
-| logs | The wrapper redirects to `<directory>/stdout` and `<directory>/stderr` on shared storage |
+| `execution.container.image` (digest only) | Template `Spec.Image`: the `repo:tag` resolved from Harbor (see [Image resolution](#image-resolution)). `validate` rejects a Job without `container` or with an image outside the internal Harbor |
+| `resources.tasks × cpus_per_task`, `memory_bytes` | `Spec.Resources.Cpu`, `.Memory` exactly as asked (memory rounded up to GiB); molq adds no headroom, floor or cap, and Lavas decides what fits. Without `memory_bytes` no `Memory` is sent |
+| `resources.accelerators` (kind `gpu`) | `Spec.Resources.Gpu`, the sum of the quantities; a `model` becomes `MachineTypes`. Other kinds are rejected. Without accelerators `Gpu` is 0, as in willmat |
+| `resources.nodes` | Must be 1 |
+| `resources.time_limit_seconds` | Sandbox lifetime = limit; without a limit, `lifetime_seconds`. Lavas counts the wire field `TtlSeconds` in **minutes**, so molq sends the lifetime divided by 60 and rounded up. Must be more than `stage_reserve_seconds` (it includes staging). The command is stopped `stage_reserve_seconds` before the sandbox expires and the run is reported `timed_out` |
+| `scheduling.partition` | `Spec.Resources.ResourceGroup`; omitted, the cluster's `resource_group` |
+| (cluster) `user_group` | `Spec.Resources.UserGroup` |
+| `scheduling.name` | label `molq-name` |
+| `execution.container.env` | `Spec.Env` and exported by the runner, on top of willmat's `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS` = 1 and `OMPI_ALLOW_RUN_AS_ROOT(_CONFIRM)` = 1 (the job wins) |
+| `execution.container.workdir` | The runner `cd`s there; default the run directory |
+| `execution.container.mounts` | Read-only inputs, copied into the sandbox at `target` before start. `read_only` is required and `source` must be under a shared root |
+| units | A single plain argv unit is executed directly. Anything else runs molq's allocation script |
+| `request_key` | label `molq-request-key`. `recover_submission` finds sandboxes by run-ID label and this label |
+| storage | `Spec.Storage = {"ExcludeMountPaths": exclude_mount_paths}`. willmat's `storage_types: []` and `mount_overrides: []` are empty, so (as runara sends them) no storage type and no override is selected |
+| template/sandbox | Template `molq-<run_id>` (`Replicas 0`, `PreemptionClass PROTECTED`, SDK defaults). Labels on both: `managed-by=molq`, `molq-run-id`, `molq.image-digest` |
+| native ID | The sandbox ID (`agent-sandbox-...`) |
+| `connect` | Unsupported: an agent sandbox exposes an HTTP runtime, not SSH |
 
-All Lavas wire shapes live in `src/molq/lavas/request.py` and `http.py`. They
-are confirmed from the official SDK source (lavas 0.12.0):
+### Wire shapes
 
-- Base URL `http://api.lavas.will`. Auth header `X-API-Key`.
-- The `/dynamic` envelope is `{RetCode, Msg, ReqUuid, Result}`.
-- `CreateJob` is sent as `{"Action": "CreateJob", "job": {...}}`.
-- `CancelJob` takes `{"id"}`.
-- `ListJobs` is a `GET` with `filter`, `page`, `pageSize` and `orderBy`.
-  `filter` is `JobFilter` JSON (`name`, `id`, `label: "k=v"`, `state`) with
-  snake_case keys, as the SDK serialises it.
-
-Job states map to molq states as follows:
-
-| Lavas `JOB_STATE_*` | molq state |
-|---|---|
-| `ACCEPTED`, `PENDING`, `INITIALIZING` | `queued` |
-| `RUNNING`, `UNHEALTHY`, `RESTARTING`, `RECOVERING` | `running` |
-| `SUCCEEDED`, `FINISHED` | `succeeded` |
-| `FAILED`, `ERROR_FINISHED` | `failed` |
-| `CANCELLED` | `cancelled` |
-| `UNSPECIFIED`, `EVICTED`, `DELETED` | `unknown` (not terminal) |
-
-A job deleted by `ttl_seconds` loses its final state, so keep the TTL longer
-than any wait.
-
-Mutation outcomes are decided like this:
-
-- Nothing was sent (connect failure, TLS failure, pin mismatch, or a missing
-  key): the mutation was not applied.
-- HTTP 400/401/403/422, or a `RetCode` of 1xxxx (auth) or 20001 (INVALID_PARAMS): rejected
-  (`SUBMISSION_REJECTED` / `CANCEL_REJECTED`), not applied.
-- The request was sent but no trustworthy answer came back, any other HTTP
-  status (408, 409, 429, 5xx, ...), or any other `RetCode`: `OUTCOME_UNKNOWN`. molq then reconciles through
-  `recover_submission`, which looks the job up by name, run-ID label and
-  request-key label.
-
-Two things are still unconfirmed:
-
-- Lavas exposes no exit code, so `exit_code` is always null.
-- Logs are not read through the API (`GetLogs`). The wrapper writes them to
-  shared storage.
-
-## Storage isolation
-
-With `storage.isolate: "job_dir"` (the default), a job sees only two things:
-
-- Its own run directory, mounted read-write through
-  `StorageSpec.MountOverrides[{MountPath: <root>, SubPath: <relative run dir>, ReadOnly: false}]`.
-- Any declared `container.mounts`, for example
-  `{"source": "/results/agent/run1/out", "target": "/results", "read_only": true}`.
-
-Every other root in `shared_roots` is added to `ExcludeMountPaths`.
-
-Lavas can only mount storage at its own mount paths. Assuming Kubernetes
-`subPath` semantics:
-
-- The run directory appears at the root path inside the container. The wrapper
-  `cd`s there and writes `stdout` and `stderr` there.
-- A mount's `target` must equal the shared root that contains its `source`.
-- Each root takes at most one mount.
-- An input cannot share a root with the job directory.
-
-Mounts Lavas cannot place are rejected with `SCHEDULER_UNSUPPORTED`.
-
-Lavas offers no allow-list for storage. Storage types mount their paths unless
-they are excluded, and the SDK does not say whether an empty
-`WithStorageTypes` means "nothing" or "default" (its default is
-`["all-flash", "hdd"]`). Isolation therefore works as a deny-list and fails
-closed:
-
-- `storage.mount_paths` must list every mount path the storage types bring
-  into a job, including every shared root.
-- Each listed path that the job does not use is added to `ExcludeMountPaths`.
-- While `mount_paths` is empty, `submit` refuses with `SCHEDULER_UNSUPPORTED`.
-  `render` still works for dry runs.
-`isolate: "none"` mounts the storage types whole and allows no `mounts`.
-
-Unconfirmed:
-
-- The exact `SubPath` semantics: assumed to be a relative path, created by the
-  kubelet if it is missing, with its contents shown at `MountPath`.
-- Whether one `MountPath` accepts several overrides.
+- Base URL `http://api.lavas.will`, header `X-API-Key`. `/dynamic` answers
+  `{RetCode, Msg, ReqUuid, Result}`.
+- `CreateSandboxTemplate`: `{"Action", "Name", "Spec", "Replicas", "IsPublic",
+  "Description", "Labels", "PreemptionClass"}`.
+- `CreateAgentSandbox`: `{"Action", "TemplateRef", "TtlSeconds", "Labels"}`. `TtlSeconds` is in minutes on the platform, whatever its name says.
+- `ListAgentSandboxes`: `{"Action", "page_size", "page_number", "id",
+  "label_selector"}` → `{"Sandboxes", "TotalCount"}`.
+- `DeleteAgentSandbox {"id"}`, `DeleteSandboxTemplate {"name"}`,
+  `GetSandboxTemplate {"name"}`. A missing template answers RetCode 20003
+  with `code = NotFound`.
+- Sandbox runtime, below `Status.Endpoint`
+  (`/sandbox/<cluster>/<namespace>/<id>/<port>/`) on the same base URL:
+  `POST execute/stream/v2 {"command"}` (NDJSON events, output in
+  `data_base64`, one `exit` event), `POST upload` (multipart `file`, lands in
+  `AGENT_SANDBOX_WORKDIR`, `/app`), `GET download/<name>` (relative to that
+  directory). Pieces are half of `AGENT_SANDBOX_MAX_UPLOAD_BYTES` /
+  `AGENT_SANDBOX_MAX_DOWNLOAD_BYTES` (32 / 64 MiB).
 
 ## What a job receives
 
-- The image is `container.image`, a digest reference. The platform pulls it.
-  molq-lavas passes no registry credentials.
-- `HeadSpec.Env` is exactly `container.env`.
-- The command runs molq's allocation script, which exports `execution.env` and
-  each unit's `env`.
-- Nothing else is added. `submit` refuses (`INVALID_INPUT`) when any of these
-  environments, or the script, contains the Lavas API key or a variable with
-  the same name as `api_key_env`.
+No shared storage is mounted. Before the command starts, the plugin uploads
+one gzip tar and the start script unpacks it at `/`:
 
-Residual risk:
+- the run directory at **its host path** (so absolute paths in the job stay
+  valid), with whatever the host run directory holds, minus the plugin's own
+  files;
+- each declared input (`container.mounts`), copied from its host `source` to
+  its `target`;
+- the runner (`run.sh`) and molq's allocation script in
+  `/var/tmp/molq-lavas/<run_id>`.
 
-- Lavas may inject its own variables or credentials into job pods. This is not
-  verified.
-- A verifier image with the ground truth baked in lives in Harbor. Trial and
-  agent jobs must never be given registry credentials, and must not be able to
-  pull that image name from inside the job.
+**Fail closed.** Before unpacking anything, the start script checks that no
+configured shared root is visible in the sandbox (`test -e` on each, like
+willmat's private-bundle guard). If one is, the job never starts and the run
+ends `failed` with a diagnostic, after cleanup.
+
+The runner starts detached (`nohup setsid bash run.sh &`, grouped with
+`{ ...; }`), redirects the command's output to `<run dir>/stdout` and
+`<run dir>/stderr`, and writes the exit code to the control directory when
+the command ends. The command runs under `timeout` until `stage_reserve_seconds`
+before the sandbox's `ShutdownTime`.
+
+`submit` refuses (`INVALID_INPUT`) a job whose environments or script contain
+the Lavas API key or a variable named like `api_key_env`. No registry
+credentials are passed; Lavas pulls the image.
+
+## What comes back
+
+When the exit code is recorded (or the runner died without one), the plugin
+packs the sandbox run directory (`tar -czf`), reads its SHA-256 and size,
+downloads it (split into pieces when large), checks the checksum, and unpacks
+it following willmat `extract_submission`:
+
+- only regular files and directories with relative paths inside the archive;
+  devices, FIFOs, absolute paths, `..` and links pointing outside are refused;
+- a link to a regular file in the same archive becomes a copy, never a host
+  link;
+- the total size is bounded by `max_output_bytes`;
+- the archive is unpacked into a fresh sibling directory first, and only a
+  fully valid archive replaces entries of the host run directory. The
+  plugin's receipt and submission record are never taken from the archive.
+
+A refused archive ends the run `failed` (`stage-out refused: ...`) with the
+host run directory untouched. A transient failure (network, checksum
+mismatch) is retried by the next query.
+
+## States
+
+| Situation | molq state |
+|---|---|
+| `PENDING` | `queued` |
+| `RUNNING` (starting, running, staging) | `running` |
+| `CHECKPOINTING`, `SUSPENDED`, `RESTORING` | `running` |
+| exit 0, staged out, cleanup verified | `succeeded`, `exit_code` 0 |
+| exit ≠ 0 | `failed`, `exit_code`, `failure_reason: failed` |
+| stopped at the deadline | `timed_out`, `failure_reason: timeout` |
+| runner ended without an exit code | `failed`, results still staged out |
+| guard failed, or stage-out refused | `failed` with `native_diagnostic.error` |
+| `EXPIRED` before staging out | `timed_out` (results lost) |
+| `FAILED` / `DELETED` before staging out | `failed` (results lost) |
+| cancelled | `cancelled` |
+| outcome known, cleanup **not** verified | `unknown`, `native_diagnostic.cleanup_verified: false` |
+| no `project_root` in the query (for example `history`) | the sandbox state only; never terminal |
+
+`raw_state` is `SANDBOX_STATE_<state>`, with `/<phase>` while the plugin
+works on the run and `/finished` once it reports a final outcome.
+
+## Cleanup
+
+Exactly as willmat:
+
+1. `POST /api_keys/verify`; the username must equal `owner`. Otherwise
+   nothing is deleted.
+2. Delete every sandbox labelled `managed-by=molq, molq-run-id=<run_id>`
+   whose state is not `DELETED`/`EXPIRED`, and the template `molq-<run_id>`.
+3. List again. Cleanup is verified only when every remaining sandbox is
+   `DELETED`/`EXPIRED` and `GetSandboxTemplate` answers NotFound.
+
+An unverified cleanup is recorded in the receipt and reported as `unknown`
+with the remaining resources; each later query retries it. `cancel` is the
+same verified delete: unverified, it raises `OUTCOME_UNKNOWN`; under another
+account it raises `PERMISSION_DENIED`.
+
+If `CreateAgentSandbox` itself ends with an unknown outcome and no sandbox
+exists, the template `molq-<run_id>` (labelled like the sandbox, 0 replicas,
+holding no resources) stays until it is deleted by hand.
+
+## CPU budget
+
+With `cpu_budget` set to a willmat cpu-budget settings file
+(`{"enabled", "max_cpu", "state"}`, for example willmat's
+`configs/cpu-budget.runtime.json`), `submit` reserves the sandbox CPUs in the
+same SQLite ledger willmat uses (`reservations` table: `kind='sandbox'`,
+`owner='molq:<run_id>'`), binds the sandbox ID after creation, and releases
+the row only after verified cleanup. A submit that does not fit is rejected
+(`SUBMISSION_REJECTED`, with `used_cpu`/`max_cpu`) without waiting; nothing is
+created. A creation that was rejected or never sent releases the row; an
+unknown outcome keeps it. willmat's reaper never touches these rows.
+
+## Image resolution
+
+Lavas pulls only `repo:tag` and refuses digests, while a molq Job names
+`repo@sha256:<64 hex>`. For each render and submit the plugin resolves the
+tag:
+
+1. **Override.** An `image_tags` entry for the exact reference is used as is
+   (it may name any registry). It is checked against Harbor only with
+   `harbor_check: true`.
+2. **Built images.** An image the `lavas` preparer built is named by its
+   entry in the `built_images` registry file (`<repo>@sha256:<digest>` →
+   `<repo>:pipeline-*` target tag). This is the only way to resolve an image
+   in a **private** Harbor project, which anonymous reads cannot see.
+3. **Harbor.** Otherwise the image must be on the configured Harbor
+   (`harbor.host`; a `harbor.aliases` host is rewritten to it). The plugin
+   reads the artifact by digest, anonymously:
+   `GET <harbor api>/api/v2.0/projects/<project>/repositories/<repo, URL-encoded twice>/artifacts/sha256:<digest>?with_tag=true&with_immutable_status=true`,
+   and picks one of its tags, in this order:
+   - `pipeline-*`, the content-addressed tag of the `lavas` image preparer;
+   - `mirror-*`, willmat's content-addressed mirror tag;
+   - a tag Harbor marks immutable;
+   - any other tag, by name.
+
+   `latest` is never used. A digest Harbor does not know, or one with no
+   usable tag, is refused (`SCHEDULER_UNSUPPORTED`); an unreachable Harbor is
+   `SCHEDULER_UNAVAILABLE`.
+4. **Check before create.** Right before `CreateSandboxTemplate`, `submit`
+   reads the chosen tag again (`.../artifacts/<tag>`) and refuses
+   (`SUBMISSION_REJECTED`) a tag that no longer names the pinned digest. This
+   is always done for a Harbor- or `built_images`-resolved tag and, with
+   `harbor_check`, for an override. When Harbor denies the read (401/403) of
+   a `built_images` tag, the check relies on the build receipt instead: the
+   receipt named by the entry must still record `state: SUCCEEDED`, this
+   image and this target, or the submission is refused.
+
+`submit` records how the tag was chosen and checked under `image`
+(`reference`, `tag`, `source`, `check`) in `<run dir>/.molq-lavas-submit.json`.
+`render` needs Harbor (no key) unless the image has an override or a
+`built_images` entry.
+
+## Image preparation (`lavas` preparer)
+
+The preparer follows willmat-pipeline `images/build.py` (with
+`images/lavas_api.py`, `images/mirrors.py` and `scheduler/deployment.py`). It
+talks raw HTTP like the Scheduler and does not use the `lavas` SDK.
+
+```python
+import os
+from molq.image import ImageRequest, plan_image, prepare_image
+
+os.environ["LAVAS_CLUSTER_FILE"] = "/path/to/lavas-cluster.json"
+request = ImageRequest(
+    profile={"context": "/abs/path/to/context", "family": "smoke"},
+    target="lavas",
+)
+plan = plan_image(request, "lavas")      # reads Harbor only; builds nothing
+image = prepare_image(request, "lavas")  # repo@sha256:<digest> pushed to Harbor
+```
+
+### Request
+
+| `ImageRequest` field | Meaning |
+|---|---|
+| `profile.context` | Absolute build-context directory with a `Dockerfile` (required) |
+| `profile.family` | Image family, `[a-z0-9][a-z0-9-]{0,48}` (required). No other profile keys are accepted |
+| `platform` | Must be `linux/amd64` |
+| `target` | Optional; when set it must equal the cluster definition's `name` |
+| `lock` | Optional `details` of an earlier `PreparedImage`. With the same target and context digest, and Harbor still mapping the target tag to the locked digest, it is returned without contacting Lavas. Another target/context is `INVALID_INPUT`; a moved tag is `IMAGE_TARGET_CHANGED` |
+
+The preparer reads the cluster definition named by `$LAVAS_CLUSTER_FILE` (or
+passed as `LavasImagePreparer(cluster_file)`); its `external.config` must have
+an `image_build` section. The API key comes from `api_key_env`, as for the
+Scheduler.
+
+### Rules (willmat `images/build.py`)
+
+| willmat | molq `lavas` preparer |
+|---|---|
+| `prepare`: ordinary unlinked files only; no `private`, `.git`, `.env`, `auth.json`, `credentials.json`; `Dockerfile` required | Same (`INVALID_INPUT`) |
+| `prepare`: every external `FROM` matches `.+@sha256:<64 hex>` (stage aliases allowed) | Same; refused with `all external FROM images must be digest pinned` |
+| Context identity: SHA-256 of the sorted `{path: sha256}` JSON | Same (`context_sha256`) |
+| Target `<harbor>/<prefix>-<family>:pipeline-<digest[:16]>`, prefix `[a-z0-9][a-z0-9-]*(/[a-z0-9][a-z0-9-]*)+` | Same, prefix `image_build.repository_prefix` |
+| Build key: the context digest for willmat's legacy project, else SHA-256 of the target; name `wm-image-<family[:24]>-<key[:16]>` | Always SHA-256 of the target (molq has no legacy project); same name, so a molq build and a willmat build of the same target are the same ImageBuild |
+| `registry`: aliases rewritten, other registries refused, anonymous Harbor API without TLS verification | Same; TLS per `insecure_skip_verify`/`ca_file` |
+| `resolve_build_base`: verified mirror replaces the base (`preferred_entry`); tags from the mirror record, else Harbor by digest (digest must match); `sorted(tags, key=(tag == "latest", tag))[0]`; the tag is re-read and must be the pinned digest | Same (mirror map `image_build.mirrors`, verified with willmat's `load` rules). willmat's `images/catalog.json` tag hints are not used; Harbor's tag list is. The transport reference uses the canonical host. A moved tag is `IMAGE_BASE_CHANGED`; a base outside Harbor or without tags is `INVALID_INPUT` |
+| `render_backend_dockerfile`: `FROM` and `--from=` pinned references become transport tags | Same; the rendered file is `Dockerfile.lavas` in the receipt directory |
+| Lavas receives only the Dockerfile text | Local `COPY`/`ADD` sources are refused (`--from=`, heredocs and remote `ADD` URLs are allowed) |
+| `require_lavas_owner` before any build call | `POST /api_keys/verify`; another username is `PERMISSION_DENIED` |
+| Receipt under a per-build-key `flock`; a receipt without an ID is reconciled by exact name + target, ambiguity refuses; a `rejected_before_create` receipt is moved aside | Same, in `<receipts>/<family>/<build key>/receipt.json` with lock `<build key>.lock` |
+| No receipt: an existing target in Harbor is refused; an ImageBuild with the same name and target is reused; otherwise the context is re-hashed and must be unchanged before create | Same, except that an existing ImageBuild is looked up before the Harbor target, so a target pushed by that build is adopted rather than refused |
+| CPU reservation `kind='image'` before create, bound to the build ID, released on a terminal state or when the backend rejected and nothing exists | Same, with `cpu_budget`; owner `molq:image:<build key>` |
+| Poll `GetImageBuild` to `SUCCEEDED`/`FAILED`/`CANCELLED`/`DELETED`; on expiry cancel the build it created | Same (`image_build.timeout_seconds`, `poll_seconds`); expiry is `IMAGE_BUILD_TIMEOUT` |
+| After success: logs saved, `check_build_bases`, target digest from Harbor, `image = repo@digest`, `catalog_entry` | Same; `logs.json`, `receipt.json`; returns `PreparedImage` |
+
+`plan` resolves the target, the context digest, every base and the build
+resources, and reports the target's current Harbor digest and any receipt; it
+sends nothing to Lavas and writes nothing.
+
+`prepare` returns `PreparedImage(reference="<harbor>/<prefix>-<family>@sha256:<digest>")`
+with `details`: `image`, `target`, `tag` (`pipeline-*`), `build_id`, `name`,
+`build_key`, `context_sha256`, `rendered_dockerfile_sha256`, `base_images`
+(`requested`, `transport`, `digest`, and mirror provenance), `state`,
+`reused_build` and `receipt`. The receipt directory also holds `plan.json`,
+`spec.json` (the exact `CreateImageBuild` body) and `Dockerfile.lavas`.
+
+A build that ended `FAILED`/`CANCELLED`/`DELETED` is `IMAGE_BUILD_FAILED`, and
+repeating the same context reports the same build again (as in willmat):
+change the context to build anew. Other errors: `IMAGE_BUILD_REJECTED` (Lavas
+refused the create: RetCode 1xxxx/20001, HTTP 400/401/403/422, or willmat's
+backend-validation messages `insufficient target image` and `invalid docker
+image in FROM instruction`; when the exact name and target are absent the
+reservation is released and the next call retries), `OUTCOME_UNKNOWN` (create sent without
+a trustworthy answer; the next call reconciles by name),
+`IMAGE_BACKEND_UNAVAILABLE` (Lavas or Harbor unreachable on a read).
+
+### Private target project
+
+A Lavas account may only push to projects it owns; on this deployment that is
+`personal-<user>`, which can be private (anonymous Harbor reads answer 401).
+With `image_build.digest_from_build_log: true` (wisehub's `[harbor]
+digest_from_build_log` convention) the preparer then deviates from willmat,
+which reads the target from Harbor:
+
+| willmat (target read from Harbor) | molq with a private target |
+|---|---|
+| An existing target tag without a receipt is refused | Harbor cannot say; existence and reuse are decided by ImageBuild records (exact name and target) and the receipts. The receipt records `target_check` |
+| Outcome from `GetImageBuild` | Also from the build log: the target's `pushing manifest for <target>@sha256:… done` line followed by `Scanning supported plugins` is success, `failed to solve` / `did not complete successfully: exit code` is failure (`state_source: build log`). Lavas was observed keeping `ACCEPTED` long after the push. The CPU reservation is then released by willmat's reaper once Lavas reports the build terminal |
+| Digest of the target from Harbor | The build log must name exactly one pushed digest for the exact target (`pushed_digest`), else `IMAGE_DIGEST_UNVERIFIED`. Because Lavas may re-tag a relabelled image after its scan, the digest the tag finally names is read by a **resolve probe**: an ImageBuild `molq-resolve-<stamp>` with `FROM <target>` and `RUN exit 1`, whose log shows `resolve <target>@sha256:… done`; the probe pushes nothing and is cancelled at once, again whenever it leaves a terminal state (Lavas re-runs failed builds; a cancelled probe was observed going back to `PENDING`), and its CPU reservation is released only after three consecutive terminal reads. The returned reference uses the probe's digest; `digest_source` records both |
+| Approved image checked against Harbor on reuse | The receipt is the evidence (`target_check: receipt` for a `lock`) |
+
+Base images stay in public projects and are still read and re-checked
+anonymously. Without `digest_from_build_log`, a 401/403 on the target is
+`IMAGE_BACKEND_UNAVAILABLE` and nothing is created.
+
+Every approved image (public or private) is added to the `built_images`
+registry when the cluster config names one. The file is
+`{"schema_version": 1, "images": {"<repo>@sha256:<digest>": {"tag",
+"build_id", "receipt", "context_sha256", "digest_source", "pushed_digest"}}}`;
+entries are written under a file lock and never change tag.
+
+### Resolving a tag (`resolve`)
+
+`resolve_image(reference, "lavas", target)` returns the digest a Harbor tag
+names now, building and pushing nothing. A reference already pinned by digest
+is returned unchanged. A public tag is read from Harbor anonymously. When
+Harbor answers 401/403 (a private project) and `digest_from_build_log` is set,
+the tag is read with the user's own Lavas account by the same resolve probe
+as above (an ImageBuild `FROM <tag>` / `RUN exit 1`, cancelled at once; the
+owner is verified first). `details.source` says which: `harbor`,
+`lavas resolve probe (Harbor read denied)` or `already pinned`. A missing tag
+is `INVALID_INPUT`; a probe naming no single digest is `IMAGE_DIGEST_UNVERIFIED`.
+
+### Command line (`molq-image`)
+
+The image hook is client-side Python; `molq-image` exposes it to callers in
+other languages, each call printing one JSON object (`{"result": ...}` or
+`{"error": <ErrorData>}`) and exiting 0 or 1:
+
+```bash
+LAVAS_CLUSTER_FILE=/path/to/cluster.json LAVAS_API_KEY=... \
+  molq-image prepare --preparer lavas --target lavas \
+    --profile '{"context": "/abs/context", "family": "smoke"}'
+molq-image resolve --preparer lavas --reference harbor.will/personal-me/molq-x:pipeline-0123456789abcdef
+molq-image plan --preparer lavas --profile @profile.json
+molq-image list
+```
+
+### ImageBuild wire shapes
+
+- `CreateImageBuild`: `{"Action", "ImageBuild": {"Resources": {"Cpu",
+  "Memory", "Gpu": 0, "ResourceGroups", "MachineType": []}, "Dockerfile":
+  <text>, "Name", "ImageNames": [target], "Comment", "Labels"}}` →
+  `{"ImageBuild": {"Id", "Name", "State", "ImageNames", "Namespace", ...}}`.
+- `ListImageBuilds`: `{"Action", "Page": 1, "PageSize": 100, "Sort": null,
+  "Name"}` → `{"ImageBuilds", "TotalSize"}`.
+- `GET /dynamic?Action=GetImageBuild&Id=...`; `CancelImageBuild {"Id"}`;
+  `GET /dynamic?Action=GetLogs&ResourceID=...&ResourceType=image-build&ResourceNamespace=...`.
+- `State` is `IMAGE_BUILD_STATE_<ACCEPTED|PENDING|RUNNING|SUCCEEDED|FAILED|CANCELLED|DELETED>`.
+
+## Configuration
+
+| Key | Meaning |
+|---|---|
+| `api` | Base URL, default `http://api.lavas.will` |
+| `api_key_env` | Variable holding the API key (required) |
+| `resource_group`, `user_group` | Sandbox defaults (required) |
+| `owner` | Lavas account that owns the sandboxes (required) |
+| `shared_roots` | Host roots of job directories (required); each must lie below an `exclude_mount_paths` entry |
+| `exclude_mount_paths` | Default `["/mdata", "/mdata_ec", "/WillRawData4"]` |
+| `lifetime_seconds` | Lifetime without a time limit, default 86400, more than `stage_reserve_seconds` |
+| `stage_reserve_seconds` | Lifetime kept for staging out, default 600 |
+| `max_output_bytes` | Stage-out bound, default 20 GiB |
+| `transfer_timeout_seconds` | One sandbox command or transfer, default 300 |
+| `timeout_seconds` | One control-plane request, default 30 |
+| `cpu_budget` | willmat cpu-budget settings file (optional) |
+| `harbor_check` | Also verify an `image_tags` override tag → digest before create, default false (Harbor-resolved tags are always verified) |
+| `image_tags` | Optional override: `repo@sha256:<digest>` → `repo:tag` of the same repository |
+| `harbor.host` | Internal Harbor host, default `harbor.will` |
+| `harbor.aliases` | Other names of it, default `["harbor.will.wq"]` |
+| `harbor.api` | Harbor API base URL, default `https://<host>` |
+| `harbor.mirror_project` | willmat's mirror project; required with `image_build.mirrors` |
+| `image_build` | Preparer settings; absent, the cluster builds no images |
+| `image_build.repository_prefix` | Required, e.g. `personal-<user>/molq`: a project the Lavas account may push to |
+| `image_build.receipts` | Receipt root, default `$XDG_STATE_HOME/molq-lavas/image-builds` (`~/.local/state/...`) |
+| `image_build.resource_groups` | Build machine resource groups, default `[resource_group]` |
+| `image_build.cpu`, `image_build.memory_gib` | Build machine, default 4 / 16 (willmat `build_cpu`, `build_memory_gib`) |
+| `image_build.timeout_seconds` | Longest wait for a build, default 86400 |
+| `image_build.poll_seconds` | Interval between state reads, default 30 |
+| `image_build.mirrors` | Optional willmat `images/mirrors.json` |
+| `image_build.digest_from_build_log` | The target project is private; see [Private target project](#private-target-project). Default false |
+| `image_build.resolve_timeout_seconds` | Longest wait for a resolve probe, default 900 |
+| `built_images` | Registry file of built images; the preparer writes it, the Scheduler resolves from it (absolute path, optional) |
+| `insecure_skip_verify`, `ca_file`, `pin_sha256` | TLS for `https://` URLs (as before) |
+
+**Migration from the batch-job plugin.** `storage` (types, isolate modes,
+mount paths, shared roots) and `ttl_seconds` are removed and rejected with a
+message. Move `storage.shared_roots` to top-level `shared_roots`, add `owner`,
+and drop the rest.
+
+## Mutation outcomes
+
+- Nothing was sent (connect, TLS or pin failure, missing key): not applied.
+- HTTP 400/401/403/422, or `RetCode` 1xxxx or 20001: rejected
+  (`SUBMISSION_REJECTED` / `CANCEL_REJECTED`), not applied.
+- Anything else after sending: `OUTCOME_UNKNOWN`; molq reconciles through
+  `recover_submission` (run-ID and request-key labels).
 
 ## TLS and credentials
 
-- The internal API is plain HTTP. For an `https://` base URL, TLS is always
-  verified. `ca_file` verifies the chain and hostname against a PEM bundle. `pin_sha256` (hex SHA-256 of the DER leaf certificate) pins the
-  exact server certificate. When the pin is used alone, it replaces CA trust,
-  and the connection closes before any request byte is sent unless the pin
-  matches. There is no option that disables verification.
-- The API key is read only from the environment variable named by
-  `api_key_env`, and only when a request is sent. `render` needs no key and no
-  network. Never put the key in a cluster definition.
+- The internal API is plain HTTP. For `https://`, TLS is verified unless
+  `insecure_skip_verify` (the Lavas manual's setting for `*.will`); `ca_file`
+  and `pin_sha256` work as before.
+- The key is read only from `api_key_env`, only when a request is sent.
+  `render` needs no key; it reads Harbor anonymously unless the image has an
+  `image_tags` override.
 
 ## Read-only connectivity check
 
@@ -141,42 +455,34 @@ molq-scheduler-lavas --check --config lavas-cluster.json
 # {"username": "...", "valid": true}
 ```
 
-The key is read from the variable named by `api_key_env`. This makes one
-`POST /api_keys/verify` call. It prints only the username and whether the key
-is valid. It never prints the key, and it creates nothing.
-
 ## Register the cluster and run a dry run
 
-`lavas-cluster.json` points `external.command` at the `molq-scheduler-lavas`
-script installed with molq, uses `http://api.lavas.will`, and names the key
-variable `LAVAS_API_KEY`. Fill in `user_group` before any real submission.
-
 ```sh
-MOLQ=molq
-REG=./registry.db
-mkdir -p "$(dirname "$REG")"
-
-# 1. Register (once). The registry stores only the destination definition.
-$MOLQ --registry "$REG" cluster register \
-  --definition @lavas-cluster.json
-
-# 2. Dry run: renders the exact Lavas CreateJob JSON. No network, no key needed.
-$MOLQ --registry "$REG" --json job preview lavas \
-  --project-root /shared/project \
+molq --registry ./registry.db cluster register --definition @lavas-cluster.json
+molq --registry ./registry.db --json job preview lavas \
+  --project-root /mdata/<user>/project \
   --spec '{"resources":{"tasks":2,"cpus_per_task":1,"memory_bytes":"4000000000"},
            "execution":{"container":{"image":"harbor.will/wise/compute@sha256:<64 hex>"},
                         "units":[{"id":"main","command":{"kind":"argv","argv":["python","-V"]}}]}}'
 ```
 
-`result.script` in the output is the request body that `job submit` would send.
-Each preview uses a new run ID, so the `molq-<run_id>` name changes from one
-preview to the next.
+`result.script` is the JSON list `[CreateSandboxTemplate, CreateAgentSandbox]`
+that `job submit` would send. Clusters with `transport: none` have no
+serve-side file I/O; read results from the run directory on the serve host.
 
-To serve clients over HTTP instead of temporary stdio runtimes, start
-`$MOLQ serve --registry "$REG"` in an environment where `LAVAS_API_KEY` is set
-(for example `set -a; . lavas.env; set +a` in that shell).
-The plugin inherits the serve process environment.
+## Residual risk and unconfirmed points
 
-Clusters with `transport: none` have no serve-side file I/O. `logs.read`,
-`files.*` and `files.transfer` therefore return `TRANSPORT_UNAVAILABLE`. Read
-the logs from shared storage at the job's `stdout_path`/`stderr_path`.
+- Lavas refuses a target project the account cannot push to with
+  `insufficient target image`. For a private target project the image digest
+  is Lavas' resolve answer and the build log, not a Harbor read; Harbor
+  credentials are not supported. A private image that molq did not build
+  (no `built_images` entry) cannot be resolved; give it an `image_tags`
+  override.
+- The build-log line formats are those observed by wisehub; a Lavas change
+  in them makes a private build `IMAGE_DIGEST_UNVERIFIED` rather than wrong.
+
+- Lavas injects its own environment (proxies, pip index) into sandboxes.
+- The runner is detached with `nohup setsid`; whether the runtime ever kills
+  detached processes is not documented. A runner that disappears without an
+  exit code is reported `failed`.
+- An exit code of 124 at or after the deadline is reported as a timeout.

@@ -1,62 +1,58 @@
-"""The only module that knows Lavas wire field names.
+"""The only module that knows Lavas wire field names (agent sandboxes, ImageBuild).
 
 Shapes are confirmed from the official SDK source (lavas 0.12.0:
-``resources/job/job.py``, ``models/job.py``): ``CreateJob`` posts
-``{"Action": "CreateJob", "job": <Job by PascalCase alias>}``; ``GetJob`` and
-``CancelJob`` take a lowercase ``id``; ``ListJobs`` is a GET whose ``filter`` is
-the SDK's ``JobFilter.model_dump_json()`` (pydantic default: field names, i.e.
-snake_case keys such as ``name``, ``id``, ``label``), with ``page``,
-``pageSize`` and ``orderBy``. Results come back as ``JobItem`` (PascalCase).
+``resources/agent_sandbox/{template,sandbox}.py``, ``models/agent_sandbox.py``)
+and from how runara's Lavas backend drives it for willmat/taskpipeline:
+
+- ``CreateSandboxTemplate`` posts ``{"Action", "Name", "Spec": TemplateSpec,
+  "Replicas", "IsPublic", "Description", "Labels", "PreemptionClass"}``
+  (``SandboxTemplateSpec`` by PascalCase alias, ``exclude_none``, an empty
+  ``Namespace`` dropped).
+- ``CreateAgentSandbox`` posts ``{"Action", "TemplateRef", "TtlSeconds",
+  "Labels"}`` and answers an ``AgentSandboxItem``. ``TtlSeconds`` is counted
+  in minutes by the platform despite its name (see :func:`ttl`).
+- ``ListAgentSandboxes`` posts snake_case ``page_size``, ``page_number``,
+  ``id``, ``label_selector`` (an object) and answers ``{"Sandboxes",
+  "TotalCount", ...}``.
+- ``DeleteAgentSandbox`` takes ``{"id"}``; ``DeleteSandboxTemplate`` and
+  ``GetSandboxTemplate`` take ``{"name"}``.
+- ``Status.State`` is ``SANDBOX_STATE_<PENDING|RUNNING|EXPIRED|FAILED|DELETED|
+  CHECKPOINTING|SUSPENDED|RESTORING>``.
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import re
-import shlex
-from typing import Any, cast
+from typing import Any
 
 from molq.errors import MolqError
 from molq.lavas.config import LavasConfig
-from molq.scheduler_plugin import JobWire
+from molq.scheduler_plugin import unsupported
 
 REQUEST_KEY_LABEL = "molq-request-key"
 RUN_ID_LABEL = "molq-run-id"
 NAME_LABEL = "molq-name"
 MANAGED_LABEL = "managed-by"
+IMAGE_DIGEST_LABEL = "molq.image-digest"
 GIB = 1024**3
-
-# JOB_STATE_* (SDK JobState) -> molq canonical state.
-STATES = {
-    "UNSPECIFIED": "unknown",
-    "ACCEPTED": "queued",
-    "PENDING": "queued",
-    # Pods are being created; the user command has not started.
-    "INITIALIZING": "queued",
-    "RUNNING": "running",
-    # The allocation still exists; the platform reports a degraded or restarting
-    # pod. Retries are off, so a restart is visible as a later terminal state.
-    "UNHEALTHY": "running",
-    "RESTARTING": "running",
-    "RECOVERING": "running",
-    "SUCCEEDED": "succeeded",
-    "FINISHED": "succeeded",
-    "FAILED": "failed",
-    "ERROR_FINISHED": "failed",
-    "CANCELLED": "cancelled",
-    # EVICTED and DELETED do not prove an outcome (an eviction may still end
-    # either way; a TTL deletion hides the final state): non-terminal unknown.
-    "EVICTED": "unknown",
-    "DELETED": "unknown",
+# willmat make_config: thread pools off, MPI may run as root.
+SANDBOX_ENV = {
+    "OMP_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "OMPI_ALLOW_RUN_AS_ROOT": "1",
+    "OMPI_ALLOW_RUN_AS_ROOT_CONFIRM": "1",
 }
+# A sandbox in one of these states holds no resources any more.
+GONE = {"DELETED", "EXPIRED"}
 
 _LABEL_VALUE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$")
 
 
-def job_name(run_id: str) -> str:
-    """Deterministic platform name for one molq run."""
+def template_name(run_id: str) -> str:
+    """Deterministic template name for one molq run (k8s name, <= 63 chars)."""
     return "molq-" + run_id
 
 
@@ -67,314 +63,348 @@ def label_value(value: str) -> str:
     return "sha256-" + hashlib.sha256(value.encode()).hexdigest()[:56]
 
 
-def memory_gib(memory_bytes: str | None) -> int | None:
-    """Bytes per node rounded up to whole GiB (Lavas Resources.Memory)."""
-    if memory_bytes is None:
-        return None
-    return max(1, math.ceil(int(memory_bytes) / GIB))
+def job_labels(run_id: str) -> dict[str, str]:
+    """Labels that select every sandbox and template of one run."""
+    return {MANAGED_LABEL: "molq", RUN_ID_LABEL: run_id}
 
 
-def check_mounts(config: LavasConfig, spec: dict[str, Any]) -> None:
-    """Reject container mounts that Lavas cannot place exactly.
+def state_of(item: dict[str, Any]) -> str:
+    """Bare ``SandboxState`` of a sandbox item (``RUNNING``, ``DELETED``, ...)."""
+    raw = (item.get("Status") or {}).get("State")
+    numeric = {1: "PENDING", 2: "RUNNING", 3: "EXPIRED", 4: "FAILED", 5: "DELETED"}
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return numeric.get(raw, "UNSPECIFIED")
+    return str(raw or "UNSPECIFIED").upper().removeprefix("SANDBOX_STATE_")
 
-    Lavas can only show storage at its own mount paths: a ``MountOverride``
-    replaces what appears at ``MountPath`` with ``<that mount>/<SubPath>``
-    (Kubernetes ``volumeMount.subPath`` semantics, assumed from the SDK field
-    description). So a mount's ``target`` must equal the shared root that
-    contains its ``source``, and each root carries at most one override.
+
+def sandbox_resources(resources: dict[str, Any]) -> dict[str, int]:
+    """The CPUs and memory the job asks for, exactly.
+
+    ``tasks x cpus_per_task`` CPUs and ``memory_bytes`` rounded up to GiB.
+    Nothing is added, floored or capped here: Lavas decides what fits its
+    machines and quotas. Without ``memory_bytes`` no memory is named.
     """
-    mounts = (spec["execution"].get("container") or {}).get("mounts") or []
-    if mounts and config.storage.isolate != "job_dir":
-        raise unsupported_error(
-            "Container mounts need storage.isolate=job_dir on this cluster "
-            "(isolate=project shows only the job's project folder)"
+    cpu = int(resources.get("tasks", 1)) * int(resources.get("cpus_per_task", 1))
+    memory = resources.get("memory_bytes")
+    sized = {"cpu": cpu}
+    if memory is not None:
+        sized["memory_gib"] = math.ceil(int(memory) / GIB)
+    return sized
+
+
+def lifetime(config: LavasConfig, resources: dict[str, Any]) -> int:
+    """``TtlSeconds``: ``time_limit_seconds``, else the cluster's default.
+
+    The lifetime includes staging out, so it must be longer than
+    ``stage_reserve_seconds`` or the command would get no time at all.
+    """
+    limit = resources.get("time_limit_seconds")
+    value = config.lifetime_seconds if limit is None else int(limit)
+    if value <= config.stage_reserve_seconds:
+        raise unsupported(
+            "Lavas sandboxes need time_limit_seconds > stage_reserve_seconds "
+            f"({config.stage_reserve_seconds}): the lifetime includes staging out"
         )
-    roots: set[str] = set()
-    for mount in mounts:
-        source = mount["source"].rstrip("/") or "/"
-        root = config.storage.root_of(source)
-        if root is None:
-            raise unsupported_error(
-                f"Mount source {source} is not under the cluster's shared storage"
-            )
-        if mount["target"].rstrip("/") != root:
-            raise unsupported_error(
-                f"Lavas shows {source} only at its storage mount path {root}; "
-                "set target to that path"
-            )
-        if root in roots:
-            raise unsupported_error(f"Lavas allows one mount per storage path {root}")
-        roots.add(root)
+    return value
 
 
-def unsupported_error(message: str) -> MolqError:
-    """The request cannot be represented on Lavas."""
-    return MolqError("SCHEDULER_UNSUPPORTED", message)
+def ttl(config: LavasConfig, resources: dict[str, Any]) -> int:
+    """The wire ``TtlSeconds`` value, in the unit the cluster reads it in.
 
-
-def storage_layout(
-    config: LavasConfig, spec: dict[str, Any], directory: str
-) -> tuple[dict[str, Any], str]:
-    """``StorageSpec`` for one job and the run directory's path in the container.
-
-    With ``isolate="job_dir"`` the job sees only its own run directory (read
-    write, at the root that contains it) plus declared mounts; every other
-    configured root is excluded.
+    The field's name is the SDK's; the platform reads the number as minutes
+    (operator, 2026-12-01: a sandbox sent 86400 was given sixty days). The
+    lifetime is rounded up to a whole minute so the sandbox never expires
+    before the job's own limit. Clusters that read seconds (``ttl_unit``)
+    get the lifetime unchanged.
     """
-    storage = config.storage
-    result: dict[str, Any] = {
-        "WithStorageTypes": list(storage.types),
-        "ExcludeMountPaths": list(storage.exclude_mount_paths),
-    }
-    if storage.isolate == "none":
-        return result, directory
-    check_mounts(config, spec)
-    home = storage.root_of(directory)
-    if home is None:
-        raise MolqError("INVALID_INPUT", "Job directory is not under shared storage")
-    # isolate=project: the project folder (molq places the job directory at
-    # <project>/.molq/jobs/<run_id>) appears at the shared root; nothing else.
-    shown = directory
-    if storage.isolate == "project":
-        project = directory.rstrip("/").rsplit("/.molq/jobs/", 1)[0]
-        if project == home:
-            raise unsupported_error(
-                f"isolate=project needs a project folder below {home}, not the root itself"
+    if config.ttl_unit == "seconds":
+        return lifetime(config, resources)
+    return math.ceil(lifetime(config, resources) / 60)
+
+
+def check_accelerators(accelerators: Any) -> None:
+    """Lavas gives a container whole GPUs of its machine type: kind ``gpu`` only."""
+    for accelerator in accelerators or ():
+        if accelerator.get("kind") != "gpu":
+            raise unsupported(
+                "Lavas allocates whole GPUs only; accelerator kind "
+                f"{accelerator.get('kind')!r} cannot be represented"
             )
-        shown = project
-    overrides = [
-        {
-            "MountPath": home,
-            "SubPath": shown[len(home) :].lstrip("/"),
-            "ReadOnly": False,
-        }
-    ]
-    for mount in (spec["execution"].get("container") or {}).get("mounts") or []:
-        source = mount["source"].rstrip("/") or "/"
-        root = storage.root_of(source) or ""
-        if root == home:
-            raise unsupported_error(
-                f"Mount source {source} shares storage path {home} with the job "
-                "directory; Lavas allows one mount per storage path"
-            )
-        overrides.append(
-            {
-                "MountPath": root,
-                "SubPath": source[len(root) :].lstrip("/"),
-                "ReadOnly": bool(mount.get("read_only", False)),
-            }
-        )
-    used = {item["MountPath"] for item in overrides}
-    excluded = list(storage.exclude_mount_paths)
-    # Lavas has no allow-list: storage types mount their paths unless excluded.
-    # Exclude every declared mount path and shared root this job does not use.
-    for path in (*storage.mount_paths, *storage.shared_roots):
-        path = path.rstrip("/")
-        if path not in used and path not in excluded:
-            excluded.append(path)
-    result["ExcludeMountPaths"] = excluded
-    result["MountOverrides"] = overrides
-    if storage.isolate == "project":
-        return result, home + directory[len(shown) :]
-    return result, home
 
 
-def container_command(
-    spec: dict[str, Any],
-    directory: str,
-    allocation_script: str,
-    isolated: bool = False,
-) -> str:
-    """Shell command string the container runs.
-
-    ``directory`` is the run directory as the container sees it. The wrapper
-    sends the job's stdout/stderr to ``<directory>/stdout`` and ``/stderr`` on
-    shared storage. A single plain argv unit is executed directly; anything
-    else runs the allocation script that molq rendered.
-    """
-    execution = spec["execution"]
-    container = execution.get("container") or {}
-    units = execution["units"]
-    lines = ["umask 022"]
-    if not isolated:
-        lines.append(f"mkdir -p -- {shlex.quote(directory)} || exit 126")
-    workdir = container.get("workdir") or (directory if isolated else None)
-    if workdir:
-        lines.append(f"cd -- {shlex.quote(workdir)} || exit 126")
-    lines.append(
-        f"exec >>{shlex.quote(directory + '/stdout')} "
-        f"2>>{shlex.quote(directory + '/stderr')}"
+def gpu_count(resources: dict[str, Any]) -> int:
+    """GPUs for the one container (``per_node`` and ``total`` agree on one node)."""
+    return sum(
+        int(item["quantity"])
+        for item in resources.get("accelerators") or ()
+        if item.get("kind") == "gpu"
     )
-    unit = units[0]
-    direct = (
-        len(units) == 1
-        and unit["command"]["kind"] == "argv"
-        and not any(
-            unit.get(key) for key in ("env", "cwd", "launch", "stdout", "stderr")
-        )
-        and not execution.get("env")
-        and not execution.get("cwd")
-    )
-    if direct:
-        lines.append("exec " + shlex.join(unit["command"]["argv"]))
-    else:
-        lines.append("exec bash -c " + shlex.quote(allocation_script))
-    return "bash -c " + shlex.quote("\n".join(lines))
 
 
-def create_job(
+def machine_types(resources: dict[str, Any]) -> list[str]:
+    """Exact machine types an accelerator ``model`` names, in request order."""
+    seen: list[str] = []
+    for item in resources.get("accelerators") or ():
+        model = item.get("model")
+        if model and model not in seen:
+            seen.append(model)
+    return seen
+
+
+def environment(spec: dict[str, Any]) -> dict[str, str]:
+    """Container env: the willmat defaults, overridden by ``container.env``."""
+    container = spec["execution"].get("container") or {}
+    return dict(sorted({**SANDBOX_ENV, **(container.get("env") or {})}.items()))
+
+
+def create_template(
     config: LavasConfig,
     spec: dict[str, Any],
-    directory: str,
-    allocation_script: str,
+    run_id: str,
     request_key: str | None,
+    image: str,
 ) -> dict[str, Any]:
-    """The exact ``CreateJob`` request body that submit sends."""
-    run_id = directory.rstrip("/").rsplit("/", 1)[-1]
-    storage, inside = storage_layout(config, spec, directory)
-    execution = spec["execution"]
-    container = execution["container"]
+    """The exact ``CreateSandboxTemplate`` body that submit sends.
+
+    ``image`` is the ``repo:tag`` Lavas pulls for the job's pinned image
+    (resolved through Harbor or the ``image_tags`` override by the plugin).
+
+    ``Storage`` carries only ``ExcludeMountPaths``: willmat's
+    ``storage_types: []`` and ``mount_overrides: []`` are dropped by runara
+    (empty means unset), so no storage type is selected and no override sent.
+    """
     resources = spec.get("resources") or {}
-    cpus = int(resources.get("tasks", 1)) * int(resources.get("cpus_per_task", 1))
-    labels = {MANAGED_LABEL: "molq", RUN_ID_LABEL: run_id}
+    sized = sandbox_resources(resources)
+    group = (spec.get("scheduling") or {}).get("partition") or config.resource_group
+    wanted: dict[str, Any] = {"Cpu": sized["cpu"]}
+    if "memory_gib" in sized:
+        wanted["Memory"] = sized["memory_gib"]
+    wanted["Gpu"] = gpu_count(resources)
+    types = machine_types(resources)
+    if types:
+        wanted["MachineTypes"] = types
+    wanted.update(ResourceGroup=group, UserGroup=config.user_group)
+    return {
+        "Action": "CreateSandboxTemplate",
+        "Name": template_name(run_id),
+        "Spec": {
+            "Image": image,
+            "Resources": wanted,
+            "Env": environment(spec),
+            "Storage": {"ExcludeMountPaths": list(config.exclude_mount_paths)},
+            "Port": 0,
+            "NetworkPolicy": "default",
+        },
+        "Replicas": 0,
+        "IsPublic": False,
+        "Description": "",
+        "Labels": labels(spec, run_id, request_key),
+        "PreemptionClass": "PREEMPTION_CLASS_PROTECTED",
+    }
+
+
+def labels(
+    spec: dict[str, Any], run_id: str, request_key: str | None
+) -> dict[str, str]:
+    """Labels of a run's template and sandbox."""
+    image = spec["execution"]["container"]["image"]
+    result = {
+        **job_labels(run_id),
+        IMAGE_DIGEST_LABEL: image.rsplit(":", 1)[-1][:63],
+    }
     if request_key:
-        labels[REQUEST_KEY_LABEL] = label_value(request_key)
+        result[REQUEST_KEY_LABEL] = label_value(request_key)
     name = (spec.get("scheduling") or {}).get("name")
     if name:
-        labels[NAME_LABEL] = label_value(name)
-    head: dict[str, Any] = {
-        "Image": container["image"],
-        "Command": container_command(
-            spec, inside, allocation_script, config.storage.isolate != "none"
-        ),
-        "MaxRetryTimes": 0,
-        "Resources": {  # Memory is whole GiB (SDK Resources: int, ge=1)
-            "Cpu": cpus,
-            "Gpu": 0,
-        },
-        "StorageSpec": storage,
-    }
-    memory = memory_gib(resources.get("memory_bytes"))
-    if memory is not None:
-        head["Resources"]["Memory"] = memory
-    if container.get("env"):
-        head["Env"] = dict(sorted(container["env"].items()))
+        result[NAME_LABEL] = label_value(name)
+    return result
+
+
+def create_sandbox(
+    config: LavasConfig,
+    spec: dict[str, Any],
+    run_id: str,
+    request_key: str | None,
+) -> dict[str, Any]:
+    """The exact ``CreateAgentSandbox`` body that submit sends."""
     return {
-        "Action": "CreateJob",
-        "job": {
-            "Name": job_name(run_id),
-            "Framework": "custom",
-            "ResourceGroup": config.resource_group,
-            "UserGroup": config.user_group,
-            "Labels": labels,
-            "RetryCount": 0,  # platform retries are always off
-            "TtlAfterSucceeded": config.ttl_seconds,
-            "TtlAfterFailed": config.ttl_seconds,
-            "HeadSpec": head,
-        },
+        "Action": "CreateAgentSandbox",
+        "TemplateRef": template_name(run_id),
+        "TtlSeconds": ttl(config, spec.get("resources") or {}),
+        "Labels": labels(spec, run_id, request_key),
     }
 
 
-def list_jobs(
+def list_sandboxes(
     *,
-    ids: list[str] | None = None,
-    name: str | None = None,
-    label: str | None = None,
-    states: list[str] | None = None,
+    sandbox_id: str | None = None,
+    selector: dict[str, str] | None = None,
     page: int = 1,
     page_size: int = 100,
-) -> dict[str, str]:
-    """Query parameters of ``GET /dynamic?Action=ListJobs``.
-
-    ``label`` is one ``key=value`` string (SDK ``JobFilter.label``).
-    """
-    query: dict[str, Any] = {}
-    if name:
-        query["name"] = name
-    if ids:
-        query["id"] = ids
-    if label:
-        query["label"] = label
-    if states:
-        query["state"] = states
-    params = {"Action": "ListJobs", "page": str(page), "pageSize": str(page_size)}
-    params["orderBy"] = json.dumps({"create_time": -1})
-    if query:
-        params["filter"] = json.dumps(query)
-    return params
+) -> dict[str, Any]:
+    """``ListAgentSandboxes`` body."""
+    body: dict[str, Any] = {
+        "Action": "ListAgentSandboxes",
+        "page_size": page_size,
+        "page_number": page,
+    }
+    if sandbox_id:
+        body["id"] = sandbox_id
+    if selector:
+        body["label_selector"] = dict(selector)
+    return body
 
 
-def cancel_job(native_id: str) -> dict[str, Any]:
-    """``CancelJob`` body."""
-    return {"Action": "CancelJob", "id": native_id}
+def delete_sandbox(sandbox_id: str) -> dict[str, Any]:
+    """``DeleteAgentSandbox`` body."""
+    return {"Action": "DeleteAgentSandbox", "id": sandbox_id}
 
 
-def job_items(result: Any) -> tuple[list[dict[str, Any]], int | None]:
-    """Jobs and ``Total`` from a ``ListJobs`` result."""
+def delete_template(name: str) -> dict[str, Any]:
+    """``DeleteSandboxTemplate`` body."""
+    return {"Action": "DeleteSandboxTemplate", "name": name}
+
+
+def get_template(name: str) -> dict[str, Any]:
+    """``GetSandboxTemplate`` body."""
+    return {"Action": "GetSandboxTemplate", "name": name}
+
+
+def sandbox_items(result: Any) -> tuple[list[dict[str, Any]], int | None]:
+    """Sandboxes and ``TotalCount`` from a ``ListAgentSandboxes`` result."""
     if not isinstance(result, dict):
         return [], None
-    items = [item for item in result.get("Jobs") or [] if isinstance(item, dict)]
-    total = result.get("Total")
+    items = [i for i in result.get("Sandboxes") or [] if isinstance(i, dict)]
+    total = result.get("TotalCount")
     return items, total if isinstance(total, int) else None
 
 
-def _diagnostic(item: dict[str, Any]) -> dict[str, Any]:
-    pods = []
-    for pod in item.get("Pods") or []:
-        if not isinstance(pod, dict):
-            continue
-        entry = {
-            key: pod[key]
-            for key in ("PodName", "Role", "Phase", "Reason", "Message", "NodeName")
-            if pod.get(key) not in (None, "")
-        }
-        if entry:
-            pods.append(entry)
-    return {"Pods": pods} if pods else {}
+def runtime_env(item: dict[str, Any]) -> dict[str, str]:
+    """The sandbox's resolved container env (runtime limits and workdir)."""
+    spec = (item.get("Status") or {}).get("ResolvedSpec") or {}
+    env = spec.get("Env") or {}
+    return {str(k): str(v) for k, v in env.items()} if isinstance(env, dict) else {}
 
 
-def normalize(item: dict[str, Any], project_root: str | None) -> JobWire:
-    """Convert one platform job into the molq wire job.
-
-    With a project root, the run directory is derived from the run-ID label
-    that submit attached, so log paths point into shared storage.
-    """
-    native_id = str(item.get("Id") or "")
-    raw = str(item.get("State") or "")
-    bare = raw.removeprefix("JOB_STATE_")
-    state = STATES.get(bare, "unknown")
-    run_id = (item.get("Labels") or {}).get(RUN_ID_LABEL)
-    job: dict[str, Any] = {
-        "native_id": native_id,
-        "incarnation": native_id,
-        "state": state,
-        "source": "queue",
-        "raw_state": raw,
-        "exit_code": None,
-        "name": item.get("Name"),
-        "submitted_at": item.get("CreateTime") or None,
-        "started_at": item.get("StartTime") or None,
-        "ended_at": item.get("EndTime") or item.get("FinishTime") or None,
+def diagnostic(item: dict[str, Any]) -> dict[str, Any]:
+    """Sandbox state, reason and message, for an error a person reads."""
+    status = item.get("Status") or {}
+    result = {
+        key: status[key]
+        for key in ("State", "Reason", "Message", "Cluster", "ShutdownTime")
+        if status.get(key) not in (None, "")
     }
-    if state == "failed":
-        job["failure_reason"] = "failed"
-    elif state == "cancelled":
-        job["failure_reason"] = "cancelled"
-    diagnostic = _diagnostic(item)
-    if diagnostic:
-        job["native_diagnostic"] = diagnostic
-    directory = None
-    if (
-        project_root
-        and isinstance(run_id, str)
-        and re.fullmatch(r"[0-9a-f]{32}", run_id)
-    ):
-        directory = project_root.rstrip("/") + "/.molq/jobs/" + run_id
-    if directory:
-        job["workdir"] = directory
-        job["stdout_path"] = directory + "/stdout"
-        job["stderr_path"] = directory + "/stderr"
-    for key in ("submitted_at", "started_at", "ended_at", "name"):
-        if job[key] is not None:
-            job[key] = str(job[key])
-    return cast(JobWire, job)
+    node = (status.get("Runtime") or {}).get("NodeName")
+    if node:
+        result["NodeName"] = node
+    return result
+
+
+def invalid_directory(directory: str) -> MolqError:
+    """The job directory is not one molq-lavas can serve."""
+    return MolqError(
+        "INVALID_INPUT",
+        "Job directory must be <project_root>/.molq/jobs/<run_id> under a shared root",
+        directory=directory,
+    )
+
+
+# -- ImageBuild (image preparer) ------------------------------------------------
+#
+# Shapes from the lavas 0.12.0 SDK (``models/image.py``,
+# ``resources/image/image_build.py``) as willmat-pipeline ``images/lavas_api.py``
+# sends them: ``ImageBuild`` dumped by PascalCase alias without ``None``s.
+
+BUILD_STATES = (
+    "UNSPECIFIED",
+    "ACCEPTED",
+    "PENDING",
+    "RUNNING",
+    "SUCCEEDED",
+    "FAILED",
+    "CANCELLED",
+    "DELETED",
+)
+BUILD_TERMINAL = {"SUCCEEDED", "FAILED", "CANCELLED", "DELETED"}
+
+
+def create_image_build(
+    *,
+    name: str,
+    target: str,
+    dockerfile: str,
+    cpu: int,
+    memory_gib: int,
+    resource_groups: list[str],
+    labels: dict[str, str],
+    comment: str,
+) -> dict[str, Any]:
+    """``CreateImageBuild`` body: the Dockerfile travels as text, no context."""
+    return {
+        "Action": "CreateImageBuild",
+        "ImageBuild": {
+            "Resources": {
+                "Cpu": cpu,
+                "Memory": memory_gib,
+                "Gpu": 0,
+                "ResourceGroups": list(resource_groups),
+                "MachineType": [],
+            },
+            "Dockerfile": dockerfile,
+            "Name": name,
+            "ImageNames": [target],
+            "Comment": comment,
+            "Labels": dict(labels),
+        },
+    }
+
+
+def list_image_builds(name: str) -> dict[str, Any]:
+    """``ListImageBuilds`` body filtered by exact build name (willmat page)."""
+    return {
+        "Action": "ListImageBuilds",
+        "Page": 1,
+        "PageSize": 100,
+        "Sort": None,
+        "Name": name,
+    }
+
+
+def get_image_build(build_id: str) -> dict[str, str]:
+    """``GET /dynamic`` parameters of ``GetImageBuild``."""
+    return {"Action": "GetImageBuild", "Id": build_id}
+
+
+def cancel_image_build(build_id: str) -> dict[str, str]:
+    """``CancelImageBuild`` body."""
+    return {"Action": "CancelImageBuild", "Id": build_id}
+
+
+def image_build_logs(build_id: str, namespace: str) -> dict[str, str]:
+    """``GET /dynamic`` parameters of ``GetLogs`` for an image build."""
+    return {
+        "Action": "GetLogs",
+        "ResourceID": build_id,
+        "ResourceType": "image-build",
+        "ResourceNamespace": namespace,
+    }
+
+
+def build_state(raw: Any) -> str:
+    """Bare ``ImageBuildState`` (``SUCCEEDED``, ...) of a state value."""
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return BUILD_STATES[raw] if 0 <= raw < len(BUILD_STATES) else "UNSPECIFIED"
+    return str(raw or "UNSPECIFIED").upper().removeprefix("IMAGE_BUILD_STATE_")
+
+
+def build_row(item: Any) -> dict[str, Any]:
+    """willmat ``lavas_api.row``: ID, name, state, image names, namespace."""
+    if not isinstance(item, dict) or not item.get("Id"):
+        raise ValueError("image build without Id")
+    return {
+        "id": str(item["Id"]),
+        "name": item.get("Name"),
+        "state": build_state(item.get("State")),
+        "image_names": list(item.get("ImageNames") or []),
+        "namespace": item.get("Namespace") or "",
+    }

@@ -80,6 +80,22 @@ class ImagePreparer(ABC):
     def prepare(self, request: ImageRequest) -> PreparedImage:
         """Return a digest-addressed image, building it if the backend must."""
 
+    def resolve(self, reference: str, target: str | None = None) -> PreparedImage:
+        """Return the digest a tagged ``reference`` names now, building nothing.
+
+        Preparers whose registry needs the user's own account (a private
+        project) read the tag through their backend. The default refuses.
+
+        Raises:
+            MolqError: ``IMAGE_RESOLVE_UNSUPPORTED`` when the preparer cannot
+                resolve tags.
+        """
+        raise MolqError(
+            "IMAGE_RESOLVE_UNSUPPORTED",
+            f"{type(self).__name__} does not resolve image tags",
+            reference=reference,
+        )
+
 
 def _reference_pattern() -> re.Pattern[str]:
     image = contract()["$defs"]["Container"]["properties"]["image"]
@@ -176,6 +192,28 @@ def prepare_image(
         raise MolqError(
             "INVALID_INPUT",
             "Image preparer prepare() must return PreparedImage",
+            returned=type(result).__name__,
+        )
+    validate_reference(result.reference)
+    return result
+
+
+def resolve_image(
+    reference: str, preparer: str | ImagePreparer, target: str | None = None
+) -> PreparedImage:
+    """Resolve a tagged reference to a digest reference through a preparer.
+
+    A reference already addressed by digest is returned unchanged without
+    calling the preparer. The preparer's result must be addressed by digest.
+    """
+    if isinstance(reference, str) and _reference_pattern().fullmatch(reference):
+        return PreparedImage(reference=reference, details={"source": "already pinned"})
+    item = get_preparer(preparer) if isinstance(preparer, str) else preparer
+    result = item.resolve(reference, target)
+    if not isinstance(result, PreparedImage):
+        raise MolqError(
+            "INVALID_INPUT",
+            "Image preparer resolve() must return PreparedImage",
             returned=type(result).__name__,
         )
     validate_reference(result.reference)

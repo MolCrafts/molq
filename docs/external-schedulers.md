@@ -137,7 +137,9 @@ returned host needs.
 Image preparation is a client-side hook and never enters serve or the RPC
 contract. Preparers register under the `molq.image_preparers` entry point group
 and implement `molq.image.ImagePreparer` (`plan`, `prepare`). molq checks that a
-prepared reference is `repo@sha256:<64 hex>` and has no built-in preparer.
+prepared reference is `repo@sha256:<64 hex>` and has no built-in preparer in
+its core; the molq package ships one optional preparer, `lavas`
+([Lavas](lavas.md#image-preparation-lavas-preparer)).
 
 ```python
 from molq.image import ImageRequest, plan_image, prepare_image

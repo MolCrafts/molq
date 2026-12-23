@@ -125,5 +125,7 @@ logs or Shell receipts stay available for manual export. The new runtime does
 not look up old Shell runs through these archives.
 
 SSH connection options belong in OpenSSH configuration. molq does not read
-`MOLQ_*` environment variables. See [watch configuration](plugins.md#defaults)
+`MOLQ_*` environment variables. (The `lavas` image preparer shipped in
+`molq.lavas` reads `LAVAS_CLUSTER_FILE`, the path of its cluster definition;
+see [Lavas](lavas.md#image-preparation-lavas-preparer).) See [watch configuration](plugins.md#defaults)
 for cadence and notification routes.

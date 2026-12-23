@@ -184,10 +184,12 @@ both preserved.
 ## Interactive allocations
 
 To work inside an allocation, as `salloc` does on Slurm, submit a job that
-holds it, then connect with system ssh:
+holds it, then connect with system ssh. This needs a Scheduler that provides
+an SSH destination for allocations (an external Scheduler implementing
+`connect`); the built-in Schedulers and Lavas agent sandboxes do not.
 
 ```sh
-molq job submit lavas --project-root /shared/project -- sleep infinity > submit.json
+molq job submit mycluster --project-root /shared/project -- sleep infinity > submit.json
 jq .result.ref submit.json > ref.json
 molq job ssh --ref @ref.json                # interactive shell
 molq job ssh --ref @ref.json -- nvidia-smi  # one remote command
