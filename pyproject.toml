@@ -38,6 +38,11 @@ Issues = "https://github.com/MolCrafts/molq/issues"
 
 [project.scripts]
 molq = "molq.cli.main:main"
+molq-scheduler-lavas = "molq.lavas.__main__:main"
+molq-image = "molq.image_cli:main"
+
+[project.entry-points."molq.image_preparers"]
+lavas = "molq.lavas.image:LavasImagePreparer"
 
 [project.optional-dependencies]
 dev = [

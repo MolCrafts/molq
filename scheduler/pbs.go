@@ -22,6 +22,9 @@ func NewPBS(target transport.Transport, cluster map[string]any) *PBS {
 }
 
 func (p *PBS) Validate(spec map[string]any) error {
+	if err := rejectContainer(spec, "pbs"); err != nil {
+		return err
+	}
 	if err := p.validate(spec); err != nil {
 		return err
 	}

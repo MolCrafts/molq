@@ -167,6 +167,7 @@ class Execution(TypedDict):
     env: NotRequired[dict[str, str]]
     cwd: NotRequired[str]
     watchdog: NotRequired[Watchdog]
+    container: NotRequired[Container]
 
 
 class JobSpec(TypedDict):
@@ -199,18 +200,52 @@ class TransportDefinition1(TypedDict):
     alias: str
 
 
-TransportDefinition = TransportDefinition0 | TransportDefinition1
+class TransportDefinition2(TypedDict):
+    """Canonical wire shape."""
+
+    kind: Literal["none"]
+
+
+TransportDefinition = TransportDefinition0 | TransportDefinition1 | TransportDefinition2
+
+
+class ExternalScheduler(TypedDict):
+    """Canonical wire shape."""
+
+    command: list[str]
+    name: str
+    timeout_seconds: NotRequired[int]
+    max_concurrency: NotRequired[int]
+    config: NotRequired[dict[str, Any]]
 
 
 class ClusterDefinition(TypedDict):
     """Canonical wire shape."""
 
     name: str
-    scheduler: Literal["shell", "slurm", "pbs", "lsf"]
+    scheduler: Literal["shell", "slurm", "pbs", "lsf", "external"]
     transport: NotRequired[TransportDefinition]
     defaults: NotRequired[Defaults]
     launcher: NotRequired[Literal["srun", "mpirun", "mpiexec"]]
     pbs_dialect: NotRequired[Literal["openpbs"]]
+    external: NotRequired[ExternalScheduler]
+
+
+class ContainermountsItem(TypedDict):
+    """Canonical wire shape."""
+
+    source: str
+    target: str
+    read_only: NotRequired[bool]
+
+
+class Container(TypedDict):
+    """Canonical wire shape."""
+
+    image: str
+    env: NotRequired[dict[str, str]]
+    workdir: NotRequired[str]
+    mounts: NotRequired[list[ContainermountsItem]]
 
 
 class SchedulingDefaults(TypedDict):
@@ -355,13 +390,58 @@ class ClusterRecord(TypedDict):
     """Canonical wire shape."""
 
     name: str
-    scheduler: Literal["shell", "slurm", "pbs", "lsf"]
+    scheduler: Literal["shell", "slurm", "pbs", "lsf", "external"]
     transport: NotRequired[TransportDefinition]
     defaults: NotRequired[Defaults]
     launcher: NotRequired[Literal["srun", "mpirun", "mpiexec"]]
     pbs_dialect: NotRequired[Literal["openpbs"]]
+    external: NotRequired[ExternalScheduler]
     id: str
     revision: int
+
+
+class Connection(TypedDict):
+    """Canonical wire shape."""
+
+    host: str
+    user: NotRequired[str]
+    port: NotRequired[int]
+    proxy_jump: NotRequired[str]
+
+
+class SchedulerJob(TypedDict):
+    """Canonical wire shape."""
+
+    native_id: str
+    incarnation: str
+    state: Literal[
+        "queued", "running", "succeeded", "failed", "cancelled", "timed_out", "unknown"
+    ]
+    source: Literal["queue", "accounting"]
+    raw_state: str
+    exit_code: NotRequired[int | None]
+    failure_reason: NotRequired[
+        Literal[
+            "out_of_memory",
+            "node_failure",
+            "preempted",
+            "timeout",
+            "cancelled",
+            "boot_failure",
+            "deadline",
+            "failed",
+        ]
+    ]
+    native_diagnostic: NotRequired[dict[str, Any]]
+    members: NotRequired[list[SchedulerJob]]
+    workdir: NotRequired[str | None]
+    name: NotRequired[str | None]
+    comment: NotRequired[str | None]
+    stdout_path: NotRequired[str | None]
+    stderr_path: NotRequired[str | None]
+    submitted_at: NotRequired[str | None]
+    started_at: NotRequired[str | None]
+    ended_at: NotRequired[str | None]
 
 
 class MolqHelloParams(TypedDict):
@@ -514,6 +594,12 @@ class JobsCancelParams(TypedDict):
 
 
 class JobsRequeueParams(TypedDict):
+    """Canonical wire shape."""
+
+    ref: JobRef
+
+
+class JobsConnectParams(TypedDict):
     """Canonical wire shape."""
 
     ref: JobRef

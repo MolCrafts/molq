@@ -62,6 +62,12 @@ molq cluster get hpc
 | `slurm` | Nodes, tasks, CPU budgets, memory, time, GPUs, MPS, dependencies, native steps | One accelerator request |
 | `pbs` | OpenPBS JSON/select dialect, even task layout, per-node memory/GPU, time, dependencies | Set `pbs_dialect="openpbs"`; no QoS, reservation, exclusive, model, or MPS mapping |
 | `lsf` | Single node, one CPU per task, time, common scheduling and dependencies | Other layouts, memory, GPU, and MPS requests are rejected |
+| `external` | Whatever the external Scheduler process maps; see [External schedulers](external-schedulers.md) | Defined by that process |
+
+`execution.container` (a `repo@sha256:<digest>` image that is the whole job's
+runtime, with optional `env`, `workdir` and `mounts` of
+`{source, target, read_only}`) is rejected by `shell`, `slurm`, `pbs` and `lsf` with
+`SCHEDULER_UNSUPPORTED`; wrap unit commands with an Apptainer environment there.
 
 Set `launcher` explicitly for MPI. Use `srun` for Slurm native steps, or a site
 `mpirun` / `mpiexec` binding for supported MPI layouts.

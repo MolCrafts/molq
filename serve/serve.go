@@ -101,7 +101,10 @@ func (s *Service) Close() error {
 	for _, flight := range s.queryFlights {
 		flight.cancel()
 	}
+	schedulers := s.schedulers
+	s.schedulers = map[string]scheduler.Scheduler{}
 	s.mu.Unlock()
+	closeSchedulers(schedulers)
 	return s.Registry.Close()
 }
 

@@ -17,6 +17,18 @@ func unsupported(message string) error {
 	return protocol.Fail("SCHEDULER_UNSUPPORTED", message, nil)
 }
 
+// rejectContainer refuses a Job-level image. These Schedulers wrap unit
+// commands (for example with Apptainer) and cannot make an image the
+// allocation's runtime environment, so the field is never silently dropped.
+func rejectContainer(spec map[string]any, name string) error {
+	if _, ok := mapAny(spec["execution"])["container"]; ok {
+		return protocol.Fail("SCHEDULER_UNSUPPORTED", name+" cannot run a Job-level container image; wrap unit commands with an environment such as Apptainer instead", map[string]any{
+			"field": "execution.container", "scheduler": name,
+		})
+	}
+	return nil
+}
+
 func explainedTransport(kind string) bool {
 	switch kind {
 	case "AUTH_REQUIRED", "PERMISSION_DENIED", "TRANSPORT_UNAVAILABLE", "CONNECTION_TIMEOUT":
@@ -91,6 +103,10 @@ func (c *core) nativeWithLabel(ctx context.Context, argv []string, command strin
 
 func (c *core) Requeue(context.Context, Job) error {
 	return unsupported("This scheduler does not support native requeue")
+}
+
+func (c *core) Connect(context.Context, Job) (map[string]any, error) {
+	return nil, unsupported("This scheduler does not provide an SSH destination for allocations")
 }
 
 // stageScript receives a complete script before the target can submit it.
