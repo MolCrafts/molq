@@ -102,7 +102,7 @@ def test_render_is_the_exact_submitted_request(lavas):
     assert sandbox == {
         "Action": "CreateAgentSandbox",
         "TemplateRef": f"molq-{RUN}",
-        "TtlSeconds": 1440,  # minutes: one day
+        "TtlSeconds": 86400,  # seconds: one day
         "Labels": template["Labels"],
     }
     assert lavas.requests == [] and not os.path.exists(directory)
@@ -131,12 +131,12 @@ def test_sandbox_resource_policy(lavas, resources, cpu, memory):
     assert template["Spec"]["Resources"].get("Memory") == memory
 
 
-@pytest.mark.parametrize(("limit", "ttl"), [(3600, 60), (601, 11), (200000, 3334)])
-def test_the_wire_lifetime_is_the_time_limit_in_minutes_rounded_up(lavas, limit, ttl):
+@pytest.mark.parametrize("limit", [3600, 601, 200000])
+def test_the_wire_lifetime_is_the_time_limit_in_seconds(lavas, limit):
     plugin = LavasPlugin(lavas.config)
     resources = {"tasks": 1, "time_limit_seconds": limit}
     _, sandbox = json.loads(plugin.render(spec(resources), where(lavas)[1], SCRIPT))
-    assert sandbox["TtlSeconds"] == ttl
+    assert sandbox["TtlSeconds"] == limit
 
 
 @pytest.mark.parametrize(
@@ -862,6 +862,7 @@ def test_config_harbor_and_image_build():
         {"image_build": {"repository_prefix": "a/b", "extra": 1}},
         {"image_tags": {"harbor.will/a/b:t": "harbor.will/a/b:t"}},
         {"ttl_seconds": 600},  # batch-job key
+        {"ttl_unit": "seconds"},  # always seconds now
         {"owner": None},
         {"shared_roots": ["/home/me"]},  # not excluded from the sandbox
         {"lifetime_seconds": 600},  # not longer than stage_reserve_seconds
@@ -877,5 +878,5 @@ def test_config_rejects(bad):
     with pytest.raises(MolqError) as caught:
         LavasConfig.parse(raw)
     assert caught.value.kind == "INVALID_INPUT"
-    if "storage" in bad:
+    if "storage" in bad or "ttl_unit" in bad:
         assert "removed" in str(caught.value)

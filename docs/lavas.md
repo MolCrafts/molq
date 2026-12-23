@@ -77,7 +77,7 @@ in `$TMPDIR` until the OS cleans it.
 | `resources.tasks × cpus_per_task`, `memory_bytes` | `Spec.Resources.Cpu`, `.Memory` exactly as asked (memory rounded up to GiB); molq adds no headroom, floor or cap, and Lavas decides what fits. Without `memory_bytes` no `Memory` is sent |
 | `resources.accelerators` (kind `gpu`) | `Spec.Resources.Gpu`, the sum of the quantities; a `model` becomes `MachineTypes`. Other kinds are rejected. Without accelerators `Gpu` is 0, as in willmat |
 | `resources.nodes` | Must be 1 |
-| `resources.time_limit_seconds` | Sandbox lifetime = limit; without a limit, `lifetime_seconds`. Lavas counts the wire field `TtlSeconds` in **minutes**, so molq sends the lifetime divided by 60 and rounded up. Must be more than `stage_reserve_seconds` (it includes staging). The command is stopped `stage_reserve_seconds` before the sandbox expires and the run is reported `timed_out` |
+| `resources.time_limit_seconds` | Sandbox lifetime = limit; without a limit, `lifetime_seconds`. molq sends it unchanged as the wire field `TtlSeconds`, which Lavas reads in seconds. Must be more than `stage_reserve_seconds` (it includes staging). The command is stopped `stage_reserve_seconds` before the sandbox expires and the run is reported `timed_out` |
 | `scheduling.partition` | `Spec.Resources.ResourceGroup`; omitted, the cluster's `resource_group` |
 | (cluster) `user_group` | `Spec.Resources.UserGroup` |
 | `scheduling.name` | label `molq-name` |
@@ -97,7 +97,7 @@ in `$TMPDIR` until the OS cleans it.
   `{RetCode, Msg, ReqUuid, Result}`.
 - `CreateSandboxTemplate`: `{"Action", "Name", "Spec", "Replicas", "IsPublic",
   "Description", "Labels", "PreemptionClass"}`.
-- `CreateAgentSandbox`: `{"Action", "TemplateRef", "TtlSeconds", "Labels"}`. `TtlSeconds` is in minutes on the platform, whatever its name says.
+- `CreateAgentSandbox`: `{"Action", "TemplateRef", "TtlSeconds", "Labels"}`. `TtlSeconds` is the sandbox lifetime in seconds.
 - `ListAgentSandboxes`: `{"Action", "page_size", "page_number", "id",
   "label_selector"}` → `{"Sandboxes", "TotalCount"}`.
 - `DeleteAgentSandbox {"id"}`, `DeleteSandboxTemplate {"name"}`,
@@ -428,8 +428,9 @@ molq-image list
 
 **Migration from the batch-job plugin.** `storage` (types, isolate modes,
 mount paths, shared roots) and `ttl_seconds` are removed and rejected with a
-message. Move `storage.shared_roots` to top-level `shared_roots`, add `owner`,
-and drop the rest.
+message. So is `ttl_unit`: molq always sends `TtlSeconds` in seconds. Move
+`storage.shared_roots` to top-level `shared_roots`, add `owner`, and drop the
+rest.
 
 ## Mutation outcomes
 

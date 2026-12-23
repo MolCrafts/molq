@@ -37,12 +37,14 @@ _HOST = re.compile(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]+)?$")
 # willmat images/build.py: the repository prefix of built images.
 _PREFIX = re.compile(r"^[a-z0-9][a-z0-9-]*(?:/[a-z0-9][a-z0-9-]*)+$")
 _PROJECT = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
-# Keys of the batch-job design. They have no meaning on an agent sandbox.
+# Removed keys, rejected with what replaces them.
 _REMOVED = {
     "storage": "agent sandboxes mount no shared storage; use shared_roots "
     "(host roots of job directories) and exclude_mount_paths",
     "ttl_seconds": "a sandbox is deleted after its results are staged out; "
     "use lifetime_seconds for its maximum life",
+    "ttl_unit": "Lavas reads CreateAgentSandbox.TtlSeconds in seconds and molq "
+    "always sends seconds; delete the key",
 }
 
 
@@ -148,9 +150,6 @@ class LavasConfig:
         max_output_bytes: Largest run directory staged back (uncompressed).
         transfer_timeout_seconds: Deadline of one sandbox command or file
             transfer.
-        ttl_unit: How the platform reads ``CreateAgentSandbox.TtlSeconds``:
-            ``"minutes"`` (the default; operator, 2026-12-01) or ``"seconds"``
-            (cluster llmdys, 2026-12-12: a sandbox sent 30 expired 30 s later).
         cpu_budget: Path of a willmat ``cpu-budget`` settings file
             (``{"enabled", "max_cpu", "state"}``). When set, submit reserves
             the sandbox CPUs in that shared ledger and releases them only
@@ -189,7 +188,6 @@ class LavasConfig:
     stage_reserve_seconds: int = 600
     max_output_bytes: int = 20 * 1024**3
     transfer_timeout_seconds: float = 300.0
-    ttl_unit: str = "minutes"
     cpu_budget: str | None = None
     harbor_check: bool = False
     ca_file: str | None = None
@@ -236,7 +234,7 @@ class LavasConfig:
         removed = sorted(set(raw) & set(_REMOVED))
         if removed:
             raise invalid(
-                "fields of the batch-job design were removed: "
+                "removed fields: "
                 + "; ".join(f"{key}: {_REMOVED[key]}" for key in removed),
                 fields=removed,
             )
@@ -296,9 +294,6 @@ class LavasConfig:
         transfer = raw.get("transfer_timeout_seconds", 300)
         if not isinstance(transfer, (int, float)) or not 0 < transfer <= 3600:
             raise invalid("transfer_timeout_seconds must be in (0, 3600]")
-        ttl_unit = raw.get("ttl_unit", "minutes")
-        if ttl_unit not in ("minutes", "seconds"):
-            raise invalid("ttl_unit must be minutes or seconds", field="ttl_unit")
         harbor = _harbor(raw.get("harbor", {}))
         budget = text("cpu_budget", required=False)
         if budget is not None and not budget.startswith("/"):
@@ -318,7 +313,6 @@ class LavasConfig:
             stage_reserve_seconds=reserve,
             max_output_bytes=max_output,
             transfer_timeout_seconds=float(transfer),
-            ttl_unit=ttl_unit,
             cpu_budget=budget,
             harbor_check=flags["harbor_check"],
             ca_file=text("ca_file", required=False),

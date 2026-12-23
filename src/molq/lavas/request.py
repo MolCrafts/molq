@@ -9,8 +9,8 @@ and from how runara's Lavas backend drives it for willmat/taskpipeline:
   (``SandboxTemplateSpec`` by PascalCase alias, ``exclude_none``, an empty
   ``Namespace`` dropped).
 - ``CreateAgentSandbox`` posts ``{"Action", "TemplateRef", "TtlSeconds",
-  "Labels"}`` and answers an ``AgentSandboxItem``. ``TtlSeconds`` is counted
-  in minutes by the platform despite its name (see :func:`ttl`).
+  "Labels"}`` and answers an ``AgentSandboxItem``. ``TtlSeconds`` is the
+  sandbox lifetime in seconds (see :func:`lifetime`).
 - ``ListAgentSandboxes`` posts snake_case ``page_size``, ``page_number``,
   ``id``, ``label_selector`` (an object) and answers ``{"Sandboxes",
   "TotalCount", ...}``.
@@ -93,7 +93,7 @@ def sandbox_resources(resources: dict[str, Any]) -> dict[str, int]:
 
 
 def lifetime(config: LavasConfig, resources: dict[str, Any]) -> int:
-    """``TtlSeconds``: ``time_limit_seconds``, else the cluster's default.
+    """``TtlSeconds`` in seconds: ``time_limit_seconds``, else the cluster's default.
 
     The lifetime includes staging out, so it must be longer than
     ``stage_reserve_seconds`` or the command would get no time at all.
@@ -106,20 +106,6 @@ def lifetime(config: LavasConfig, resources: dict[str, Any]) -> int:
             f"({config.stage_reserve_seconds}): the lifetime includes staging out"
         )
     return value
-
-
-def ttl(config: LavasConfig, resources: dict[str, Any]) -> int:
-    """The wire ``TtlSeconds`` value, in the unit the cluster reads it in.
-
-    The field's name is the SDK's; the platform reads the number as minutes
-    (operator, 2026-12-01: a sandbox sent 86400 was given sixty days). The
-    lifetime is rounded up to a whole minute so the sandbox never expires
-    before the job's own limit. Clusters that read seconds (``ttl_unit``)
-    get the lifetime unchanged.
-    """
-    if config.ttl_unit == "seconds":
-        return lifetime(config, resources)
-    return math.ceil(lifetime(config, resources) / 60)
 
 
 def check_accelerators(accelerators: Any) -> None:
@@ -230,7 +216,7 @@ def create_sandbox(
     return {
         "Action": "CreateAgentSandbox",
         "TemplateRef": template_name(run_id),
-        "TtlSeconds": ttl(config, spec.get("resources") or {}),
+        "TtlSeconds": lifetime(config, spec.get("resources") or {}),
         "Labels": labels(spec, run_id, request_key),
     }
 
