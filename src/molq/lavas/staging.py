@@ -1,15 +1,16 @@
 """What runs inside a sandbox, and how files move in and out of it.
 
-A sandbox mounts no shared storage. Submit-time files travel in one gzip tar
-uploaded through the runtime file API; results travel back as one tar of the
-run directory, checked member by member before anything lands on the host
-(willmat ``collect_submission`` + ``extract_submission``).
+A sandbox mounts no shared storage. Inputs arrive as packs (``molq.lavas.inputs``), the run directory
+in a small bundle, and results travel back as one tar of the run directory,
+checked member by member before anything lands on the host (willmat
+``collect_submission`` + ``extract_submission``).
 
-Inside the sandbox the run directory keeps its host path, so absolute paths in
-the job stay valid. Control files live in ``/var/tmp/molq-lavas/<run_id>``:
-creating that directory is the start lock, ``exit_code`` is written by the
-detached runner when the command ends, and ``guard_failed`` records shared
-storage that was visible when the job was about to start.
+Inside the sandbox the run directory keeps its host path, so absolute paths in the job
+stay valid. Control files live in ``/var/tmp/molq-lavas/<run_id>``: creating
+that directory is the start lock; the detached ``prepare.sh`` puts the inputs
+in place and becomes ``run.sh``, which writes ``exit_code`` when the command
+ends; ``guard_failed`` records shared storage that was visible when the job
+was about to start.
 """
 
 from __future__ import annotations
@@ -22,9 +23,12 @@ import shlex
 import shutil
 import tarfile
 import uuid
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from molq.lavas.inputs import PIECE
 
 CONTROL_ROOT = "/var/tmp/molq-lavas"
 RECEIPT = ".molq-lavas.json"
@@ -33,6 +37,7 @@ SUBMISSION = ".molq-lavas-submit.json"
 PRIVATE = frozenset({RECEIPT, SUBMISSION})
 STATE_MARKER = "molq-state"
 ARCHIVE_MARKER = "molq-archive"
+PIECE_MARKER = "molq-piece"
 
 
 class UnsafeArchive(Exception):
@@ -99,17 +104,78 @@ def runner(
     )
 
 
-def bundle(
-    directory: str,
-    mounts: list[dict[str, Any]],
-    files: dict[str, str],
-) -> bytes:
-    """The stage-in tarball, with members named relative to ``/``.
+def prepare_script(run_id: str, steps: list[str]) -> str:
+    """The detached script that runs ``steps``, then becomes the runner.
 
-    It holds the host run directory (minus the receipt), each declared input
-    (``container.mounts`` source copied to its target), and ``files``
-    (sandbox path -> text, for the control directory). Symbolic links are
-    stored as links, never followed.
+    A step calls ``fail`` when an input cannot be put in place; the job then
+    does not start.
+    """
+    ctl = shlex.quote(control_dir(run_id))
+    return "\n".join(
+        [
+            "#!/bin/bash",
+            f"echo $$ > {ctl}/pid",
+            "set -o pipefail",
+            f'fail() {{ echo "$1" > {ctl}/stage_failed; exit 0; }}',
+            *steps,
+            f"exec bash {ctl}/run.sh",
+            "",
+        ]
+    )
+
+
+def unpack_script(run_id: str, layers: Iterable[list[tuple[str, list[str]]]]) -> str:
+    """Unpack the uploaded pieces of each input layer.
+
+    A layer is a list of ``(root, piece names)``; its last entry holds the
+    directories and is unpacked after the rest, which run eight at a time.
+    """
+    ctl = shlex.quote(control_dir(run_id))
+    steps = [
+        'cd "${AGENT_SANDBOX_WORKDIR:-/app}" || fail workdir',
+        'unpack() { root=$1; shift; mkdir -p "$root" && cat -- "$@" | '
+        'tar -xz --no-same-owner -C "$root" -f - && rm -f -- "$@" || '
+        f": > {ctl}/unpack_failed; }}",
+        f'settle() {{ wait; [ ! -e {ctl}/unpack_failed ] || fail "unpacking an input"; }}',
+    ]
+    for layer in layers:
+        for index, (root, names) in enumerate(layer, 1):
+            line = "unpack " + shlex.join([root, *names])
+            if index == len(layer):
+                steps += ["settle", line, "settle"]
+            else:
+                steps.append(line + " &")
+                if index % 8 == 0:
+                    steps.append("settle")
+    return prepare_script(run_id, steps)
+
+
+def pieces_script() -> str:
+    """List the uploaded pieces: ``molq-piece <size> <name>`` lines."""
+    return "\n".join(
+        [
+            'cd "${AGENT_SANDBOX_WORKDIR:-/app}" || exit 3',
+            f"stat -c '{PIECE_MARKER} %s %n' {PIECE}* 2>/dev/null",
+            f"echo {STATE_MARKER} listed",
+        ]
+    )
+
+
+def uploaded(output: str) -> dict[str, int]:
+    """Piece name -> size, from the output of :func:`pieces_script`."""
+    found = {}
+    for line in output.splitlines():
+        words = line.split()
+        if len(words) == 3 and words[0] == PIECE_MARKER and words[1].isdigit():
+            found[words[2]] = int(words[1])
+    return found
+
+
+def bundle(directory: str, files: dict[str, str]) -> bytes:
+    """The start tarball, with members named relative to ``/``.
+
+    It holds ``files`` (sandbox path -> text, for the control directory) and
+    the host run directory (minus the plugin's own files). Symbolic links are stored as links, never followed.
     """
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
@@ -117,9 +183,8 @@ def bundle(
         def skip(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
             info.uid = info.gid = 0
             info.uname = info.gname = "root"
-            if posixpath.basename(info.name) in PRIVATE and posixpath.dirname(
-                info.name
-            ) == directory.lstrip("/"):
+            folder, name = posixpath.split(info.name)
+            if name in PRIVATE and folder == directory.lstrip("/"):
                 return None
             return info
 
@@ -130,9 +195,6 @@ def bundle(
             entry.type = tarfile.DIRTYPE
             entry.mode = 0o755
             tar.addfile(entry)
-        for mount in mounts:
-            source = mount["source"].rstrip("/") or "/"
-            tar.add(source, arcname=mount["target"].strip("/"), filter=skip)
         for path, text in files.items():
             data = text.encode()
             entry = tarfile.TarInfo(path.lstrip("/"))
@@ -142,16 +204,24 @@ def bundle(
     return buffer.getvalue()
 
 
-def start_script(run_id: str, parts: list[str], guards: list[str]) -> str:
-    """Take the start lock, check isolation, unpack the bundle, start the runner.
+def isolation_guard(roots: Iterable[str]) -> str:
+    """Name the first shared root that is visible (willmat's ``test ! -e``)."""
+    checks = " ".join(shlex.quote(root) for root in roots)
+    return (
+        f'for p in {checks}; do if [ -e "$p" ] || [ -L "$p" ]; then '
+        'echo "host shared storage is visible in the sandbox: $p"; break; fi; done'
+    )
+
+
+def start_script(run_id: str, parts: list[str], guard: str) -> str:
+    """Take the start lock, run the guard, unpack the bundle, detach the job.
 
     Idempotent: a second call finds the lock and only removes its own upload.
-    The guard runs before anything is unpacked: if any host shared root is
-    visible, the job never starts (willmat's ``test ! -e`` private guard).
+    ``guard`` prints a reason when the sandbox's storage is not what the job
+    requires; it runs before anything is unpacked, and the job never starts.
     """
     ctl = shlex.quote(control_dir(run_id))
     uploads = " ".join('"$wd"/' + shlex.quote(p) for p in parts)
-    checks = " ".join(shlex.quote(g) for g in guards)
     return "\n".join(
         [
             'wd="${AGENT_SANDBOX_WORKDIR:-/app}"',
@@ -159,10 +229,9 @@ def start_script(run_id: str, parts: list[str], guards: list[str]) -> str:
             f"mkdir -p {CONTROL_ROOT} || {{ drop; echo {STATE_MARKER} control-failed; exit 0; }}",
             f"if ! mkdir {ctl} 2>/dev/null; then drop; echo {STATE_MARKER} already-started; exit 0; fi",
             f"date +%s > {ctl}/started",
-            f"for p in {checks}; do",
-            f'  if [ -e "$p" ] || [ -L "$p" ]; then echo "$p" > {ctl}/guard_failed; drop; '
+            f"reason=$({guard}\n)",
+            f'if [ -n "$reason" ]; then echo "$reason" > {ctl}/guard_failed; drop; '
             f"echo {STATE_MARKER} guard; exit 0; fi",
-            "done",
             f"if ! {{ cat {uploads} > {ctl}/bundle.tgz && tar -xzf {ctl}/bundle.tgz -C / "
             "--no-same-owner; }; then",
             f"  echo stage-in > {ctl}/stage_failed; drop; echo {STATE_MARKER} stage-in-failed; exit 0",
@@ -170,7 +239,7 @@ def start_script(run_id: str, parts: list[str], guards: list[str]) -> str:
             f"rm -f {ctl}/bundle.tgz; drop",
             "if command -v setsid >/dev/null 2>&1; then detach=setsid; else detach=; fi",
             f"date +%s > {ctl}/launched",
-            f"{{ nohup $detach bash {ctl}/run.sh >/dev/null 2>&1 </dev/null & }}",
+            f"{{ nohup $detach bash {ctl}/prepare.sh >/dev/null 2>&1 </dev/null & }}",
             f"echo {STATE_MARKER} started",
         ]
     )
@@ -179,6 +248,10 @@ def start_script(run_id: str, parts: list[str], guards: list[str]) -> str:
 def probe_script(run_id: str) -> str:
     """Print ``molq-state <new|running|guard|stage-in-failed|exit N [timeout]|lost>``."""
     ctl = shlex.quote(control_dir(run_id))
+    failed = (
+        f"if [ -f {ctl}/stage_failed ]; then "
+        f'echo "{STATE_MARKER} stage-in-failed $(cat {ctl}/stage_failed)"; exit 0; fi'
+    )
     done = (
         f"if [ -f {ctl}/exit_code ]; then t=; [ -f {ctl}/timed_out ] && t=timeout; "
         f'echo "{STATE_MARKER} exit $(cat {ctl}/exit_code) $t"; exit 0; fi'
@@ -186,11 +259,13 @@ def probe_script(run_id: str) -> str:
     return "\n".join(
         [
             f"if [ ! -d {ctl} ]; then echo {STATE_MARKER} new; exit 0; fi",
-            f"if [ -f {ctl}/guard_failed ]; then echo {STATE_MARKER} guard; exit 0; fi",
-            f"if [ -f {ctl}/stage_failed ]; then echo {STATE_MARKER} stage-in-failed; exit 0; fi",
+            f'if [ -f {ctl}/guard_failed ]; then echo "{STATE_MARKER} guard '
+            f'$(head -n 1 {ctl}/guard_failed)"; exit 0; fi',
+            failed,
             done,
             f'if [ -f {ctl}/pid ] && kill -0 "$(cat {ctl}/pid)" 2>/dev/null; then '
             f"echo {STATE_MARKER} running; exit 0; fi",
+            failed,
             done,
             # Unpacking, or the runner has not written its PID yet.
             f"if [ ! -f {ctl}/launched ]; then echo {STATE_MARKER} running; exit 0; fi",

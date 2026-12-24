@@ -806,6 +806,61 @@ def test_lavas_key_never_reaches_job_environment(lavas):
     assert lavas.requests == []
 
 
+def staged_job(lavas, plugin, mounts, project):
+    """Submit a job with mounts and bring its sandbox up."""
+    directory = f"{project}/.molq/jobs/{RUN}"
+    os.makedirs(project, exist_ok=True)
+    lavas.outcome = (0, {"result.txt": "42\n"}, "hello\n")
+    job = plugin.submit(
+        spec(container={"image": IMAGE, "mounts": mounts}), directory, SCRIPT, None
+    )
+    lavas.run(job["native_id"])
+    return job["native_id"], directory
+
+
+def test_interrupted_staging_continues_with_the_missing_pieces(lavas):
+    source = Path(lavas.shared) / "inputs"
+    for index in range(1500):
+        path = source / f"d{index % 9}" / f"{index}"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(index))
+    project = f"{lavas.shared}/project"
+    plugin = LavasPlugin(lavas.config)
+    mounts = [{"source": str(source), "target": "/inputs", "read_only": True}]
+    sid, _ = staged_job(lavas, plugin, mounts, project)
+    lavas.fail_uploads_after = 2
+    waiting = plugin.query_many([sid], project)[sid]
+    assert waiting["state"] == "running" and lavas.started == 0
+    assert waiting["native_diagnostic"]["phase"] == "staging_in"
+    assert len(lavas.uploads) == 2
+    lavas.fail_uploads_after = None
+    # A new plugin process knows nothing: the sandbox says what is there.
+    done = LavasPlugin(lavas.config).query_many([sid], project)[sid]
+    assert lavas.started == 1 and done["state"] in ("running", "succeeded")
+    names = [name for _, name in lavas.uploads if name.startswith(".molq-pack-")]
+    assert len(names) == len(set(names)) > 3
+    assert lavas.at(sid, "/inputs/d1/1").read_text() == "1"
+
+
+def test_a_staging_step_is_bounded_in_time(lavas, monkeypatch):
+    source = Path(lavas.shared) / "inputs"
+    source.mkdir()
+    (source / "x").write_text("x")
+    project = f"{lavas.shared}/project"
+    plugin = LavasPlugin(lavas.config)
+    mounts = [{"source": str(source), "target": "/inputs", "read_only": True}]
+    sid, _ = staged_job(lavas, plugin, mounts, project)
+    object.__setattr__(plugin.settings, "stage_step_seconds", 0)
+    waiting = plugin.query_many([sid], project)[sid]
+    assert waiting["native_diagnostic"]["progress"] == (
+        "0 of 2 input packs in the sandbox"
+    )
+    assert lavas.started == 0
+    object.__setattr__(plugin.settings, "stage_step_seconds", 40)
+    plugin.query_many([sid], project)
+    assert lavas.started == 1
+
+
 def test_mounts_are_read_only_inputs_under_shared_roots(lavas):
     plugin = LavasPlugin(lavas.config)
     for mount in (

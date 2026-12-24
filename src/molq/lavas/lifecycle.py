@@ -14,16 +14,18 @@ import os
 import re
 import shlex
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
 from molq.errors import MolqError
-from molq.lavas import budget, staging
+from molq.lavas import budget, inputs, staging
 from molq.lavas import request as wire
 from molq.lavas.config import LavasConfig
 from molq.lavas.http import (
@@ -38,6 +40,7 @@ from molq.scheduler_plugin import JobWire
 
 _RUN_ID = re.compile(r"^[0-9a-f]{32}$")
 TRANSIENT = (MissingCredential, NotSent, Uncertain, ReturnFailure, HTTPFailure)
+_SENDERS = 8  # parallel input uploads
 _STATES = {
     "PENDING": "queued",
     "RUNNING": "running",
@@ -59,6 +62,10 @@ def detail(error: Exception) -> str:
 
 class Busy(Exception):
     """Another call is working on this run right now."""
+
+
+class StepDone(Exception):
+    """This query's share of the staging is done; the text is the progress."""
 
 
 class Sandboxes:
@@ -207,7 +214,7 @@ class Sandboxes:
             final, why = reason.get(state, ("failed", "failed"))
             receipt = self.receipt(item, final, None, why)
             receipt["diagnostic"] = {
-                "error": f"sandbox {state} before its results were staged out",
+                "error": f"sandbox {state} before the job's end was recorded",
                 **wire.diagnostic(item),
             }
             return self.finish(item, directory, run_id, receipt)
@@ -226,10 +233,11 @@ class Sandboxes:
             return self.job(item, directory, None, phase="running")
         if phase in ("guard", "stage-in-failed"):
             receipt = self.receipt(item, "failed", None, "failed")
+            what = "storage check failed" if phase == "guard" else "staging in failed"
+            reason = " ".join(words[1:])
             receipt["diagnostic"] = {
-                "error": "host shared storage is visible in the sandbox; the job was not started"
-                if phase == "guard"
-                else "staging the run directory into the sandbox failed"
+                "error": f"{what}; the job was not started"
+                + (f": {reason}" if reason else "")
             }
             return self.finish(item, directory, run_id, receipt)
         code = (
@@ -289,7 +297,11 @@ class Sandboxes:
         return max(1, upload // 2), max(1, download // 2)
 
     def start(self, item: dict[str, Any], directory: str, run_id: str) -> JobWire:
-        """Upload the bundle and run the start script (idempotent)."""
+        """Put the inputs in place, then run the start script (idempotent).
+
+        Missing input pieces are sent first, for at most ``stage_step_seconds``
+        per query; the run directory and the control files go last.
+        """
         spec, allocation_script = self.recorded_spec(directory)
         if spec is None:
             receipt = self.receipt(item, "failed", None, "failed")
@@ -311,8 +323,19 @@ class Sandboxes:
             ),
             f"{ctl}/allocation.sh": allocation_script,
         }
-        mounts = (spec["execution"].get("container") or {}).get("mounts") or []
-        data = staging.bundle(directory, mounts, files)
+        try:
+            prepare, guard = self.deliver(item, spec, directory, run_id)
+        except StepDone as step:
+            job = self.job(item, directory, None, phase="staging_in")
+            job["native_diagnostic"] = {
+                **job.get("native_diagnostic", {}),
+                "progress": str(step),
+            }
+            return job
+        except (*TRANSIENT, OSError, inputs.InputChanged) as error:
+            return self.job(item, directory, None, phase="staging_in", error=error)
+        files[f"{ctl}/prepare.sh"] = prepare
+        data = staging.bundle(directory, files)
         chunk, _ = self.limits(item)
         stem = f".molq-in-{run_id}-{uuid.uuid4().hex[:8]}"
         parts = [f"{stem}.{i:04d}" for i in range(max(1, -(-len(data) // chunk)))]
@@ -322,15 +345,89 @@ class Sandboxes:
             for index, part in enumerate(parts):
                 piece = data[index * chunk : (index + 1) * chunk]
                 self.http.sandbox_upload(endpoint, part, piece, timeout)
-            guards = sorted(self.settings.shared_roots)
-            words = self.exec(
-                item, staging.start_script(run_id, parts, guards), timeout
-            )
+            words = self.exec(item, staging.start_script(run_id, parts, guard), timeout)
         except TRANSIENT as error:
             return self.job(item, directory, None, phase="staging_in", error=error)
         if words and words[0] in ("guard", "stage-in-failed"):
             return self.advance(item, directory, run_id)
         return self.job(item, directory, None, phase=words[0] if words else "starting")
+
+    def deliver(
+        self, item: dict[str, Any], spec: dict[str, Any], directory: str, run_id: str
+    ) -> tuple[str, str]:
+        """Bring the job's inputs to the sandbox, or raise :class:`StepDone`.
+
+        Returns the detached script that puts them in place and the guard that
+        must stay silent before it may run.
+        """
+        mounts = (spec["execution"].get("container") or {}).get("mounts") or []
+        layers = self.send_inputs(item, mounts)
+        return (
+            staging.unpack_script(run_id, layers),
+            staging.isolation_guard(sorted(self.settings.shared_roots)),
+        )
+
+    def send_inputs(
+        self, item: dict[str, Any], mounts: list[dict[str, Any]]
+    ) -> list[list[tuple[str, list[str]]]]:
+        """Send missing input pieces until done or the step's time is up.
+
+        Returns what :func:`staging.unpack_script` unpacks; raises
+        :class:`StepDone` with the progress when pieces are left. Pieces already in the sandbox are not sent again,
+        so a stopped step, call or plugin loses at most the pieces in flight.
+        """
+        if not mounts:
+            return []
+        config = self.settings
+        until = time.monotonic() + config.stage_step_seconds
+        endpoint = str((item.get("Status") or {}).get("Endpoint") or "")
+        chunk, _ = self.limits(item)
+        stdout, stderr, code = self.http.sandbox_exec(
+            endpoint,
+            "bash -c " + _quote(staging.pieces_script()),
+            config.timeout_seconds,
+        )
+        if code != 0 or staging.marker(stdout, staging.STATE_MARKER) is None:
+            raise Uncertain(f"listing uploaded inputs failed ({code}): {stderr[-300:]}")
+        there = staging.uploaded(stdout)
+        store = inputs.Store(config.input_cache, config.input_cache_bytes)
+        stop = threading.Event()
+
+        def send(pack: inputs.Pack) -> list[str] | None:
+            try:
+                if stop.is_set() or time.monotonic() >= until:
+                    return None
+                path, size = store.ensure(pack)
+                names = []
+                with path.open("rb") as archive:
+                    for name, offset, length in inputs.pieces(pack, path, size, chunk):
+                        names.append(name)
+                        if there.get(name) == length:
+                            continue
+                        if stop.is_set() or time.monotonic() >= until:
+                            return None
+                        archive.seek(offset)
+                        self.http.sandbox_upload(
+                            endpoint,
+                            name,
+                            archive.read(length),
+                            config.transfer_timeout_seconds,
+                        )
+                return names
+            except BaseException:
+                stop.set()
+                raise
+
+        layers = inputs.plan(mounts)
+        packs = [pack for layer in layers for pack in layer.all()]
+        with ThreadPoolExecutor(_SENDERS) as pool:
+            sent = list(pool.map(send, packs))
+        done = [names for names in sent if names is not None]
+        if len(done) < len(packs):
+            raise StepDone(f"{len(done)} of {len(packs)} input packs in the sandbox")
+        store.trim()
+        names = iter(done)
+        return [[(p.root, next(names)) for p in layer.all()] for layer in layers]
 
     def stage_out(self, item: dict[str, Any], directory: str, run_id: str) -> int:
         """Pull the run directory as one archive, verify it, unpack it safely."""
