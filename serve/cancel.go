@@ -3,6 +3,9 @@ package serve
 import (
 	"context"
 	"sort"
+
+	"github.com/MolCrafts/molq/protocol"
+	"github.com/MolCrafts/molq/scheduler"
 )
 
 func (s *Service) cancel(ctx context.Context, method string, params map[string]any) (any, error) {
@@ -52,6 +55,36 @@ func (s *Service) cancel(ctx context.Context, method string, params map[string]a
 		}
 	}
 	return map[string]any{"results": results, "partial_failure": partial}, nil
+}
+
+// connect resolves a verified, unfinished allocation to its SSH destination.
+// It is a read: the client runs ssh, and serve holds no session.
+func (s *Service) connect(ctx context.Context, ref map[string]any) (map[string]any, error) {
+	if err := s.checkRef(ref); err != nil {
+		return nil, err
+	}
+	id := stringField(ref["cluster_id"])
+	_, item, err := s.cluster(id)
+	if err != nil {
+		return nil, err
+	}
+	release, err := s.acquire(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	job, err := s.identity(ctx, item, ref)
+	if err != nil {
+		return nil, err
+	}
+	if scheduler.Terminal(job.State) {
+		return nil, protocol.Fail("INVALID_INPUT", "Job has finished; there is no allocation to connect to", map[string]any{"state": job.State})
+	}
+	connection, err := item.Connect(ctx, job)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ref": ref, "connection": connection}, nil
 }
 
 func (s *Service) mutateJob(ctx context.Context, ref map[string]any, requeue bool) (map[string]any, error) {

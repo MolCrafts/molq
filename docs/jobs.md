@@ -181,6 +181,34 @@ reported as `FAILED` can have an `out_of_memory` reason when native accounting
 shows an OOM step. The allocation's original state and the step evidence are
 both preserved.
 
+## Interactive allocations
+
+To work inside an allocation, as `salloc` does on Slurm, submit a job that
+holds it, then connect with system ssh. This needs a Scheduler that provides
+an SSH destination for allocations (an external Scheduler implementing
+`connect`); the built-in Schedulers and Lavas agent sandboxes do not.
+
+```sh
+molq job submit mycluster --project-root /shared/project -- sleep infinity > submit.json
+jq .result.ref submit.json > ref.json
+molq job ssh --ref @ref.json                # interactive shell
+molq job ssh --ref @ref.json -- nvidia-smi  # one remote command
+molq job cancel --ref @ref.json             # release the allocation
+```
+
+`job ssh` asks serve for the allocation's SSH destination (`jobs.connect`) and
+runs `ssh [-l user] [-p port] [-J proxy_jump] -- host [COMMAND...]` in your
+terminal; its exit status is ssh's. Like ssh, the remote command is joined
+with spaces and run by the remote shell. Keys, known hosts and all other
+options come from your `~/.ssh/config`; molq holds no session. `job connect`
+prints the destination as JSON, and `job.connect()` returns it in the SDKs.
+
+The Scheduler supplies the destination. External Schedulers implement
+`scheduler.connect` (see [external schedulers](external-schedulers.md)); the
+built-in Schedulers return `SCHEDULER_UNSUPPORTED`. A finished job returns
+`INVALID_INPUT`. Leaving the ssh session does not end the job: cancel it, or
+give it a time limit.
+
 ## Project logs and outputs
 
 Pass the existing target project directory as `project_root` when submitting.

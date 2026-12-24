@@ -40,6 +40,7 @@ Jobs:
   molq job history CLUSTER
   molq job observe CLUSTER
   molq job cancel --ref JSON
+  molq job ssh --ref JSON
   molq job logs --ref JSON
   molq job wait --ref JSON
   molq job queue-wait CLUSTER [--since TIME] [--until TIME]
@@ -112,6 +113,8 @@ var commandHelp = map[string]string{
   molq job observe CLUSTER [--project-root PATH] [--cursor TOKEN]
   molq job cancel --ref JSON [--request-key KEY]
   molq job requeue --ref JSON
+  molq job connect --ref JSON
+  molq job ssh --ref JSON [-- COMMAND...]
   molq job logs --ref JSON [--stream stdout|stderr|gpu|watchdog] [--offset N] [--limit N]
   molq job wait --ref JSON [--timeout SECONDS] [--interval SECONDS]
   molq job queue-wait CLUSTER [--since TIME] [--until TIME]
@@ -137,7 +140,12 @@ var commandHelp = map[string]string{
   merged spec and an applied object naming the project binding and presets.
   queue-wait groups your own jobs by native partition, account and QoS and
   reports how long they waited (default window: the last 24 hours) plus what
-  is pending now. It reports evidence only; molq never changes a request.`,
+  is pending now. It reports evidence only; molq never changes a request.
+  connect prints the SSH destination of a running allocation; ssh runs system
+  ssh to it in this terminal and exits with ssh's status. Keys, known hosts
+  and other options come from your ~/.ssh/config. Submit a long-running job
+  (for example -- sleep infinity) to hold an allocation for interactive work,
+  and cancel it to release the allocation.`,
 	"preset": `molq preset list
   molq preset get NAME
   molq preset set NAME --value JSON

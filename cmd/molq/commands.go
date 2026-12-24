@@ -44,6 +44,9 @@ func runCommand(command string, args []string) error {
 		return err
 	}
 	defer wire.Close()
+	if command == "job" && len(positionals) > 0 && positionals[0] == "ssh" {
+		return runJobSSH(wire, flags, positionals[1:])
+	}
 	result, err := dispatchCommand(wire, command, flags, positionals, seconds)
 	if err != nil {
 		return err
@@ -102,7 +105,7 @@ func dispatchCommand(client *caller, command string, flags map[string][]string, 
 
 func jobCommand(client *caller, positionals []string, flags map[string][]string) (any, error) {
 	if len(positionals) == 0 {
-		return nil, protocol.Fail("INVALID_INPUT", "usage: molq job list|submit|preview|status|cancel|requeue|logs|wait|history|observe|queue-wait", nil)
+		return nil, protocol.Fail("INVALID_INPUT", "usage: molq job list|submit|preview|status|cancel|requeue|connect|ssh|logs|wait|history|observe|queue-wait", nil)
 	}
 	verb, rest := positionals[0], positionals[1:]
 	switch verb {
@@ -143,6 +146,12 @@ func jobCommand(client *caller, positionals []string, flags map[string][]string)
 			params["request_key"] = key
 		}
 		return client.Call("jobs."+verb, params)
+	case "connect":
+		ref, err := readJSON(required(flags, "--ref"))
+		if err != nil {
+			return nil, err
+		}
+		return client.Call("jobs.connect", map[string]any{"ref": ref})
 	case "logs":
 		ref, err := readJSON(required(flags, "--ref"))
 		if err != nil {
@@ -172,7 +181,7 @@ func jobCommand(client *caller, positionals []string, flags map[string][]string)
 		return queueWaitCommand(client, rest, flags)
 
 	default:
-		return nil, protocol.Fail("INVALID_INPUT", "usage: molq job list|submit|preview|status|cancel|requeue|logs|wait|history|observe|queue-wait", nil)
+		return nil, protocol.Fail("INVALID_INPUT", "usage: molq job list|submit|preview|status|cancel|requeue|connect|ssh|logs|wait|history|observe|queue-wait", nil)
 	}
 }
 
