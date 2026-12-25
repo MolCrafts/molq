@@ -1,0 +1,51 @@
+# When each task of tools/ci.sh runs: MolCrafts/molcrafts-ci/docs/ci.md.
+[env]
+UV_NO_SOURCES = "true"
+
+[tools]
+python = "3.12"
+node = "22"
+
+# Generated files in sync, and ty.
+[check.contract]
+paths = ["src/*", "protocol/*", "tools/*", "sdk/*", "pyproject.toml"]
+run = "tools/ci.sh contract"
+
+[check.go]
+paths = ["*.go", "go.mod", "go.sum", "protocol/*", "src/molq/protocol/*"]
+os = ["linux", "macos"]
+run = "tools/ci.sh go"
+
+# With the coverage floor of pyproject.toml.
+[check.python]
+paths = ["src/*", "tests/*", "tools/*", "*.go", "go.mod", "protocol/*", "pyproject.toml", "setup.py"]
+os = ["linux", "macos"]
+python = ["3.12", "3.13"]
+junit = "junit.xml"
+coverage = "coverage.json"
+run = "tools/ci.sh python"
+
+[check.typescript]
+paths = ["sdk/*", "*.go", "go.mod", "protocol/*", "src/*"]
+run = "tools/ci.sh typescript"
+
+[check.race]
+stage = "master"
+run = "tools/ci.sh race"
+
+[check.package]
+stage = "master"
+run = "tools/ci.sh package"
+
+[check.docs]
+stage = "master"
+run = "tools/ci.sh docs"
+
+[check.windows]
+stage = "master"
+os = ["windows"]
+run = "tools/ci.sh windows"
+
+[check.lint]
+stage = "master"
+run = "uvx pre-commit run --all-files --show-diff-on-failure"

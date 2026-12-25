@@ -641,6 +641,27 @@
       ],
       "additionalProperties": false
     },
+    "Capacity": {
+      "type": "object",
+      "properties": {
+        "cpus": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "memory_bytes": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]{0,17}$"
+        },
+        "bind": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "cpus"
+      ],
+      "additionalProperties": false
+    },
     "ClusterDefinition": {
       "type": "object",
       "properties": {
@@ -677,6 +698,9 @@
         },
         "external": {
           "$ref": "#/$defs/ExternalScheduler"
+        },
+        "capacity": {
+          "$ref": "#/$defs/Capacity"
         }
       },
       "required": [
@@ -725,6 +749,20 @@
                   }
                 }
               ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "capacity"
+            ]
+          },
+          "then": {
+            "properties": {
+              "scheduler": {
+                "const": "shell"
+              }
             }
           }
         }
@@ -1275,6 +1313,9 @@
         },
         "external": {
           "$ref": "#/$defs/ExternalScheduler"
+        },
+        "capacity": {
+          "$ref": "#/$defs/Capacity"
         },
         "id": {
           "type": "string",

@@ -54,6 +54,8 @@ class FakeLavas:
         self.tamper: bytes | None = None  # replaces the next packed archive
         self.split_above: int | None = None
         self.started = 0
+        self.uploads: list[tuple[str, str]] = []  # (sandbox ID, file name)
+        self.fail_uploads_after: int | None = None  # then answer 503
         # Harbor: repo (host/project/repository) -> {tag: digest}; digests
         # listed in ``untagged`` exist without tags; ``immutable`` tags are
         # flagged so by Harbor.
@@ -340,6 +342,11 @@ class FakeLavas:
         app = self.fs[sandbox_id] / "app"
         if rest == "upload":
             name, data = body
+            if self.fail_uploads_after is not None:
+                if self.fail_uploads_after == 0:
+                    return 503, {"Message": "gateway"}
+                self.fail_uploads_after -= 1
+            self.uploads.append((sandbox_id, name))
             (app / name).write_bytes(data)
             return 200, {"ok": True}
         if rest.startswith("download/"):
@@ -360,6 +367,12 @@ class FakeLavas:
             return 0, self.start(sandbox_id, script)
         if "molq-state new" in script:
             return 0, self.probe(sandbox_id, script)
+        if "molq-state listed" in script:
+            rows = [
+                f"molq-piece {p.stat().st_size} {p.name}\n"
+                for p in (root / "app").glob(".molq-pack-*")
+            ]
+            return 0, "".join(rows) + "molq-state listed\n"
         if "molq-archive" in script:
             return self.pack(sandbox_id, script)
         if script.startswith('wd="${AGENT_SANDBOX_WORKDIR:-/app}"; rm -f'):
@@ -386,13 +399,23 @@ class FakeLavas:
         ctl.mkdir(parents=True)
         guards = shlex.split(script.split("for p in ", 1)[1].split("; do", 1)[0])
         if any(g in self.visible for g in guards):
-            (ctl / "guard_failed").write_text(guards[0])
+            reason = "host shared storage is visible in the sandbox: " + guards[0]
+            (ctl / "guard_failed").write_text(reason)
             return "molq-state guard\n"
         data = b"".join((app / name).read_bytes() for name in uploads)
         for name in uploads:
             (app / name).unlink()
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
             tar.extractall(self.fs[sandbox_id], filter="data")
+        for line in (ctl / "prepare.sh").read_text().splitlines():
+            if line.startswith("unpack "):
+                root, *names = shlex.split(line.removesuffix(" &"))[1:]
+                data = b"".join((app / name).read_bytes() for name in names)
+                for name in names:
+                    (app / name).unlink()
+                self.at(sandbox_id, root).mkdir(parents=True, exist_ok=True)
+                with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+                    tar.extractall(self.at(sandbox_id, root), filter="data")
         (ctl / "launched").write_text("0")
         self.started += 1
         self.apply(sandbox_id, ctl)
@@ -416,7 +439,8 @@ class FakeLavas:
     def run_dir(self, sandbox_id: str, ctl: Path) -> Path:
         script = (ctl / "run.sh").read_text()
         stdout = script.split(" >>", 1)[1].split(" 2>>", 1)[0]
-        return self.at(sandbox_id, shlex.split(stdout)[0]).parent
+        path = shlex.split(stdout)[0]
+        return self.at(sandbox_id, path).parent
 
     def finish_job(self, sandbox_id: str, code: int, timed_out: bool = False) -> None:
         ctl = next((self.fs[sandbox_id] / "var/tmp/molq-lavas").iterdir())
@@ -429,7 +453,8 @@ class FakeLavas:
         if not ctl.is_dir():
             return "molq-state new\n"
         if (ctl / "guard_failed").exists():
-            return "molq-state guard\n"
+            reason = (ctl / "guard_failed").read_text()
+            return f"molq-state guard {reason}\n"
         if (ctl / "exit_code").exists():
             timeout = " timeout" if (ctl / "timed_out").exists() else ""
             return (
@@ -578,6 +603,7 @@ def lavas(request, certificate, monkeypatch, tmp_path):
         "shared_roots": [str(shared)],
         "exclude_mount_paths": [str(tmp_path), "/scratch"],
         "timeout_seconds": 5,
+        "input_cache": str(tmp_path / "input-cache"),
         "harbor": {
             "host": "harbor.will",
             "api": f"{request.param}://localhost:{server.server_address[1]}",

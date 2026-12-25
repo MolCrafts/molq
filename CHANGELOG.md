@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+Shell capacity. A Shell cluster can declare `capacity` (`cpus`, optional
+`memory_bytes`). Its jobs then accept CPU, memory and time requests, wait in
+submission order, get CPUs of their own, and report `queued`, `timed_out` and
+their submit, start and end times. With `"bind": false` the CPUs are only
+counted and every job may use the whole machine. No daemon runs on the target. Listing live
+Shell jobs reads the process list once instead of once per job.
+Shell commands run with the account's umask, not the private one of the
+receipts.
+
+Lavas input packs. Inputs are sent as cached packs instead of one archive: an
+unchanged file is never read or packed again, staging is cut into bounded
+steps, and an interrupted transfer continues with the missing pieces.
+Previously a transfer longer than `external.timeout_seconds` started over each
+time and never ended.
+
 GPU watchdog. `execution.watchdog.gpu` (`Watchdog(GPUWatchdog(...))` in
 Python, `--gpu-watchdog JSON` in argv mode) samples GPU utilization inside the
 batch script beside the plan. Samples and a JSON verdict go to the run

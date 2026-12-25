@@ -228,6 +228,15 @@ defs = {
         },
         ["command", "name"],
     ),
+    # What a Shell target's jobs share on its one machine.
+    "Capacity": obj(
+        {
+            "cpus": positive,
+            "memory_bytes": {"type": "string", "pattern": "^[1-9][0-9]{0,17}$"},
+            "bind": {"type": "boolean"},
+        },
+        ["cpus"],
+    ),
     "ClusterDefinition": obj(
         {
             "name": identifier,
@@ -237,6 +246,7 @@ defs = {
             "launcher": {"enum": ["srun", "mpirun", "mpiexec"]},
             "pbs_dialect": {"enum": ["openpbs"]},
             "external": ref("ExternalScheduler"),
+            "capacity": ref("Capacity"),
         },
         ["name", "scheduler"],
     ),
@@ -300,7 +310,12 @@ defs["ClusterDefinition"]["allOf"] = [
                 ]
             }
         },
-    }
+    },
+    # A batch system owns its nodes; only a Shell target has a capacity of ours.
+    {
+        "if": {"required": ["capacity"]},
+        "then": {"properties": {"scheduler": {"const": "shell"}}},
+    },
 ]
 defs["SchedulingDefaults"] = obj(
     {

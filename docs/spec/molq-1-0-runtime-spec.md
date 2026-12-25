@@ -235,6 +235,7 @@ SQLite 保存 schema_meta、clusters 和 submission_operations。settings/preset
 Clients/Observer 不打开 Runtime DB。一个 registry 正常只由一个 active Runtime 服务；SQLite 短事务（如 BEGIN IMMEDIATE）、entity expected_revision 与有限 STATE_BUSY 返回保护 registry 写入，并防护意外、短暂的重叠访问，不构成多 Runtime 共享 registry 的服务保证。重叠实例的 cache/events/cursors 各自独立，不承诺 global revision 同步、跨 Runtime cache invalidation 或 event synchronization，也不建设分布式协调。需要共享这些状态的 clients 连接同一 endpoint；不同机器不共享 NFS 数据库。不在 DB 事务中执行 SSH/原生调度操作。
 JSON/YAML 是 settings/presets/projects 的持久事实来源，经 serve 进程的 RPC 管理。从 schema 2 升级时一次性导入散落的提交凭证。WAL 需要本地磁盘。[SQLite WAL限制](https://sqlite.org/wal.html)
 ShellScheduler 没有外部 accounting，必须有target原子launch/exitreceipt与process-startidentity，PID不可当稳定JobID；缺证据返回无法确认。receipt保留窗口可发现，active证据不能清理；不新建每Jobmonitor或target常驻agent。
+Shell Cluster 可声明 `capacity`（cpus、memory_bytes）。声明后作业脚本自身在 target 上按提交顺序取号、等待并绑定 CPU；排队证据是 target `/tmp/molq-<uid>` 的 ticket 与 run directory 的 allocation receipt，Runtime 不排队、不轮询补位，停止 Runtime 不影响排队。无 `capacity` 时 resources/scheduling 仍被拒绝。
 
 ### 9. Scheduler / Transport合同与资源映射（原则 28–32、45–47）
 

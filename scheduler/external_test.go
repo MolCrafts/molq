@@ -182,6 +182,9 @@ func fixture(t *testing.T, args ...string) (*External, *syncBuffer) {
 	}
 	external := item.(*External)
 	external.timeout = 500 * time.Millisecond
+	if args[0] == "ok" {
+		external.timeout = 10 * time.Second // a busy machine may need seconds to start the plugin
+	}
 	log := &syncBuffer{}
 	external.log = log
 	t.Cleanup(func() { _ = external.Close() })

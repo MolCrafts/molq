@@ -4,8 +4,8 @@ molq passes this object verbatim; only this package interprets it. It names the
 environment variable that holds the API key and never contains the key itself.
 
 Jobs run on Lavas agent sandboxes, following the willmat-pipeline sandbox
-specification: a sandbox mounts no shared storage, so the run directory is
-staged in and out through the sandbox file API.
+specification: a sandbox mounts no shared storage, so files are staged in and
+out through the sandbox file API.
 """
 
 from __future__ import annotations
@@ -141,7 +141,12 @@ class LavasConfig:
             plugin reads and writes run directories there, and before a job
             starts it checks that none of them is visible inside the sandbox.
         exclude_mount_paths: ``StorageSpec.ExcludeMountPaths`` of every
-            sandbox. Each shared root must lie below one of them.
+            sandbox. Each shared root must lie at or below one of them.
+        input_cache: Host directory of input packs.
+        input_cache_bytes: Size above which unused packs are dropped.
+        stage_step_seconds: Longest time one query spends sending inputs. The
+            next query continues. Keep it below the cluster's
+            ``external.timeout_seconds``.
         lifetime_seconds: Sandbox lifetime when a job sets no
             ``time_limit_seconds``; more than ``stage_reserve_seconds``.
         stage_reserve_seconds: Part of the lifetime kept for staging results
@@ -184,6 +189,9 @@ class LavasConfig:
     owner: str
     shared_roots: tuple[str, ...]
     exclude_mount_paths: tuple[str, ...] = DEFAULT_EXCLUDE_MOUNT_PATHS
+    input_cache: str = field(default_factory=lambda: default_input_cache())
+    input_cache_bytes: int = 20 * 1024**3
+    stage_step_seconds: int = 40
     lifetime_seconds: int = DEFAULT_LIFETIME
     stage_reserve_seconds: int = 600
     max_output_bytes: int = 20 * 1024**3
@@ -274,6 +282,9 @@ class LavasConfig:
         )
         if any(not _clean_path(p) for p in excluded):
             raise invalid("exclude_mount_paths must be clean absolute paths")
+        cache = text("input_cache", required=False) or default_input_cache()
+        if not _clean_path(cache):
+            raise invalid("input_cache must be a clean absolute path")
         uncovered = [
             r
             for r in roots
@@ -309,6 +320,9 @@ class LavasConfig:
             owner=text("owner") or "",
             shared_roots=roots,
             exclude_mount_paths=excluded,
+            input_cache=cache,
+            input_cache_bytes=integer("input_cache_bytes", 20 * 1024**3, 0),
+            stage_step_seconds=integer("stage_step_seconds", 40, 5, 3600),
             lifetime_seconds=lifetime,
             stage_reserve_seconds=reserve,
             max_output_bytes=max_output,
@@ -378,6 +392,12 @@ def _harbor(raw: Any) -> HarborSettings:
     return HarborSettings(
         host=host, aliases=tuple(aliases), api=api, mirror_project=project
     )
+
+
+def default_input_cache() -> str:
+    """``$XDG_CACHE_HOME/molq-lavas/inputs`` (``~/.cache`` default)."""
+    cache = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return os.path.join(cache, "molq-lavas", "inputs")
 
 
 def default_receipts() -> str:

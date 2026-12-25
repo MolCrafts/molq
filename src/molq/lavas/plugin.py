@@ -3,8 +3,8 @@
 The lifecycle follows willmat-pipeline's agent-sandbox specification
 (``scheduler/adapters/rollout.py``): a per-run template and sandbox are
 created with no shared storage; when the sandbox runs, the run directory and
-declared inputs are staged in, isolation is checked, and the command starts
-detached; when it ends, the run directory is staged out, every sandbox of the
+declared inputs are staged in, in as many queries as the inputs need;
+isolation is checked, and the command starts detached; when it ends, the run directory is staged out, every sandbox of the
 run is deleted and the deletion is verified, and only then is the terminal
 state reported.
 

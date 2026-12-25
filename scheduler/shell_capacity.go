@@ -1,0 +1,277 @@
+package scheduler
+
+import (
+	"context"
+	"math/big"
+	"strings"
+
+	"github.com/MolCrafts/molq/protocol"
+)
+
+// A Shell target with a declared capacity shares one machine between jobs. The
+// jobs do it themselves: molq starts each one at once, and the job waits on the
+// target for its turn, so no daemon runs there and a stopped serve process
+// changes nothing. The state lives in /tmp/molq-<uid> of that machine, one
+// ticket per job, and is gone after a reboot like the jobs themselves:
+//
+//	w.<n>  waiting:  pid, process start, cpus, memory, run directory
+//	r.<n>  running:  pid, process start, cpu list, memory, run directory
+//	p.<n>  the pipe a waiting job sleeps on
+//
+// Tickets are served in order. A job that starts or ends wakes the first one
+// waiting; the two-second timeout only covers jobs that were killed. A ticket
+// whose process is gone counts for nothing. A job gets CPUs of its own
+// (taskset), on one NUMA node when one has enough, so nproc tells a build tool
+// the truth and timings do not disturb each other. With "bind": false the CPUs
+// are only counted ("+<count>" in place of the list) and every job may use the
+// whole machine. Memory is counted, not enforced. The run directory gets one more
+// receipt, allocation: submission time, start time and CPU list ("-" while
+// waiting) and the job name.
+const capacityFunctions = `molq_ticket= molq_limit_pid=
+molq_ticks() {
+  local line
+  { IFS= read -r line < "/proc/$1/stat"; } 2>/dev/null || return 1
+  line=${line##*) }
+  set -- $line
+  molq_started=${20}
+}
+molq_alive() { molq_ticks "$1" && [ "$molq_started" = "$2" ]; }
+molq_refuse() {
+  printf 'molq: %s\n' "$1" >&2
+  exit 126
+}
+molq_allowed_cpus() {
+  local list part
+  list=$(taskset -pc "$$") || return 1
+  for part in $(printf '%s' "${list##*: }" | tr ',' ' '); do seq "${part%-*}" "${part#*-}"; done
+}
+molq_pick_cpus() {
+  # stdin: allowed CPUs; then topology lines "cpu,core,node". Prints a CPU list on the node with the tightest fit, else across nodes.
+  awk -F, -v used="$2" '
+    BEGIN { n = split(used, u, ","); for (i = 1; i <= n; i++) busy[u[i]] = 1 }
+    /^#/ { next }
+    NF == 1 { allowed[$1] = 1; next }
+    ($1 in allowed) && !($1 in busy) { node = $3 == "" ? 0 : $3; key = sprintf("%06d %06d %06d", node, $2, $1); print key }
+  ' | sort | awk -v want="$1" '
+    { cpu[NR] = $3 + 0; node[NR] = $1; free[$1]++ }
+    END {
+      if (NR < want) exit 1
+      best = ""
+      for (k in free) if (free[k] >= want && (best == "" || free[k] < free[best])) best = k
+      for (i = 1; i <= NR && got < want; i++) if (best == "" || node[i] == best) { printf "%s%s", got++ ? "," : "", cpu[i] }
+      print ""
+    }'
+}
+molq_wake() {
+  # Opening a pipe for reading too never blocks, whoever is at the other end.
+  local next
+  for next in "${molq_ticket%/*}"/w.*; do
+    [ ! -p "${next%/w.*}/p.${next##*.}" ] || printf '\n' 1<> "${next%/w.*}/p.${next##*.}"
+    return
+  done 2>/dev/null
+}
+molq_allocate() {
+  local want=$1 memory=$2 limit=$3 memory_limit=$4 state=$5 bind=$6 submitted name ticks number allowed
+  local other pid start cpus bytes used used_count used_memory list first
+  local -a running part
+  command -v flock >/dev/null && command -v taskset >/dev/null && [ -r /proc/self/stat ] ||
+    molq_refuse "a Shell capacity needs Linux with flock and taskset (util-linux) on the target"
+  mkdir -p -m 700 -- "$state" && [ ! -L "$state" ] && [ -O "$state" ] || molq_refuse "cannot use $state"
+  allowed=$(molq_allowed_cpus) || molq_refuse "cannot read the CPU affinity"
+  [ "$bind" = 0 ] || [ "$(printf '%s\n' "$allowed" | wc -l)" -ge "$want" ] || molq_refuse "$want CPUs asked for, the target has fewer"
+  molq_ticks "$$" && ticks=$molq_started || molq_refuse "cannot read the process start"
+  read -r submitted other other name < allocation || molq_refuse "cannot read the allocation receipt"
+  {
+    flock 9
+    number=0
+    [ ! -f "$state/next" ] || read -r number < "$state/next"
+    printf '%s\n' "$((number + 1))" > "$state/next"
+    printf -v number '%012d' "$number"
+    mkfifo -- "$state/p.$number"
+    molq_ticket=$state/w.$number
+    printf '%s %s %s %s %s\n' "$$" "$ticks" "$want" "$memory" "$PWD" > "$molq_ticket"
+  } 9>> "$state/lock" && exec 8<> "$state/p.$number" || molq_refuse "cannot take a ticket in $state"
+  while :; do
+    # Only the first waiting job looks at the machine; the others look at it.
+    for first in "$state"/w.*; do
+      [ "$first" != "$molq_ticket" ] || break
+      if read -r pid start other < "$first" && molq_alive "$pid" "$start"; then break; fi
+      rm -f -- "$first" "$state/p.${first##*.}"
+    done 2>/dev/null
+    if [ "$first" = "$molq_ticket" ]; then
+      # Reading the topology takes seconds on a large machine, so one job reads it for all.
+      if [ ! -s "$state/topology" ]; then
+        lscpu -p=CPU,CORE,NODE > "$state/topology.tmp" && mv -f -- "$state/topology.tmp" "$state/topology" ||
+          molq_refuse "lscpu failed"
+      fi
+      used= used_count=0 used_memory=0
+      for other in "$state"/r.*; do
+        read -r pid start cpus bytes list < "$other" || continue
+        if ! molq_alive "$pid" "$start"; then rm -f -- "$other"; continue; fi
+        used_memory=$((used_memory + bytes))
+        case $cpus in
+        +*) used_count=$((used_count + ${cpus#+})) ;;
+        *)
+          IFS=, read -ra part <<< "$cpus"
+          used=$used,$cpus used_count=$((used_count + ${#part[@]}))
+          ;;
+        esac
+      done 2>/dev/null
+      if [ "$((used_count + want))" -le "$limit" ] && { [ "$memory_limit" -eq 0 ] || [ "$((used_memory + memory))" -le "$memory_limit" ]; } &&
+        if [ "$bind" = 0 ]; then list=+$want; else list=$({ printf '%s\n' "$allowed"; cat -- "$state/topology"; } | molq_pick_cpus "$want" "$used"); fi; then
+        break
+      fi
+    fi
+    read -r -t 2 -u 8 other
+  done
+  # The new ticket is complete before the next job in line can look.
+  printf '%s %s %s %s %s\n' "$$" "$ticks" "$list" "$memory" "$PWD" > "$state/.r.$number" && mv -f -- "$state/.r.$number" "$state/r.$number" ||
+    molq_refuse "cannot record the allocation"
+  exec 8<&-
+  rm -f -- "$molq_ticket" "$state/p.$number"
+  molq_ticket=$state/r.$number
+  molq_wake
+  [ "$bind" = 0 ] || taskset -pc "$list" "$$" >/dev/null || molq_refuse "cannot bind to CPUs $list"
+  printf '%s %s %s %s\n' "$submitted" "$(date +%s)" "$list" "$name" > allocation.tmp && mv -f -- allocation.tmp allocation
+}
+molq_release() {
+  # The limiter goes before its sleep, so the sleep ending is never taken for the limit.
+  [ -z "$molq_limit_pid" ] || kill -KILL "$molq_limit_pid" $(ps -A -o pid=,ppid= | awk -v parent="$molq_limit_pid" '$2 == parent { print $1 }') 2>/dev/null
+  [ -n "$molq_ticket" ] || return
+  rm -f -- "$molq_ticket" "${molq_ticket%/*}/p.${molq_ticket##*.}"
+  molq_wake
+}
+molq_limit() {
+  # Outlives the TERM it sends, to stop what ignores it; the job script itself is left to write its receipt.
+  local pid self=$BASHPID
+  trap '' TERM
+  sleep "$1" || return
+  : > timeout
+  kill -TERM -- -"$$"
+  sleep 10
+  for pid in $(ps -A -o pid=,pgid= | awk -v group="$$" -v self="$self" '$2 == group && $1 != group && $1 != self { print $1 }'); do
+    kill -KILL "$pid" 2>/dev/null
+  done
+}
+`
+
+// capacity returns the CPUs and memory a Shell target shares, or false.
+func (s *Shell) capacity() (cpus int, memory *big.Int, ok bool) {
+	declared := mapAny(s.cluster["capacity"])
+	if cpus, ok = AsInt(declared["cpus"]); !ok {
+		return 0, nil, false
+	}
+	return cpus, bytesOf(declared["memory_bytes"]), true
+}
+
+func bytesOf(value any) *big.Int {
+	text, _ := value.(string)
+	amount, ok := new(big.Int).SetString(text, 10)
+	if !ok {
+		return new(big.Int)
+	}
+	return amount
+}
+
+// request is what one job takes from the capacity. No CPU count means one.
+func request(spec map[string]any) (cpus int, memory *big.Int, seconds int) {
+	resources := mapAny(spec["resources"])
+	cpus, tasks := 1, 1
+	if value, ok := AsInt(resources["cpus_per_task"]); ok {
+		cpus = value
+	}
+	if value, ok := AsInt(resources["tasks"]); ok {
+		tasks = value
+	}
+	seconds, _ = AsInt(resources["time_limit_seconds"])
+	return cpus * tasks, bytesOf(resources["memory_bytes"]), seconds
+}
+
+// validateCapacity accepts what one shared machine can represent exactly.
+func (s *Shell) validateCapacity(spec map[string]any) error {
+	limit, memoryLimit, _ := s.capacity()
+	for key, value := range mapAny(spec["resources"]) {
+		switch key {
+		case "cpus_per_task", "tasks", "memory_bytes", "time_limit_seconds":
+		case "nodes":
+			if nodes, _ := AsInt(value); nodes != 1 {
+				return unsupported("A Shell target is one node")
+			}
+		default:
+			if nonempty(value) {
+				return unsupported("A Shell capacity has no " + key)
+			}
+		}
+	}
+	for key, value := range mapAny(spec["scheduling"]) {
+		if key != "name" && nonempty(value) {
+			return unsupported("A Shell capacity has no scheduling " + key)
+		}
+	}
+	cpus, memory, _ := request(spec)
+	if cpus > limit {
+		return protocol.Fail("INVALID_INPUT", "The job asks for more CPUs than the target shares", map[string]any{"cpus": cpus, "capacity": limit})
+	}
+	if memoryLimit.Sign() > 0 && memory.Cmp(memoryLimit) > 0 {
+		return protocol.Fail("INVALID_INPUT", "The job asks for more memory than the target shares", map[string]any{"memory_bytes": memory.String(), "capacity": memoryLimit.String()})
+	}
+	return nil
+}
+
+// allocationLines are the script lines that wait for a place and keep the time
+// limit. They run in the run directory, after the launch receipt.
+func (s *Shell) allocationLines(spec map[string]any) string {
+	limit, memoryLimit, ok := s.capacity()
+	if !ok {
+		return ""
+	}
+	cpus, memory, seconds := request(spec)
+	if memoryLimit.Sign() == 0 {
+		memory = memoryLimit // nothing to count against
+	}
+	bind := "1"
+	if mapAny(s.cluster["capacity"])["bind"] == false {
+		bind = "0"
+	}
+	lines := []string{"molq_allocate " + strings.Join([]string{itoa(cpus), memory.String(), itoa(limit), memoryLimit.String(), `"` + s.state + `"`, bind}, " ")}
+	if seconds > 0 {
+		lines = append(lines, "molq_limit "+itoa(seconds)+" & molq_limit_pid=$!; disown")
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+// listAll returns the unfinished jobs of every project sharing the target.
+func (s *Shell) listAll(ctx context.Context) ([]Job, error) {
+	output, err := s.native(ctx, []string{"sh", "-c", `for t in "` + s.state + `"/[wr].*; do
+  [ ! -f "$t" ] || cut -d" " -f5- < "$t"
+done 2>/dev/null`}, false, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	projects := map[string][]string{}
+	var order []string
+	for _, directory := range strings.Split(output, "\n") {
+		project, id := RunLocation(directory)
+		if project == "" {
+			continue
+		}
+		if projects[project] == nil {
+			order = append(order, project)
+		}
+		projects[project] = append(projects[project], id)
+	}
+	result := []Job{}
+	for _, project := range order {
+		jobs, err := s.QueryMany(ctx, projects[project], project)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range projects[project] {
+			if job, ok := jobs[id]; ok && !Terminal(job.State) {
+				result = append(result, job)
+				delete(jobs, id) // a ticket can be seen twice while it changes from waiting to running
+			}
+		}
+	}
+	return result, nil
+}

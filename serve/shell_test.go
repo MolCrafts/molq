@@ -2,6 +2,7 @@ package serve
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -10,6 +11,10 @@ import (
 
 func TestShellSubmitObserveAndLogs(t *testing.T) {
 	service, root := projectService(t)
+	mask, err := exec.Command("sh", "-c", "umask").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
 	registered, err := service.Call("clusters.register", map[string]any{
 		"name": "local", "scheduler": "shell",
 	})
@@ -23,7 +28,7 @@ func TestShellSubmitObserveAndLogs(t *testing.T) {
 			"execution": map[string]any{
 				"units": []any{map[string]any{
 					"id":      "main",
-					"command": map[string]any{"kind": "argv", "argv": []any{"echo", "molq09"}},
+					"command": map[string]any{"kind": "shell", "command": "echo molq09; umask"},
 				}},
 			},
 		},
@@ -52,7 +57,7 @@ func TestShellSubmitObserveAndLogs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if text, _ := logs.(map[string]any)["text"].(string); text != "molq09\n" && text != "molq09" {
+	if text, _ := logs.(map[string]any)["text"].(string); text != "molq09\n"+string(mask) {
 		t.Fatalf("logs = %q", text)
 	}
 }

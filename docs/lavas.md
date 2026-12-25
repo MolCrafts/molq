@@ -16,9 +16,9 @@ molq's contract). The Go core has no Lavas code.
 Each molq Job runs on one **Lavas agent sandbox**, following the
 willmat-pipeline agent-sandbox specification (`scheduler/adapters/rollout.py`
 `make_config` and the question-review `run`, `scheduler/service/cpu_budget.py`).
-The sandbox mounts no shared storage: the run directory is staged in through
-the sandbox file API and staged back out before the sandbox is deleted. The
-plugin talks raw HTTP and does not depend on the `lavas` SDK; the wire shapes
+The sandbox mounts no shared storage: inputs and the run directory are staged
+in through the sandbox file API, and the run directory is staged back out
+before the sandbox is deleted. The plugin talks raw HTTP and does not depend on the `lavas` SDK; the wire shapes
 below are confirmed from the SDK source (lavas 0.12.0) and runara's Lavas
 backend, which willmat/taskpipeline use.
 
@@ -28,8 +28,9 @@ backend, which willmat/taskpipeline use.
 submit      whoami == owner -> [CPU reservation] -> CreateSandboxTemplate molq-<run_id>
             -> CreateAgentSandbox (labels) -> state queued
 query       PENDING                      -> queued
-            RUNNING, nothing started     -> upload bundle, start script:
-                                            lock, guard, unpack, launch detached -> running
+            RUNNING, nothing started     -> send missing input packs
+                                            -> start script: lock, guard,
+                                            launch detached: unpack, then command -> running
             RUNNING, command running     -> running
             RUNNING, exit code recorded  -> stage out (tar, sha256, safe unpack)
                                             -> receipt -> verified cleanup -> terminal
@@ -56,18 +57,36 @@ call stopped.
 - **Submission record.** `<run dir>/.molq-lavas-submit.json` holds the job
   spec and molq's allocation script, which the start step needs.
 
-Staging runs inside a query. The serve process waits at most
-`external.timeout_seconds` (set it above `transfer_timeout_seconds`, for
-example 600) and 120 s for one shared query. If it stops waiting, the plugin
-still finishes the step; the next query either finds the run busy or reports
-the outcome from the receipt. Nothing is lost by an interrupted query: an
-unfinished step is redone.
+Staging runs inside queries. The serve process waits
+at most `external.timeout_seconds` for one call and 120 s for one shared query,
+and kills a plugin that stays silent for that whole time. Sending inputs is
+therefore cut into steps of at most `stage_step_seconds`: a query sends what it
+can, reports `native_diagnostic.progress`, and the next one continues with the
+pieces the sandbox does not hold yet, even after the plugin was killed. Staging
+out is one step; set `external.timeout_seconds` above the time the largest run
+directory needs (for example 600).
 
 Lavas removes a deleted sandbox from `ListAgentSandboxes`. A query for a
 sandbox Lavas no longer lists is answered from the receipt in the project's
 run directories, so a finished run stays observable (and an unverified
 cleanup is retried) after its sandbox is gone. Lock files are small and stay
 in `$TMPDIR` until the OS cleans it.
+
+## Input packs
+
+An input directory is not sent as one archive. It is cut into gzip tars of
+neighbouring files (about 256 files or 32 MiB each), named by the identity of
+their members: path, size, mode, mtime, ctime and inode. Packs are kept in
+`input_cache` on the serve host. The cuts follow the paths, so changing one
+file rebuilds one pack, and jobs that use the same input reuse all of them. Up
+to eight packs are built and sent at a time, in pieces of half the runtime's upload
+limit; a piece the sandbox already holds with the right size is not sent
+again. Directories (modes, times, empty ones) are a pack of their own, unpacked
+last. The sandbox unpacks after the start script has returned; a damaged pack
+ends the run `failed` before the command starts.
+
+Everything below the source is sent, including build output: point `mounts` at
+what the job needs. An input is read when the sandbox starts, not at submit.
 
 ## Mapping
 
@@ -83,7 +102,7 @@ in `$TMPDIR` until the OS cleans it.
 | `scheduling.name` | label `molq-name` |
 | `execution.container.env` | `Spec.Env` and exported by the runner, on top of willmat's `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS` = 1 and `OMPI_ALLOW_RUN_AS_ROOT(_CONFIRM)` = 1 (the job wins) |
 | `execution.container.workdir` | The runner `cd`s there; default the run directory |
-| `execution.container.mounts` | Read-only inputs, copied into the sandbox at `target` before start. `read_only` is required and `source` must be under a shared root |
+| `execution.container.mounts` | Read-only inputs, copied into the sandbox at `target` before start (see [Input packs](#input-packs)). `read_only` is required and `source` must be under a shared root |
 | units | A single plain argv unit is executed directly. Anything else runs molq's allocation script |
 | `request_key` | label `molq-request-key`. `recover_submission` finds sandboxes by run-ID label and this label |
 | storage | `Spec.Storage = {"ExcludeMountPaths": exclude_mount_paths}`. willmat's `storage_types: []` and `mount_overrides: []` are empty, so (as runara sends them) no storage type and no override is selected |
@@ -113,24 +132,22 @@ in `$TMPDIR` until the OS cleans it.
 
 ## What a job receives
 
-No shared storage is mounted. Before the command starts, the plugin uploads
-one gzip tar and the start script unpacks it at `/`:
+No shared storage is mounted. Before the command starts, the plugin sends:
 
 - the run directory at **its host path** (so absolute paths in the job stay
   valid), with whatever the host run directory holds, minus the plugin's own
   files;
 - each declared input (`container.mounts`), copied from its host `source` to
-  its `target`;
-- the runner (`run.sh`) and molq's allocation script in
+  its `target` ([input packs](#input-packs));
+- the preparation script (`prepare.sh`), the runner (`run.sh`) and molq's allocation script in
   `/var/tmp/molq-lavas/<run_id>`.
 
-**Fail closed.** Before unpacking anything, the start script checks that no
-configured shared root is visible in the sandbox (`test -e` on each, like
+**Fail closed.** Before unpacking anything, the start script checks that no configured shared root is visible in the sandbox (`test -e` on each, like
 willmat's private-bundle guard). If one is, the job never starts and the run
 ends `failed` with a diagnostic, after cleanup.
 
-The runner starts detached (`nohup setsid bash run.sh &`, grouped with
-`{ ...; }`), redirects the command's output to `<run dir>/stdout` and
+`prepare.sh` starts detached (`nohup setsid bash prepare.sh &`, grouped with
+`{ ...; }`), puts the inputs in place and becomes the runner, which redirects the command's output to `<run dir>/stdout` and
 `<run dir>/stderr`, and writes the exit code to the control directory when
 the command ends. The command runs under `timeout` until `stage_reserve_seconds`
 before the sandbox's `ShutdownTime`.
@@ -399,8 +416,11 @@ molq-image list
 | `api_key_env` | Variable holding the API key (required) |
 | `resource_group`, `user_group` | Sandbox defaults (required) |
 | `owner` | Lavas account that owns the sandboxes (required) |
-| `shared_roots` | Host roots of job directories (required); each must lie below an `exclude_mount_paths` entry |
+| `shared_roots` | Host roots of job directories and inputs (required); each must lie at or below an `exclude_mount_paths` entry |
 | `exclude_mount_paths` | Default `["/mdata", "/mdata_ec", "/WillRawData4"]` |
+| `input_cache` | Host directory of input packs, default `$XDG_CACHE_HOME/molq-lavas/inputs` (`~/.cache/...`) |
+| `input_cache_bytes` | Packs unused for an hour are dropped above this size, default 20 GiB |
+| `stage_step_seconds` | Longest time one query sends inputs, default 40; keep it below `external.timeout_seconds` |
 | `lifetime_seconds` | Lifetime without a time limit, default 86400, more than `stage_reserve_seconds` |
 | `stage_reserve_seconds` | Lifetime kept for staging out, default 600 |
 | `max_output_bytes` | Stage-out bound, default 20 GiB |
