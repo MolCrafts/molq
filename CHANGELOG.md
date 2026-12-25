@@ -9,7 +9,8 @@ jobs run one after another. The registry moves to schema 4, which older molq
 versions cannot open.
 
 Lavas accounts. `scheduling.account` selects the Lavas user group, so a project
-binding decides which account a project's jobs run on.
+binding decides which account a project's jobs run on. Lavas jobs are listed
+under the name they were submitted with.
 
 Shell capacity. A Shell cluster can declare `capacity` (`cpus`, optional
 `memory_bytes`). Its jobs then accept CPU, memory and time requests, wait in

@@ -272,6 +272,15 @@ def test_directory_must_be_a_run_dir_below_a_shared_root(lavas):
         assert caught.value.kind == "INVALID_INPUT"
 
 
+@pytest.mark.parametrize("name", ["autodev-spin-cuda", "long-" * 20])
+def test_a_job_keeps_the_name_it_was_submitted_with(lavas, name):
+    plugin = LavasPlugin(lavas.config)
+    project, directory = where(lavas)
+    job = plugin.submit(spec(scheduling={"name": name}), directory, SCRIPT, None)
+    sid = job["native_id"]
+    assert plugin.query_many([sid], project)[sid]["name"] == name
+
+
 def test_full_lifecycle_stages_in_and_out_and_cleans_up(lavas, tmp_path):
     plugin = LavasPlugin(lavas.config)
     project, directory = where(lavas)

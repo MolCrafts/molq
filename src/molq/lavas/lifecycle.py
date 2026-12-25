@@ -600,6 +600,16 @@ class Sandboxes:
         except (OSError, ValueError, KeyError, TypeError):
             return None, ""
 
+    def job_name(self, item: dict[str, Any], directory: str | None) -> str | None:
+        """The name the job was submitted under, else its template's."""
+        name = (item.get("Labels") or {}).get(wire.NAME_LABEL)
+        if name and name.startswith("sha256-") and directory:
+            # Too long for a label: submit recorded the whole name.
+            spec, _ = self.recorded_spec(directory)
+            name = ((spec or {}).get("scheduling") or {}).get("name") or name
+        run_id = self.run_id(item)
+        return name or (wire.template_name(run_id) if run_id else None)
+
     # -- wire job ------------------------------------------------------------------
 
     def job(
@@ -621,9 +631,7 @@ class Sandboxes:
             "source": "queue",
             "raw_state": raw if phase is None else f"{raw}/{phase}",
             "exit_code": None,
-            "name": wire.template_name(self.run_id(item) or "")
-            if self.run_id(item)
-            else None,
+            "name": self.job_name(item, directory),
             "submitted_at": item.get("CreateTime") or None,
             "started_at": (item.get("Metrics") or {}).get("ReadyTime") or None,
             "ended_at": None,
