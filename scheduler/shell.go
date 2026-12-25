@@ -65,7 +65,8 @@ trap 'termination=signal; exit 130' INT
 ` + waiting + `printf '%s\n%s\n%s\n' "$$" "$start" "$machine" > "$receipt_dir/launch.tmp" &&
   mv -- "$receipt_dir/launch.tmp" "$receipt_dir/launch" || exit 126
 cd -- "$receipt_dir" || exit 126
-` + s.allocationLines(spec) + body, nil
+` + s.allocationLines(spec) + `umask "${1:-022}" # the receipts are private; the job's own files follow the account
+` + body, nil
 }
 
 func (s *Shell) Submit(ctx context.Context, spec map[string]any, directory string) (Job, error) {
@@ -78,12 +79,12 @@ func (s *Shell) Submit(ctx context.Context, spec map[string]any, directory strin
 	}
 	// Bash job control gives the detached allocation its own process group.
 	// The child opens and unlinks the staging file before interpreting it.
-	launch := stageScript + `
+	launch := "molq_umask=$(umask)\n" + stageScript + `
 exec 4>"$2/stdout" 5>"$2/stderr" || exit 1
 set -m
 nohup bash -c 'exec 3<"$1" || exit 126
 rm -- "$1" || exit 126
-exec bash /dev/fd/3' bash "$script" </dev/null >&4 2>&5 4>&- 5>&- &
+exec bash /dev/fd/3 "$2"' bash "$script" "$molq_umask" </dev/null >&4 2>&5 4>&- 5>&- &
 trap - EXIT
 `
 	if _, err := s.native(ctx, []string{"bash", "-c", launch, "bash", itoa(len(script)), directory}, true, []byte(script), true); err != nil {
