@@ -279,6 +279,12 @@ def test_a_job_keeps_the_name_it_was_submitted_with(lavas, name):
     job = plugin.submit(spec(scheduling={"name": name}), directory, SCRIPT, None)
     sid = job["native_id"]
     assert plugin.query_many([sid], project)[sid]["name"] == name
+    # The project holds the run directory; another project does not list the job.
+    assert [(j["name"], j["workdir"]) for j in plugin.list_jobs(project)] == [
+        (name, directory)
+    ]
+    assert plugin.list_jobs(project + "-other") == []
+    assert [j["native_id"] for j in plugin.list_jobs(None)] == [sid]
 
 
 def test_full_lifecycle_stages_in_and_out_and_cleans_up(lavas, tmp_path):

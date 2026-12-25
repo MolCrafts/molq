@@ -484,12 +484,21 @@ class LavasPlugin(SchedulerPlugin):
         return jobs
 
     def list_jobs(self, project_root: str | None) -> list[JobWire]:
-        items = self.sandboxes.find(selector={wire.MANAGED_LABEL: "molq"})
-        return [
-            self.sandboxes.job(item, None, None)
-            for item in items
-            if wire.state_of(item) not in wire.GONE | {"FAILED"}
-        ]
+        """Live sandboxes; of one project, those whose run directory it holds."""
+        jobs = []
+        for item in self.sandboxes.find(selector={wire.MANAGED_LABEL: "molq"}):
+            if wire.state_of(item) in wire.GONE | {"FAILED"}:
+                continue
+            directory = None
+            if project_root is not None:
+                run_id = self.sandboxes.run_id(item)
+                if run_id is None:
+                    continue
+                directory = f"{project_root}/.molq/jobs/{run_id}"
+                if not os.path.isdir(directory):
+                    continue
+            jobs.append(self.sandboxes.job(item, directory, None))
+        return jobs
 
     def recover_submission(
         self,
