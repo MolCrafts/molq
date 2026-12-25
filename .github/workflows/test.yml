@@ -64,32 +64,28 @@ jobs:
     if: needs.context.outputs.skip-pr != 'true'
     needs:
     - context
-    name: test / Go serve on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: ${{ fromJSON(needs.context.outputs.tier == 'full' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
-    steps:
+    name: test / Go serve on ubuntu-latest
+    runs-on: ubuntu-latest
+    steps: &go-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
           go-version-file: go.mod
       - run: tools/ci.sh go
       - name: Check concurrent runtime operations
-        if: matrix.os == 'ubuntu-latest'
+        if: runner.os == 'Linux'
         run: tools/ci.sh race
 
   test:
     if: needs.context.outputs.skip-pr != 'true'
     needs:
     - context
-    name: test / Python ${{ matrix.python }} on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    name: test / Python ${{ matrix.python }} on ubuntu-latest
+    runs-on: ubuntu-latest
     strategy:
       matrix:
-        os: ${{ fromJSON(needs.context.outputs.tier == 'full' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
         python: ${{ fromJSON(needs.context.outputs.tier == 'full' && '["3.12", "3.13"]' || '["3.12"]') }}
-    steps:
+    steps: &python-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
         with:
@@ -101,31 +97,9 @@ jobs:
       - uses: MolCrafts/molcrafts-ci/actions/report@f545bed45f7b6314d81b926fdb7e819f040eeafd
         if: ${{ !cancelled() }}
         with:
-          title: test (Python ${{ matrix.python }}, ${{ matrix.os }})
+          title: test (Python ${{ matrix.python }}, ${{ runner.os }})
           junit: junit.xml
           coverage: coverage.json
-
-  windows:
-    if: needs.context.outputs.skip-pr != 'true'
-    needs:
-    - context
-    name: test / Windows remote control plane
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
-        with:
-          go-version-file: go.mod
-      - uses: MolCrafts/molcrafts-ci/actions/setup-python@f545bed45f7b6314d81b926fdb7e819f040eeafd
-        with:
-          python-version: "3.12"
-      - name: Compile the Windows serve executable and tests
-        run: |
-          New-Item -ItemType Directory -Force src/molq/_bin | Out-Null
-          go build -o src/molq/_bin/molq.exe ./cmd/molq
-          go test ./... -run '^$'
-      - run: uv sync --extra dev
-      - run: uv run pytest -q tests/v09/test_control_plane.py tests/v09/test_contract.py tests/v09/test_wire.py -k "not no_service"
 
   typescript:
     if: needs.context.outputs.skip-pr != 'true'
@@ -175,9 +149,48 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
     - uses: MolCrafts/molcrafts-ci/actions/check-workflows@f545bed45f7b6314d81b926fdb7e819f040eeafd
 
+  # macOS and Windows start once every Linux job passed.
+  go-macos:
+    if: needs.context.outputs.skip-pr != 'true' && needs.context.outputs.tier == 'full'
+    needs: [context, docs, lint, go, test, typescript, package, workflow-policy]
+    name: test / Go serve on macos-latest
+    runs-on: macos-latest
+    steps: *go-steps
+
+  test-macos:
+    if: needs.context.outputs.skip-pr != 'true' && needs.context.outputs.tier == 'full'
+    needs: [context, docs, lint, go, test, typescript, package, workflow-policy]
+    name: test / Python ${{ matrix.python }} on macos-latest
+    runs-on: macos-latest
+    strategy:
+      matrix:
+        python: ["3.12", "3.13"]
+    steps: *python-steps
+
+  windows:
+    if: needs.context.outputs.skip-pr != 'true'
+    needs: [context, docs, lint, go, test, typescript, package, workflow-policy]
+    name: test / Windows remote control plane
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e  # v7.0.0
+        with:
+          go-version-file: go.mod
+      - uses: MolCrafts/molcrafts-ci/actions/setup-python@f545bed45f7b6314d81b926fdb7e819f040eeafd
+        with:
+          python-version: "3.12"
+      - name: Compile the Windows serve executable and tests
+        run: |
+          New-Item -ItemType Directory -Force src/molq/_bin | Out-Null
+          go build -o src/molq/_bin/molq.exe ./cmd/molq
+          go test ./... -run '^$'
+      - run: uv sync --extra dev
+      - run: uv run pytest -q tests/v09/test_control_plane.py tests/v09/test_contract.py tests/v09/test_wire.py -k "not no_service"
+
   result:
     name: test / result
-    needs: [context, docs, lint, go, test, windows, typescript, package, workflow-policy]
+    needs: [context, docs, lint, go, test, typescript, package, workflow-policy, go-macos, test-macos, windows]
     if: always()
     runs-on: ubuntu-latest
     steps:
