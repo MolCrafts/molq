@@ -33,6 +33,9 @@ task_go() {
 }
 
 task_race() {
+  # Compile first: the scheduler tests have deadlines of half a second, which a
+  # compiler on every core makes them miss.
+  CGO_ENABLED=1 go test -race -run '^$' ./... >/dev/null
   CGO_ENABLED=1 go test -race ./...
 }
 
