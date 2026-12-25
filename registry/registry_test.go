@@ -119,3 +119,26 @@ func TestCorruptClusterDefinitionReturnsStructuredError(t *testing.T) {
 		})
 	}
 }
+
+func TestSchema3GainsTheJobQueue(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.db")
+	reg, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := reg.ID
+	if _, err := reg.db.Exec("DROP TABLE job_queue; UPDATE schema_meta SET value='3' WHERE key='schema_version'"); err != nil {
+		t.Fatal(err)
+	}
+	reg.Close()
+	for range 2 {
+		reg, err = Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rows, err := reg.OpenQueue(t.Context()); err != nil || len(rows) != 0 || reg.ID != id {
+			t.Fatalf("queue = %v, %v", rows, err)
+		}
+		reg.Close()
+	}
+}

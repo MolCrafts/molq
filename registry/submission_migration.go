@@ -97,8 +97,10 @@ func (r *Registry) migrateSubmissions() error {
 		return migrationFailure(err)
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(submissionTable); err != nil {
-		return migrationFailure(err)
+	for _, table := range []string{submissionTable, queueTable} {
+		if _, err := tx.Exec(table); err != nil {
+			return migrationFailure(err)
+		}
 	}
 	for digest, files := range records {
 		body, err := json.Marshal(files)

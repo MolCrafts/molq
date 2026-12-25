@@ -147,7 +147,7 @@ def test_the_wire_lifetime_is_the_time_limit_in_seconds(lavas, limit):
             {"resources": {"tasks": 1, "time_limit_seconds": 600}},
             "SCHEDULER_UNSUPPORTED",
         ),
-        ({"scheduling": {"account": "a"}}, "SCHEDULER_UNSUPPORTED"),
+        ({"scheduling": {"qos": "a"}}, "SCHEDULER_UNSUPPORTED"),
         ({"container": None}, "SCHEDULER_UNSUPPORTED"),
         (
             {
@@ -185,6 +185,14 @@ def test_a_job_picks_its_machine_and_gpus(lavas):
     assert template["Spec"]["Resources"]["Gpu"] == 2
     assert template["Spec"]["Resources"]["MachineTypes"] == ["H100"]
     assert template["Spec"]["Resources"]["ResourceGroup"] == "h100-base"
+
+
+def test_the_account_is_the_user_group(lavas):
+    plugin = LavasPlugin(lavas.config)
+    for scheduling, group in [({}, "molq-test"), ({"account": "chem"}, "chem")]:
+        job, directory = spec({"tasks": 1}, scheduling), where(lavas)[1]
+        template, _ = json.loads(plugin.render(job, directory, SCRIPT))
+        assert template["Spec"]["Resources"]["UserGroup"] == group
 
 
 def test_images_resolve_to_a_harbor_tag(lavas):

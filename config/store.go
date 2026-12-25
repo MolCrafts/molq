@@ -17,6 +17,8 @@ var settingKinds = map[string]string{
 	"default_cluster":   "string",
 	"cache_max_age":     "number",
 	"cache_max_entries": "int",
+	"gpu_budget":        "int",
+	"cpu_budget":        "int",
 }
 
 // Store is the serve-owned configuration file. client and serve sections are
@@ -140,6 +142,14 @@ func (s *Store) Entries(fallback int) int {
 	if !ok || value <= 0 {
 		return fallback
 	}
+	return value
+}
+
+// Budget reads gpu_budget or cpu_budget; zero means no limit.
+func (s *Store) Budget(key string) int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	value, _ := whole(s.section("settings")[key])
 	return value
 }
 

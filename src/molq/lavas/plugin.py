@@ -90,7 +90,7 @@ class LavasPlugin(SchedulerPlugin):
         wire.sandbox_resources(resources)
         wire.lifetime(self.settings, resources)
         scheduling: dict[str, Any] = dict(spec.get("scheduling") or {})
-        extra = sorted(set(scheduling) - {"name", "partition"})
+        extra = sorted(set(scheduling) - {"name", "partition", "account"})
         if extra:
             raise unsupported(
                 "Lavas cannot represent scheduling fields: " + ", ".join(extra)

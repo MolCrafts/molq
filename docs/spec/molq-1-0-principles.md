@@ -87,7 +87,8 @@
     - Cluster registry；
     - molq settings；
     - presets/defaults；
-    - 必要的 Runtime-owned 用户偏好。
+    - 必要的 Runtime-owned 用户偏好；
+    - 因本机 `gpu_budget`/`cpu_budget` 尚未交给调度器的提交，及其占用的额度。
 
     原生调度器已经拥有的状态不得为了方便查询而永久复制。
 

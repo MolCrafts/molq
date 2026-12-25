@@ -33,7 +33,7 @@ def test_no_service_submit_wait_restart_and_no_job_tables(tmp_path):
             r[0]
             for r in db.execute("select name from sqlite_master where type='table'")
         }
-    assert tables == {"schema_meta", "clusters", "submission_operations"}
+    assert tables == {"schema_meta", "clusters", "submission_operations", "job_queue"}
 
 
 def test_unknown_cluster_is_not_local(tmp_path):

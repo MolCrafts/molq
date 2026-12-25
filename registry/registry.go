@@ -13,7 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = "3"
+const schemaVersion = "4"
 
 const incompatibleRegistry = "Registry file is not a molq registry"
 
@@ -80,8 +80,8 @@ func (r *Registry) initialize() error {
 		return protocol.Fail("STATE_BUSY", "Cannot open registry configuration", nil)
 	}
 	_ = rows.Close()
-	owned := map[string]bool{"schema_meta": true, "clusters": true, "submission_operations": true}
-	var upgrade bool
+	owned := map[string]bool{"schema_meta": true, "clusters": true, "submission_operations": true, "job_queue": true}
+	var upgrade, addQueue bool
 	extra := false
 	for name := range tables {
 		if !owned[name] {
@@ -108,8 +108,9 @@ func (r *Registry) initialize() error {
 		err = rows.Err()
 		_ = rows.Close()
 		upgrade = meta["schema_version"] == "2" && !tables["submission_operations"]
-		current := meta["schema_version"] == schemaVersion && tables["submission_operations"]
-		if err != nil || (!upgrade && !current) || meta["registry_id"] == "" {
+		addQueue = meta["schema_version"] == "3" && tables["submission_operations"]
+		current := meta["schema_version"] == schemaVersion && tables["submission_operations"] && tables["job_queue"]
+		if err != nil || (!upgrade && !addQueue && !current) || meta["registry_id"] == "" {
 			return protocol.Fail("STATE_SCHEMA_INCOMPATIBLE", incompatibleRegistry, nil)
 		}
 		rows, err = r.db.Query("SELECT id, name, definition, revision FROM clusters LIMIT 0")
@@ -131,6 +132,9 @@ func (r *Registry) initialize() error {
 	if upgrade {
 		return r.migrateSubmissions()
 	}
+	if addQueue {
+		return r.upgradeQueue()
+	}
 	if len(tables) > 0 {
 		rows, err := r.db.Query("SELECT key_digest, record, final, legacy FROM submission_operations LIMIT 0")
 		if err != nil {
@@ -149,8 +153,10 @@ func (r *Registry) initialize() error {
 	if _, err := tx.Exec(`CREATE TABLE clusters(id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, definition TEXT NOT NULL, revision INTEGER NOT NULL)`); err != nil {
 		return protocol.Fail("STATE_BUSY", "Cannot open registry configuration", nil)
 	}
-	if _, err := tx.Exec(submissionTable); err != nil {
-		return protocol.Fail("STATE_BUSY", "Cannot initialize submission storage", nil)
+	for _, table := range []string{submissionTable, queueTable} {
+		if _, err := tx.Exec(table); err != nil {
+			return protocol.Fail("STATE_BUSY", "Cannot initialize submission storage", nil)
+		}
 	}
 	id, err := newUUID()
 	if err != nil {

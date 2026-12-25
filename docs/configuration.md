@@ -91,6 +91,36 @@ molq rpc config.reload
 edits leave the previous settings active. `default_cluster` is a saved preference;
 RPC operations still require an explicit scope.
 
+## Budgets
+
+`gpu_budget` and `cpu_budget` limit what the unfinished jobs of this molq
+installation use together, over all clusters. A job that does not fit is
+accepted, waits, and is submitted in order when earlier jobs end:
+
+```sh
+molq rpc config.set --params '{"key":"gpu_budget","value":1}'
+```
+
+With `gpu_budget` 1, GPU jobs run one after another, whichever cluster they are
+for. Without a setting there is no limit. To remove one, delete it from the
+file; molq reads budgets again for every submission.
+
+- A waiting job is `queued` with `raw_state` `MOLQ_WAITING`. Its `ref` stays the
+  same after the scheduler has the job, and list, status, wait and cancel work
+  on it. Its `native_diagnostic` shows the budgets, and an `error` if the
+  cluster could not be reached at the last attempt.
+- A job counts `accelerators` (one GPU per node for `nvidia_mps`) and
+  `tasks` × `cpus_per_task`, over all nodes and the array members that may run
+  together. A job that asks for more than a budget is rejected.
+- A waiting job holds back only later jobs that need what it waits for: a job
+  without GPUs does not wait for one.
+- Its place is free when the scheduler reports the job finished, or has not
+  known it for five minutes. Jobs submitted while no budget was set, by another
+  program or registry, or restarted with `job requeue`, are not counted.
+- Waiting jobs start only while a `molq serve` process runs (it checks every 15
+  seconds). Without one they wait in the registry. The registry keeps the
+  request, with its environment variables, until the job starts.
+
 ## Preferences
 
 Preferences record how you, or an agent working for you, use a destination.

@@ -80,6 +80,7 @@ Runtime停止不关闭用户的SSH master，也不终止已被原生 scheduler �
 | 文件能力 | `files.transfer` 是唯一的文件复制接口，执行调用方参数指定的 rsync。不同 SSH 目标需显式中转。`logs.read` 按范围读取作业 stdout/stderr 以及 GPU watchdog 的 `gpu`/`watchdog` 文件。`jobs.submit` 和 `jobs.preview` 接受目标端绝对路径 `project_root`，可选 `project_scope` 延续 Path 的访问边界。默认运行目录为 `<project_root>/.molq/jobs/<run_id>`，数组元素各有索引子目录。默认日志和 Shell 原始回执保留在项目内。Slurm/LSF 脚本走 stdin，PBS/Shell 仅临时暂存。观察与读日志没有自动归档或 TTL。 |
 
 使用偏好按固定顺序叠加为一次提交的默认值：Cluster defaults < project binding（解析后 project_root 最近的已绑定祖先）< 请求显式列出的 presets（按顺序）< 请求本身字段。resources/scheduling 按字段合并，env 按变量合并，cwd 取最后值。validate/preview 返回规范化 Spec 与 `applied`（project 与 presets）。Preset 可带 `note` 与 `cluster`（存稳定 ID）；未知 preset 或属于其他 Cluster 的 preset 返回 INVALID_INPUT。`jobs.validate` 没有 project_root，只应用 presets。Runtime 不根据排队、负载或历史自动选择或改写 partition/account/preset。
+Settings `gpu_budget`/`cpu_budget` 是本机所有 Cluster 未结束作业合计的 GPU/CPU 上限；不设则不限。额度在 Runtime 对 Scheduler 接口的统一包装里执行，不区分 Scheduler 名称，外部插件同样受约束。放不下的提交被接受并写入 registry 的 `job_queue`，按提交顺序在额度空出时交给 Scheduler；超过额度本身的请求返回 INVALID_INPUT。排队作业的 `native_id` 为 `molq-<run_id>`，交给 Scheduler 后 JobRef 不变。Runtime 只在有作业等待时每 15 秒查询占用额度的作业；原生状态仍是唯一事实来源，表中不存作业状态历史。
 `jobs.queue_wait` 按需从原生 accounting 与 live queue 派生当前目标用户作业的等待证据，按原生 partition/account/qos 分组：已开始数与 median/p90/max 等待秒数、当前 pending 数与最长等待、调度器最早开始预测。结果不缓存、不持久化，是调用方决策的证据。JobSnapshot 带原生 partition/account/qos；排队作业的调度器开始预测放在 `estimated_start_at`，`started_at` 保持 null。
 `jobs.validate` 只验证 schema 内部一致性及所选 Scheduler 能否准确表示，可返回规范化 Spec 和诊断；`jobs.preview` 如提供，必须使用同一 Scheduler renderer。校验不探测资源、队列、权限或 MPI/MPS 环境，也不保证原生调度器会接受。提交时重新校验并捕获配置 revision。
 
@@ -231,7 +232,7 @@ cache key包括授权scope/Cluster/identity/window/filter，runtimeinstance重�
 | target scripts/logs/artifacts | 文件保留，静态manifest必要描述，无完整JobState/timeline镜像 |
 | Shell launch/process identity/exitreceipt | ShellScheduler 使用的 target 原始执行证据，不复制为通用JobStore |
 
-SQLite 保存 schema_meta、clusters 和 submission_operations。settings/presets/projects 在 ~/.molcrafts/molq/config.json 或显式 YAML 里。没有 jobs、status_transitions、event、lease、retry 表，也不因旧 jobs.db 保留镜像。
+SQLite 保存 schema_meta、clusters、submission_operations 和 job_queue（额度队列；已结束的条目 30 天后删除）。settings/presets/projects 在 ~/.molcrafts/molq/config.json 或显式 YAML 里。没有 jobs、status_transitions、event、retry 表，也不因旧 jobs.db 保留镜像。
 Clients/Observer 不打开 Runtime DB。一个 registry 正常只由一个 active Runtime 服务；SQLite 短事务（如 BEGIN IMMEDIATE）、entity expected_revision 与有限 STATE_BUSY 返回保护 registry 写入，并防护意外、短暂的重叠访问，不构成多 Runtime 共享 registry 的服务保证。重叠实例的 cache/events/cursors 各自独立，不承诺 global revision 同步、跨 Runtime cache invalidation 或 event synchronization，也不建设分布式协调。需要共享这些状态的 clients 连接同一 endpoint；不同机器不共享 NFS 数据库。不在 DB 事务中执行 SSH/原生调度操作。
 JSON/YAML 是 settings/presets/projects 的持久事实来源，经 serve 进程的 RPC 管理。从 schema 2 升级时一次性导入散落的提交凭证。WAL 需要本地磁盘。[SQLite WAL限制](https://sqlite.org/wal.html)
 ShellScheduler 没有外部 accounting，必须有target原子launch/exitreceipt与process-startidentity，PID不可当稳定JobID；缺证据返回无法确认。receipt保留窗口可发现，active证据不能清理；不新建每Jobmonitor或target常驻agent。

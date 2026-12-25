@@ -98,7 +98,7 @@ what the job needs. An input is read when the sandbox starts, not at submit.
 | `resources.nodes` | Must be 1 |
 | `resources.time_limit_seconds` | Sandbox lifetime = limit; without a limit, `lifetime_seconds`. molq sends it unchanged as the wire field `TtlSeconds`, which Lavas reads in seconds. Must be more than `stage_reserve_seconds` (it includes staging). The command is stopped `stage_reserve_seconds` before the sandbox expires and the run is reported `timed_out` |
 | `scheduling.partition` | `Spec.Resources.ResourceGroup`; omitted, the cluster's `resource_group` |
-| (cluster) `user_group` | `Spec.Resources.UserGroup` |
+| `scheduling.account` | `Spec.Resources.UserGroup`; omitted, the cluster's `user_group`. A [project binding](configuration.md#preferences) sets it per project |
 | `scheduling.name` | label `molq-name` |
 | `execution.container.env` | `Spec.Env` and exported by the runner, on top of willmat's `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS` = 1 and `OMPI_ALLOW_RUN_AS_ROOT(_CONFIRM)` = 1 (the job wins) |
 | `execution.container.workdir` | The runner `cd`s there; default the run directory |
@@ -218,6 +218,11 @@ exists, the template `molq-<run_id>` (labelled like the sandbox, 0 replicas,
 holding no resources) stays until it is deleted by hand.
 
 ## CPU budget
+
+To limit the GPUs or CPUs molq's own jobs use together, set `gpu_budget` or
+`cpu_budget` in molq's [settings](configuration.md#budgets): they hold for every
+cluster and jobs without room wait. The cluster option here is only for sharing
+one CPU cap with willmat.
 
 With `cpu_budget` set to a willmat cpu-budget settings file
 (`{"enabled", "max_cpu", "state"}`, for example willmat's

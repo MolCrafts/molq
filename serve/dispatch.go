@@ -40,6 +40,9 @@ func (s *Service) cluster(name string) (map[string]any, scheduler.Scheduler, err
 		if err != nil {
 			return nil, nil, err
 		}
+		if s.config != nil {
+			item = &budgeted{Scheduler: item, service: s, cluster: id}
+		}
 		s.schedulers[id] = item
 	}
 	return cluster, item, nil
@@ -239,6 +242,10 @@ func (s *Service) submit(ctx context.Context, method string, params map[string]a
 	}
 	if _, _, err := s.defaultsFor(cluster, anySlice(params["presets"])); err != nil {
 		return nil, err
+	}
+	if method == "jobs.submit" {
+		// Before this Cluster is locked: places may be held on any Cluster.
+		s.releasePlaces(ctx)
 	}
 	id, _ := cluster["id"].(string)
 	release, err := s.acquire(ctx, id)

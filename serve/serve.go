@@ -25,6 +25,7 @@ type Service struct {
 	operations   map[string]*remembered
 	queryFlights map[string]*queryFlight
 	queryActive  int
+	queue        *budgetQueue
 }
 
 // UseConfig loads the serve-owned settings file. An empty path leaves settings unset.
@@ -39,6 +40,7 @@ func (s *Service) UseConfig(path string) error {
 	s.config = store
 	s.ensure()
 	s.obs.SetMaxEntries(store.Entries(4096))
+	s.queue = startQueue(s)
 	return nil
 }
 
@@ -97,6 +99,9 @@ func (s *Service) Since(cursor string) map[string]any {
 
 // Close releases resources owned by this process.
 func (s *Service) Close() error {
+	if s.queue != nil {
+		s.queue.stop()
+	}
 	s.mu.Lock()
 	for _, flight := range s.queryFlights {
 		flight.cancel()

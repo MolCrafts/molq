@@ -43,13 +43,17 @@ backward compatibility.
 
 ### Registry, config and job files
 
-- **One SQLite registry on the serve host** for `schema_meta`, `clusters`
-  and `submission_operations`. The upgrade from schema 2 imports legacy key
+- **One SQLite registry on the serve host** for `schema_meta`, `clusters`,
+  `submission_operations` and `job_queue`. The upgrade from schema 2 imports legacy key
   evidence once and reserves those keys. No mirrored Job state/history,
   event, lease or retry tables. Clients never open the registry.
 - **Settings, presets and project bindings use the JSON or YAML config**, default
   `~/.molcrafts/molq/config.json`. Do not read `MOLQ_*` environment
   variables.
+- **Budgets are molq's, not a Scheduler's or a plugin's.** `gpu_budget` and
+  `cpu_budget` limit the unfinished jobs of all clusters together. The one
+  wrapper around every Scheduler (`serve/budgeted.go`) applies them;
+  submissions without room wait in `job_queue`, in order.
 - **Native scheduler/accounting and original Shell receipts are task
   truth.** New submissions receive an explicit target project root and store
   default logs and Shell receipts beneath `<project_root>/.molq/jobs`; the

@@ -134,7 +134,8 @@ class LavasConfig:
         api_key_env: Name of the environment variable holding the API key.
         resource_group: Default Lavas resource group (machine pool) of a
             sandbox; ``scheduling.partition`` overrides it per job.
-        user_group: Lavas user group of every sandbox.
+        user_group: Default Lavas user group of a sandbox;
+            ``scheduling.account`` overrides it per job.
         owner: The Lavas account (``/api_keys/verify`` username) that owns the
             sandboxes. Cleanup refuses to delete anything under another account.
         shared_roots: Host directories that contain job directories. The

@@ -58,11 +58,7 @@ func (s *Service) submitOnce(ctx context.Context, key string, params, spec, clus
 		Binding: submissionBinding(cluster),
 		Lookup:  scheduler.SubmissionLookup{Directory: directory, Since: time.Now().UTC(), Name: stringField(scheduling["name"]), RequestKey: key},
 	}
-	for _, raw := range anySlice(mapValue(scheduling["array"])["indices"]) {
-		index, _ := asInt(raw)
-		receipt.Lookup.Indices = append(receipt.Lookup.Indices, index)
-	}
-	sort.Ints(receipt.Lookup.Indices)
+	receipt.Lookup.Indices = arrayIndices(spec)
 	body, err := json.Marshal(receipt)
 	if err != nil {
 		return nil, submissionStoreError(key, err)
@@ -99,6 +95,17 @@ func (s *Service) submitOnce(ctx context.Context, key string, params, spec, clus
 	}
 	receipt.Result = result
 	return s.publishSubmissionResult(ctx, key, params, receipt)
+}
+
+// arrayIndices returns the ordered array indices of a spec, or nil.
+func arrayIndices(spec map[string]any) []int {
+	var indices []int
+	for _, raw := range anySlice(mapValue(mapValue(spec["scheduling"])["array"])["indices"]) {
+		index, _ := asInt(raw)
+		indices = append(indices, index)
+	}
+	sort.Ints(indices)
+	return indices
 }
 
 // submissionBinding names the Scheduler/Transport pair that owns a receipt.

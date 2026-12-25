@@ -161,7 +161,9 @@ def create_template(
     """
     resources = spec.get("resources") or {}
     sized = sandbox_resources(resources)
-    group = (spec.get("scheduling") or {}).get("partition") or config.resource_group
+    scheduling = spec.get("scheduling") or {}
+    group = scheduling.get("partition") or config.resource_group
+    account = scheduling.get("account") or config.user_group
     wanted: dict[str, Any] = {"Cpu": sized["cpu"]}
     if "memory_gib" in sized:
         wanted["Memory"] = sized["memory_gib"]
@@ -169,7 +171,7 @@ def create_template(
     types = machine_types(resources)
     if types:
         wanted["MachineTypes"] = types
-    wanted.update(ResourceGroup=group, UserGroup=config.user_group)
+    wanted.update(ResourceGroup=group, UserGroup=account)
     return {
         "Action": "CreateSandboxTemplate",
         "Name": template_name(run_id),
