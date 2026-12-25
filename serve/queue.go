@@ -11,8 +11,10 @@ import (
 	"github.com/MolCrafts/molq/scheduler"
 )
 
-// queueInterval is how often serve looks for finished jobs while others wait.
-// It is a variable for tests.
+// queueInterval is how often serve asks about the unfinished jobs it counts,
+// also when no job waits: some Schedulers (Lavas) start a job, and release its
+// machine at the end, only when they are asked about it. It is a variable for
+// tests.
 var queueInterval = 15 * time.Second
 
 const (
@@ -31,7 +33,7 @@ type budgetQueue struct {
 	service *Service
 	cancel  context.CancelFunc
 	done    chan struct{}
-	// refresh serializes the native queries that free places.
+	// refresh lets one caller at a time make the native queries that free places.
 	refresh sync.Mutex
 }
 
@@ -73,14 +75,7 @@ func (s *Service) budget() budgets {
 func (q *budgetQueue) advance(ctx context.Context) {
 	s := q.service
 	rows, err := s.Registry.OpenQueue(ctx)
-	if err != nil {
-		return
-	}
-	waiting := false
-	for _, row := range rows {
-		waiting = waiting || row.State == registry.QueueWaiting
-	}
-	if !waiting {
+	if err != nil || len(rows) == 0 {
 		return
 	}
 	s.releasePlaces(ctx)
@@ -165,7 +160,9 @@ func (s *Service) releasePlaces(ctx context.Context) {
 	if s.queue == nil {
 		return
 	}
-	s.queue.refresh.Lock()
+	if !s.queue.refresh.TryLock() {
+		return // Another caller is asking; a job it finds no room for waits a round.
+	}
 	defer s.queue.refresh.Unlock()
 	rows, err := s.Registry.OpenQueue(ctx)
 	if err != nil {
@@ -188,7 +185,7 @@ func (s *Service) releasePlaces(ctx context.Context) {
 }
 
 func (s *Service) releaseCluster(ctx context.Context, id string, rows []registry.QueueEntry) {
-	queryCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	queryCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
 	item, err := s.budgetedCluster(id)
 	if failure, ok := err.(*protocol.Error); ok && failure.Kind == "CLUSTER_NOT_FOUND" {

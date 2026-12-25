@@ -117,8 +117,10 @@ file; molq reads budgets again for every submission.
 - Its place is free when the scheduler reports the job finished, or has not
   known it for five minutes. Jobs submitted while no budget was set, by another
   program or registry, or restarted with `job requeue`, are not counted.
-- Waiting jobs start only while a `molq serve` process runs (it checks every 15
-  seconds). Without one they wait in the registry. The registry keeps the
+- Waiting jobs start only while a `molq serve` process runs. Every 15 seconds it
+  asks the schedulers about the unfinished jobs it counts, so a finished job
+  frees its place, and a Lavas job starts and releases its sandbox, without
+  anybody asking for its status. Without one they wait in the registry. The registry keeps the
   request, with its environment variables, until the job starts.
 
 ## Preferences

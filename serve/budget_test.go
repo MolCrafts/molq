@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -171,6 +172,22 @@ func TestGPUJobsRunOneAfterAnotherAcrossClusters(t *testing.T) {
 	}
 	f.await(third, "JOB_STATE_RUNNING")
 	f.await(second, "JOB_STATE_ENDED")
+}
+
+func TestFinishedJobIsNoticedWithoutAnybodyAsking(t *testing.T) {
+	f := newBudgetFixture(t, `{"gpu_budget":1}`)
+	f.submit("one", gpuJob(1), "")
+	f.end(f.running()[0])
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		rows, err := f.service.Registry.OpenQueue(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) == 0 {
+			return
+		}
+	}
+	t.Fatal("nobody asked the Scheduler about the finished job")
 }
 
 func TestCancelledWaitingJobNeverStarts(t *testing.T) {

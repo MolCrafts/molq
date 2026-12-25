@@ -218,8 +218,11 @@ class Sandboxes:
                 **wire.diagnostic(item),
             }
             return self.finish(item, directory, run_id, receipt)
-        if state != "RUNNING" or not endpoint:
+        if state != "RUNNING":
             return self.job(item, directory, None)
+        if not endpoint:
+            # Without it molq can neither start the job nor see its end.
+            return self.job(item, directory, None, phase="no-endpoint")
         try:
             words = self.exec(
                 item, staging.probe_script(run_id), self.settings.timeout_seconds

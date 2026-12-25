@@ -5,7 +5,8 @@
 Budgets. The settings `gpu_budget` and `cpu_budget` limit the GPUs and CPUs of
 all unfinished jobs together, over every cluster. Jobs without room wait as
 `queued` and start in order when earlier ones end; with `gpu_budget` 1, GPU
-jobs run one after another. The registry moves to schema 4, which older molq
+jobs run one after another. The service asks about counted jobs by itself, so
+a Lavas sandbox is released when its job ends. The registry moves to schema 4, which older molq
 versions cannot open.
 
 Lavas accounts. `scheduling.account` selects the Lavas user group, so a project
