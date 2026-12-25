@@ -1,0 +1,207 @@
+//go:build linux
+
+package scheduler
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/MolCrafts/molq/transport"
+)
+
+type capacityFixture struct {
+	*testing.T
+	shell   *Shell
+	project string
+}
+
+func newCapacity(t *testing.T, cpus int) capacityFixture {
+	t.Helper()
+	for _, tool := range []string{"flock", "taskset", "lscpu"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip("needs util-linux: " + tool)
+		}
+	}
+	project, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	shell := NewShell(transport.Local{}, map[string]any{"capacity": map[string]any{"cpus": cpus, "memory_bytes": "1000"}})
+	shell.state = filepath.Join(project, "state")
+	return capacityFixture{t, shell, project}
+}
+
+func capacitySpec(name, command string, resources map[string]any) map[string]any {
+	return map[string]any{
+		"scheduling": map[string]any{"name": name}, "resources": resources,
+		"execution": map[string]any{
+			"units": []any{map[string]any{"id": "main", "command": map[string]any{"kind": "shell", "command": command}}},
+			"plan":  map[string]any{"kind": "unit", "ref": "main"},
+		},
+	}
+}
+
+func (f capacityFixture) submit(name, command string, resources map[string]any) Job {
+	f.Helper()
+	var id [16]byte
+	_, _ = rand.Read(id[:])
+	job, err := f.shell.Submit(context.Background(), capacitySpec(name, command, resources), filepath.Join(f.project, ProjectJobs, hex.EncodeToString(id[:])))
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Cleanup(func() {
+		if pid, err := strconv.Atoi(strings.Split(job.Incarnation, ":")[0]); err == nil {
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		}
+	})
+	return job
+}
+
+func (f capacityFixture) await(job Job, state string) Job {
+	f.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		jobs, err := f.shell.QueryMany(context.Background(), []string{job.NativeID}, f.project)
+		if err != nil {
+			f.Fatal(err)
+		}
+		if now := jobs[job.NativeID]; now.State == state {
+			return now
+		} else if time.Now().After(deadline) {
+			stderr, _ := os.ReadFile(filepath.Join(f.project, ProjectJobs, job.NativeID, "stderr"))
+			f.Fatalf("job stayed %q, want %q: %s", now.State, state, stderr)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func (f capacityFixture) stdout(job Job) string {
+	f.Helper()
+	text, err := os.ReadFile(filepath.Join(f.project, ProjectJobs, job.NativeID, "stdout"))
+	if err != nil {
+		f.Fatal(err)
+	}
+	return strings.TrimSpace(string(text))
+}
+
+func TestCapacityQueuesInOrderAndGivesEachJobItsOwnCPU(t *testing.T) {
+	f := newCapacity(t, 1)
+	gate := filepath.Join(f.project, "gate")
+	order := filepath.Join(f.project, "order")
+	first := f.submit("first", "nproc; until [ -e "+gate+" ]; do sleep 0.05; done", map[string]any{"cpus_per_task": 1})
+	f.await(first, "running")
+	var waiting []Job
+	for _, name := range []string{"b", "c", "d"} {
+		job := f.submit(name, "echo "+name+" >> "+order, nil)
+		if job = f.await(job, "queued"); job.StartedAt != nil || job.SubmittedAt == nil || job.Name == nil || *job.Name != name {
+			t.Fatalf("queued job = %+v", job)
+		}
+		waiting = append(waiting, job)
+		// A ticket is taken after the launch receipt; order follows tickets.
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			if tickets, _ := filepath.Glob(filepath.Join(f.shell.state, "w.*")); len(tickets) == len(waiting) || time.Now().After(deadline) {
+				break
+			}
+		}
+	}
+	listed, err := f.shell.List(context.Background(), "")
+	if err != nil || len(listed) != 4 {
+		t.Fatalf("listed %d jobs, %v", len(listed), err)
+	}
+	if err := os.WriteFile(gate, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if done := f.await(first, "succeeded"); done.EndedAt == nil || done.StartedAt == nil {
+		t.Fatalf("finished job has no times: %+v", done)
+	}
+	for _, job := range waiting {
+		f.await(job, "succeeded")
+	}
+	if text, _ := os.ReadFile(order); string(text) != "b\nc\nd\n" {
+		t.Fatalf("order = %q", text)
+	}
+	if text := f.stdout(first); text != "1" {
+		t.Fatalf("nproc = %q", text)
+	}
+	if left, _ := filepath.Glob(filepath.Join(f.shell.state, "[wrp].*")); len(left) != 0 {
+		t.Fatalf("tickets left: %v", left)
+	}
+}
+
+func TestCapacityCountsMemory(t *testing.T) {
+	f := newCapacity(t, 1000)
+	holder := f.submit("holder", "sleep 60", map[string]any{"memory_bytes": "600"})
+	f.await(holder, "running")
+	second := f.submit("second", "true", map[string]any{"memory_bytes": "600"})
+	time.Sleep(500 * time.Millisecond)
+	f.await(second, "queued")
+	if _, err := f.shell.Cancel(context.Background(), f.await(holder, "running")); err != nil {
+		t.Fatal(err)
+	}
+	f.await(holder, "cancelled")
+	f.await(second, "succeeded")
+}
+
+func TestCapacityCancelsAWaitingJobAndForgetsAKilledOne(t *testing.T) {
+	f := newCapacity(t, 1)
+	holder := f.submit("holder", "sleep 60", nil)
+	f.await(holder, "running")
+	waiting := f.submit("waiting", "true", nil)
+	if _, err := f.shell.Cancel(context.Background(), f.await(waiting, "queued")); err != nil {
+		t.Fatal(err)
+	}
+	if job := f.await(waiting, "cancelled"); job.StartedAt != nil {
+		t.Fatalf("a job cancelled in the queue started at %s", *job.StartedAt)
+	}
+	next := f.submit("next", "true", nil)
+	pid, _ := strconv.Atoi(strings.Split(holder.Incarnation, ":")[0])
+	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	f.await(next, "succeeded")
+}
+
+func TestCapacityTimeLimit(t *testing.T) {
+	f := newCapacity(t, 1)
+	job := f.await(f.submit("slow", "sleep 60", map[string]any{"time_limit_seconds": 1}), "timed_out")
+	if job.FailureReason != "timed_out" || job.ExitCode == nil || *job.ExitCode != 143 {
+		t.Fatalf("timed out job = %+v", job)
+	}
+	quick := f.await(f.submit("quick", "exit 3", map[string]any{"time_limit_seconds": 600}), "failed")
+	if *quick.ExitCode != 3 {
+		t.Fatalf("exit = %d", *quick.ExitCode)
+	}
+	if stderr, _ := os.ReadFile(*quick.StderrPath); len(stderr) != 0 {
+		t.Fatalf("stopping the limit wrote to the job's stderr: %s", stderr)
+	}
+}
+
+func TestCapacityRejectsWhatOneMachineCannotRepresent(t *testing.T) {
+	shell := NewShell(nil, map[string]any{"capacity": map[string]any{"cpus": 8, "memory_bytes": "1000"}})
+	for name, test := range map[string]struct {
+		resources, scheduling map[string]any
+		accepted              bool
+	}{
+		"fits":        {map[string]any{"nodes": 1, "tasks": 2, "cpus_per_task": 4, "memory_bytes": "1000", "time_limit_seconds": 5}, map[string]any{"name": "x"}, true},
+		"cpus":        {map[string]any{"tasks": 3, "cpus_per_task": 4}, nil, false},
+		"memory":      {map[string]any{"memory_bytes": "1001"}, nil, false},
+		"nodes":       {map[string]any{"nodes": 2}, nil, false},
+		"accelerator": {map[string]any{"accelerators": []any{map[string]any{"kind": "gpu", "quantity": 1}}}, nil, false},
+		"partition":   {nil, map[string]any{"partition": "cpu"}, false},
+	} {
+		spec := capacitySpec("x", "true", test.resources)
+		if test.scheduling != nil {
+			spec["scheduling"] = test.scheduling
+		}
+		if err := shell.Validate(spec); (err == nil) != test.accepted {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

@@ -58,7 +58,7 @@ molq cluster get hpc
 
 | Scheduler | Supported representation | Limits in 0.9.0 |
 |---|---|---|
-| `shell` | Detached commands and target receipts | No formal batch resources or queue policies |
+| `shell` | Detached commands and target receipts; with a `capacity`, CPUs, memory, time and a queue | One node; no GPUs, partitions, dependencies or arrays |
 | `slurm` | Nodes, tasks, CPU budgets, memory, time, GPUs, MPS, dependencies, native steps | One accelerator request |
 | `pbs` | OpenPBS JSON/select dialect, even task layout, per-node memory/GPU, time, dependencies | Set `pbs_dialect="openpbs"`; no QoS, reservation, exclusive, model, or MPS mapping |
 | `lsf` | Single node, one CPU per task, time, common scheduling and dependencies | Other layouts, memory, GPU, and MPS requests are rejected |
@@ -74,6 +74,34 @@ Set `launcher` explicitly for MPI. Use `srun` for Slurm native steps, or a site
 
 `validate()` and `preview()` check whether a request can be represented exactly.
 The native scheduler decides whether resources and permissions are available.
+
+## Share one machine without a batch system
+
+A Shell destination runs every job at once. Give it a `capacity` and its jobs
+share the machine instead:
+
+```json
+{"name": "testbox", "scheduler": "shell",
+ "transport": {"kind": "ssh", "alias": "testbox"},
+ "capacity": {"cpus": 720, "memory_bytes": "2000000000000"}}
+```
+
+- A job takes `tasks` × `cpus_per_task` CPUs (one by default) and
+  `memory_bytes`. It is `queued` until both are free, in submission order.
+- It is bound to CPUs of its own, on one NUMA node when one has room, so `nproc`
+  and OpenMP see the job's share and not the machine.
+- Memory is counted, not enforced. Without a capacity `memory_bytes` it is not
+  counted either.
+- After `time_limit_seconds` of running, the job gets `TERM`, ten seconds later
+  what is left of it gets `KILL`, and its state is `timed_out`.
+- `job list` without a project shows every unfinished job on the machine.
+
+Nothing is installed and no service runs there: each job waits for its own turn,
+with its place in line kept in `/tmp/molq-<uid>`. Only molq jobs of the same
+user are counted. All destinations that name the same machine and user share one
+line, each up to its own capacity. The target must be Linux with `flock`,
+`taskset` and `lscpu` (util-linux). A site that already has a batch system should
+use that one.
 
 ## Update a destination
 

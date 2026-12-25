@@ -12,19 +12,26 @@ import (
 )
 
 // Shell runs a detached Bash allocation and reads its original project receipts.
-type Shell struct{ core }
+type Shell struct {
+	core
+	state string // where a shared capacity keeps its tickets, as shell text
+}
 
 // NewShell binds one Shell destination.
 func NewShell(target transport.Transport, cluster map[string]any) *Shell {
-	return &Shell{core: core{transport: target, cluster: cluster}}
+	return &Shell{core: core{transport: target, cluster: cluster}, state: "/tmp/molq-$(id -u)"}
 }
 
 func (s *Shell) Validate(spec map[string]any) error {
 	if err := rejectContainer(spec, "shell"); err != nil {
 		return err
 	}
-	if nonempty(spec["resources"]) || nonempty(spec["scheduling"]) {
-		return unsupported("Shell targets do not provide formal allocation resources or scheduling")
+	if _, _, shared := s.capacity(); shared {
+		if err := s.validateCapacity(spec); err != nil {
+			return err
+		}
+	} else if nonempty(spec["resources"]) || nonempty(spec["scheduling"]) {
+		return unsupported("Shell targets without a declared capacity do not provide formal allocation resources or scheduling")
 	}
 	return s.validate(spec)
 }
@@ -34,24 +41,31 @@ func (s *Shell) Render(spec map[string]any, directory string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	functions, waiting, release := "", "", ""
+	if _, _, shared := s.capacity(); shared {
+		functions, release = capacityFunctions, "  molq_release\n"
+		name, _ := mapAny(spec["scheduling"])["name"].(string)
+		waiting = `printf '%s - - %s\n' "$(date +%s)" ` + quote(name) + ` > "$receipt_dir/allocation" || exit 126` + "\n"
+	}
 	return `#!/usr/bin/env bash
 exec 3<&-
 umask 077
 receipt_dir=` + quote(directory) + `
 start=$(LC_ALL=C ps -p $$ -o lstart=) && [ -n "$start" ] && machine=$(uname -n) && [ -n "$machine" ] || exit 126
-finish() {
+` + functions + `finish() {
   code=$?
   trap - EXIT
-  printf '%s\n%s\n' "$code" "${termination:-exit}" > "$receipt_dir/exit.tmp" &&
+` + release + `  if [ "${termination:-exit}" = signal ] && [ -e "$receipt_dir/timeout" ]; then termination=timeout; fi
+  printf '%s\n%s\n%s\n' "$code" "${termination:-exit}" "$(date +%s)" > "$receipt_dir/exit.tmp" &&
     mv -- "$receipt_dir/exit.tmp" "$receipt_dir/exit"
 }
 trap finish EXIT
 trap 'termination=signal; exit 143' TERM
 trap 'termination=signal; exit 130' INT
-printf '%s\n%s\n%s\n' "$$" "$start" "$machine" > "$receipt_dir/launch.tmp" &&
+` + waiting + `printf '%s\n%s\n%s\n' "$$" "$start" "$machine" > "$receipt_dir/launch.tmp" &&
   mv -- "$receipt_dir/launch.tmp" "$receipt_dir/launch" || exit 126
 cd -- "$receipt_dir" || exit 126
-` + body, nil
+` + s.allocationLines(spec) + body, nil
 }
 
 func (s *Shell) Submit(ctx context.Context, spec map[string]any, directory string) (Job, error) {
@@ -116,25 +130,37 @@ func (s *Shell) QueryMany(ctx context.Context, ids []string, projectRoot string)
 	args := []string{"sh", "-c", `root=$1; shift
 ` + shellProjectPath + ` || exit 0
 current_machine=$(uname -n) || exit 1
+# One process list answers for every live job; ps is asked again only about a
+# process the list lacks, which may have started after it.
+alive="|$(LC_ALL=C ps -A -o pid=,lstart= | sed 's/^ *//; s/ *$//; s/$/|/' | tr -d '\n')"
 read_launch() {
 ` + shellLaunchReceipt + `
+}
+is_alive() {
+  case "$alive" in *"|$pid $start|"*) return 0;; esac
+  [ "$(LC_ALL=C ps -p "$pid" -o lstart= 2>/dev/null)" = "$start" ]
 }
 for id do
   ` + shellRunPath + ` || continue
   read_launch || continue
-  code=; state=unknown
+  code=; state=unknown; submitted=; started=; ended=; name=
+  if [ ! -L "$d/allocation" ] && [ -f "$d/allocation" ]; then
+    IFS=' ' read -r submitted started cpus name < "$d/allocation"
+  fi
   if [ ! -L "$d/exit" ] && [ -f "$d/exit" ]; then
-    { IFS= read -r code && IFS= read -r termination; } < "$d/exit" || continue
+    { IFS= read -r code && IFS= read -r termination; IFS= read -r ended; } < "$d/exit"
     case "$termination:$code" in
       exit:0) state=succeeded;;
       exit:*) state=failed;;
       signal:130|signal:143) state=cancelled;;
+      timeout:143) state=timed_out;;
       *) continue;;
     esac
-  elif [ "$machine" = "$current_machine" ] && [ "$(LC_ALL=C ps -p "$pid" -o lstart= 2>/dev/null)" = "$start" ]; then
+  elif [ "$machine" = "$current_machine" ] && is_alive; then
     state=running
+    [ "$started" != - ] || state=queued
   fi
-  printf '%s|%s|%s|%s|%s|%s\n' "$id" "$pid" "$start" "$machine" "$state" "$code"
+  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$id" "$pid" "$start" "$machine" "$state" "$code" "$submitted" "${started#-}" "$ended" "$name"
 done
 `, "sh", path.Join(projectRoot, ProjectJobs)}
 	for _, id := range ids {
@@ -151,8 +177,8 @@ done
 		if line == "" {
 			continue
 		}
-		parts := strings.Split(line, "|")
-		if len(parts) != 6 {
+		parts := strings.SplitN(line, "|", 10)
+		if len(parts) != 10 {
 			return nil, protocol.Fail("SCHEDULER_UNAVAILABLE", "Invalid Shell receipt", nil)
 		}
 		id, pid, start, machine, state, code := parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]
@@ -169,17 +195,30 @@ done
 			NativeID: id, Incarnation: pid + ":" + start + ":" + machine, State: state, Source: "shell_receipt",
 			RawState: state, ExitCode: exitCode, Workdir: &dir, ProjectRoot: projectRoot, RunID: id,
 			StdoutPath: strPtr(path.Join(dir, "stdout")), StderrPath: strPtr(path.Join(dir, "stderr")),
+			SubmittedAt: epochTime(parts[6]), StartedAt: epochTime(parts[7]), EndedAt: epochTime(parts[8]),
+			Name: strPtr(parts[9]),
 		}
-		if state == "cancelled" {
-			job.FailureReason = "cancelled"
+		if state == "cancelled" || state == "timed_out" {
+			job.FailureReason = state
 		}
 		jobs[id] = job
 	}
 	return jobs, nil
 }
 
+func epochTime(text string) *string {
+	seconds, err := strconv.ParseInt(text, 10, 64)
+	if err != nil || seconds <= 0 {
+		return nil
+	}
+	return strPtr(time.Unix(seconds, 0).UTC().Format(time.RFC3339))
+}
+
 func (s *Shell) List(ctx context.Context, projectRoot string) ([]Job, error) {
 	if projectRoot == "" {
+		if _, _, shared := s.capacity(); shared {
+			return s.listAll(ctx)
+		}
 		return nil, protocol.Fail("INVALID_INPUT", "Shell listing requires project_root", nil)
 	}
 	output, err := s.native(ctx, []string{"sh", "-c", `root=$1

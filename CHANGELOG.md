@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+Shell capacity. A Shell cluster can declare `capacity` (`cpus`, optional
+`memory_bytes`). Its jobs then accept CPU, memory and time requests, wait in
+submission order, get CPUs of their own, and report `queued`, `timed_out` and
+their submit, start and end times. No daemon runs on the target. Listing live
+Shell jobs reads the process list once instead of once per job.
+
 Lavas input packs. Inputs are sent as cached packs instead of one archive: an
 unchanged file is never read or packed again, staging is cut into bounded
 steps, and an interrupted transfer continues with the missing pieces.

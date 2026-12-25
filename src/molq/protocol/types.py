@@ -219,6 +219,13 @@ class ExternalScheduler(TypedDict):
     config: NotRequired[dict[str, Any]]
 
 
+class Capacity(TypedDict):
+    """Canonical wire shape."""
+
+    cpus: int
+    memory_bytes: NotRequired[str]
+
+
 class ClusterDefinition(TypedDict):
     """Canonical wire shape."""
 
@@ -229,6 +236,7 @@ class ClusterDefinition(TypedDict):
     launcher: NotRequired[Literal["srun", "mpirun", "mpiexec"]]
     pbs_dialect: NotRequired[Literal["openpbs"]]
     external: NotRequired[ExternalScheduler]
+    capacity: NotRequired[Capacity]
 
 
 class ContainermountsItem(TypedDict):
@@ -396,6 +404,7 @@ class ClusterRecord(TypedDict):
     launcher: NotRequired[Literal["srun", "mpirun", "mpiexec"]]
     pbs_dialect: NotRequired[Literal["openpbs"]]
     external: NotRequired[ExternalScheduler]
+    capacity: NotRequired[Capacity]
     id: str
     revision: int
 
