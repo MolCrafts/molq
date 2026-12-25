@@ -89,7 +89,10 @@ share the machine instead:
 - A job takes `tasks` × `cpus_per_task` CPUs (one by default) and
   `memory_bytes`. It is `queued` until both are free, in submission order.
 - It is bound to CPUs of its own, on one NUMA node when one has room, so `nproc`
-  and OpenMP see the job's share and not the machine.
+  and OpenMP see the job's share and not the machine. With `"bind": false` the
+  CPUs are only counted: every job may use the whole machine, so one that is
+  waiting on something leaves no core idle. Choose it for builds and tests, not
+  for timings.
 - Memory is counted, not enforced. Without a capacity `memory_bytes` it is not
   counted either.
 - After `time_limit_seconds` of running, the job gets `TERM`, ten seconds later

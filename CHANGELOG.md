@@ -5,7 +5,8 @@
 Shell capacity. A Shell cluster can declare `capacity` (`cpus`, optional
 `memory_bytes`). Its jobs then accept CPU, memory and time requests, wait in
 submission order, get CPUs of their own, and report `queued`, `timed_out` and
-their submit, start and end times. No daemon runs on the target. Listing live
+their submit, start and end times. With `"bind": false` the CPUs are only
+counted and every job may use the whole machine. No daemon runs on the target. Listing live
 Shell jobs reads the process list once instead of once per job.
 Shell commands run with the account's umask, not the private one of the
 receipts.

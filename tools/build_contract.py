@@ -233,6 +233,7 @@ defs = {
         {
             "cpus": positive,
             "memory_bytes": {"type": "string", "pattern": "^[1-9][0-9]{0,17}$"},
+            "bind": {"type": "boolean"},
         },
         ["cpus"],
     ),

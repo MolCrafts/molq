@@ -20,9 +20,11 @@ import (
 //
 // Tickets are served in order. A job that starts or ends wakes the first one
 // waiting; the two-second timeout only covers jobs that were killed. A ticket
-// whose process is gone counts for nothing. A job gets CPUs of its own (taskset), on one NUMA node when one has
-// enough, so nproc tells a build tool the truth and timings do not disturb each
-// other. Memory is counted, not enforced. The run directory gets one more
+// whose process is gone counts for nothing. A job gets CPUs of its own
+// (taskset), on one NUMA node when one has enough, so nproc tells a build tool
+// the truth and timings do not disturb each other. With "bind": false the CPUs
+// are only counted ("+<count>" in place of the list) and every job may use the
+// whole machine. Memory is counted, not enforced. The run directory gets one more
 // receipt, allocation: submission time, start time and CPU list ("-" while
 // waiting) and the job name.
 const capacityFunctions = `molq_ticket= molq_limit_pid=
@@ -69,14 +71,14 @@ molq_wake() {
   done 2>/dev/null
 }
 molq_allocate() {
-  local want=$1 memory=$2 limit=$3 memory_limit=$4 state=$5 submitted name ticks number allowed
+  local want=$1 memory=$2 limit=$3 memory_limit=$4 state=$5 bind=$6 submitted name ticks number allowed
   local other pid start cpus bytes used used_count used_memory list first
   local -a running part
   command -v flock >/dev/null && command -v taskset >/dev/null && [ -r /proc/self/stat ] ||
     molq_refuse "a Shell capacity needs Linux with flock and taskset (util-linux) on the target"
   mkdir -p -m 700 -- "$state" && [ ! -L "$state" ] && [ -O "$state" ] || molq_refuse "cannot use $state"
   allowed=$(molq_allowed_cpus) || molq_refuse "cannot read the CPU affinity"
-  [ "$(printf '%s\n' "$allowed" | wc -l)" -ge "$want" ] || molq_refuse "$want CPUs asked for, the target has fewer"
+  [ "$bind" = 0 ] || [ "$(printf '%s\n' "$allowed" | wc -l)" -ge "$want" ] || molq_refuse "$want CPUs asked for, the target has fewer"
   molq_ticks "$$" && ticks=$molq_started || molq_refuse "cannot read the process start"
   read -r submitted other other name < allocation || molq_refuse "cannot read the allocation receipt"
   {
@@ -106,11 +108,17 @@ molq_allocate() {
       for other in "$state"/r.*; do
         read -r pid start cpus bytes list < "$other" || continue
         if ! molq_alive "$pid" "$start"; then rm -f -- "$other"; continue; fi
-        IFS=, read -ra part <<< "$cpus"
-        used=$used,$cpus used_count=$((used_count + ${#part[@]})) used_memory=$((used_memory + bytes))
+        used_memory=$((used_memory + bytes))
+        case $cpus in
+        +*) used_count=$((used_count + ${cpus#+})) ;;
+        *)
+          IFS=, read -ra part <<< "$cpus"
+          used=$used,$cpus used_count=$((used_count + ${#part[@]}))
+          ;;
+        esac
       done 2>/dev/null
       if [ "$((used_count + want))" -le "$limit" ] && { [ "$memory_limit" -eq 0 ] || [ "$((used_memory + memory))" -le "$memory_limit" ]; } &&
-        list=$({ printf '%s\n' "$allowed"; cat -- "$state/topology"; } | molq_pick_cpus "$want" "$used"); then
+        if [ "$bind" = 0 ]; then list=+$want; else list=$({ printf '%s\n' "$allowed"; cat -- "$state/topology"; } | molq_pick_cpus "$want" "$used"); fi; then
         break
       fi
     fi
@@ -123,7 +131,7 @@ molq_allocate() {
   rm -f -- "$molq_ticket" "$state/p.$number"
   molq_ticket=$state/r.$number
   molq_wake
-  taskset -pc "$list" "$$" >/dev/null || molq_refuse "cannot bind to CPUs $list"
+  [ "$bind" = 0 ] || taskset -pc "$list" "$$" >/dev/null || molq_refuse "cannot bind to CPUs $list"
   printf '%s %s %s %s\n' "$submitted" "$(date +%s)" "$list" "$name" > allocation.tmp && mv -f -- allocation.tmp allocation
 }
 molq_release() {
@@ -221,7 +229,11 @@ func (s *Shell) allocationLines(spec map[string]any) string {
 	if memoryLimit.Sign() == 0 {
 		memory = memoryLimit // nothing to count against
 	}
-	lines := []string{"molq_allocate " + strings.Join([]string{itoa(cpus), memory.String(), itoa(limit), memoryLimit.String(), `"` + s.state + `"`}, " ")}
+	bind := "1"
+	if mapAny(s.cluster["capacity"])["bind"] == false {
+		bind = "0"
+	}
+	lines := []string{"molq_allocate " + strings.Join([]string{itoa(cpus), memory.String(), itoa(limit), memoryLimit.String(), `"` + s.state + `"`, bind}, " ")}
 	if seconds > 0 {
 		lines = append(lines, "molq_limit "+itoa(seconds)+" & molq_limit_pid=$!; disown")
 	}

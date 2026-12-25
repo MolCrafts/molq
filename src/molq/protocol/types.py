@@ -224,6 +224,7 @@ class Capacity(TypedDict):
 
     cpus: int
     memory_bytes: NotRequired[str]
+    bind: NotRequired[bool]
 
 
 class ClusterDefinition(TypedDict):

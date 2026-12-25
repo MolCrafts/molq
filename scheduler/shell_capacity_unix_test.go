@@ -137,6 +137,39 @@ func TestCapacityQueuesInOrderAndGivesEachJobItsOwnCPU(t *testing.T) {
 	}
 }
 
+func TestCapacityWithoutBindingCountsCPUsAndLeavesTheMachineOpen(t *testing.T) {
+	f := newCapacity(t, 100_000) // more than any test machine has: only counted
+	f.shell.cluster["capacity"].(map[string]any)["bind"] = false
+	command := "taskset -pc $$ | sed 's/.*: //' > $MOLQ_TEST_OUT; sleep 60"
+	out := filepath.Join(f.project, "affinity")
+	first := f.submit("first", "MOLQ_TEST_OUT="+out+"; "+command, map[string]any{"cpus_per_task": 60_000})
+	f.await(first, "running")
+	second := f.submit("second", "true", map[string]any{"cpus_per_task": 40_001})
+	third := f.submit("third", "true", map[string]any{"cpus_per_task": 1})
+	f.await(second, "queued")
+	f.await(third, "queued")
+	own, err := exec.Command("sh", "-c", "taskset -pc $$ | sed 's/.*: //'").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		seen, _ := os.ReadFile(out)
+		if string(seen) == string(own) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the job sees CPUs %q, the machine offers %q", seen, own)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if _, err := f.shell.Cancel(context.Background(), f.await(first, "running")); err != nil {
+		t.Fatal(err)
+	}
+	f.await(second, "succeeded")
+	f.await(third, "succeeded")
+}
+
 func TestCapacityCountsMemory(t *testing.T) {
 	f := newCapacity(t, 1000)
 	holder := f.submit("holder", "sleep 60", map[string]any{"memory_bytes": "600"})
