@@ -22,7 +22,7 @@ the rules; `## Build and gates` owns the commands.
 3. **Run the Go tests.** `CGO_ENABLED=0 go test ./...`, or one package with
    `CGO_ENABLED=0 go test ./scheduler/...`.
 4. **Build the serve binary, then run the Python tests.** The client tests
-   talk to the current binary, as in `.github/workflows/test.yml`:
+   talk to the current binary, as in `tools/ci.sh python`:
 
    ```bash
    mkdir -p src/molq/_bin

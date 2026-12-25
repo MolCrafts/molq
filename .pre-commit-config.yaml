@@ -1,8 +1,8 @@
-# Managed by prek: `prek install`
-# CI parity: same shell commands as .github/workflows/ci.yml (no tox wrapper).
-# tox remains in [project.optional-dependencies] dev for optional local isolation.
+# On commit: the staged files. On push: the pushed files, then the checks of
+# .github/ci.toml that the push affects. master tests everything.
 
 default_install_hook_types: [pre-commit, pre-push]
+default_stages: [pre-commit, pre-push]
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
@@ -23,22 +23,22 @@ repos:
         # parser is simply the wrong tool for it.
         exclude: ^\.devcontainer/
 
+  # The version pyproject.toml pins.
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.15.22
+    hooks:
+      - id: ruff-check
+        files: ^(src|tests|tools|examples)/
+      - id: ruff-format
+        files: ^(src|tests|tools|examples)/
+
   - repo: local
     hooks:
-      # tools/ci.sh is the one definition of the checks; CI calls the same
-      # tasks, and tests/v09/test_ci_parity.py keeps the task lists equal.
-      - id: ci-lint
-        name: "CI lint (tools/ci.sh lint)"
-        entry: tools/ci.sh lint
+      - id: molci
+        name: molci push
+        entry: molci push
         language: system
         pass_filenames: false
         always_run: true
-        stages: [pre-commit]
-
-      - id: ci-test
-        name: "CI checks (tools/ci.sh, every CI task)"
-        entry: tools/ci.sh lint docs go race package python typescript
-        language: system
-        pass_filenames: false
-        always_run: true
+        verbose: true
         stages: [pre-push]

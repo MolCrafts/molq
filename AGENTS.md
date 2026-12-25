@@ -129,13 +129,23 @@ Every check below is required:
 ```bash
 uv run python tools/build_contract.py
 uv run python tools/generate_clients.py
-tools/ci.sh lint docs go race package python typescript
+uvx pre-commit run --all-files
+tools/ci.sh contract docs go race package python typescript
 ```
 
-`tools/ci.sh` is the one definition of the checks. CI and the git hooks call
-its tasks (lint before commit, every task before push), and
-`tests/v09/test_ci_parity.py` fails if a CI step bypasses it or the hooks skip
-a task. Change a check there, never in the workflow or hook config alone.
+`tools/ci.sh` is the one definition of the checks, and `.github/ci.toml` says
+when each task runs. A commit runs Ruff on its own files; a push runs the push
+checks it affects (contract, go, python, typescript); `master` runs every check,
+then the Go and Python tests on macOS and the control plane on Windows. The scheme
+is described in
+[molcrafts-ci](https://github.com/MolCrafts/molcrafts-ci/blob/dev/docs/ci.md).
+`tests/v09/test_ci_parity.py` fails if a check bypasses the script or a task has
+no check. Set up once per machine, then once per clone:
+
+```bash
+uv tool install "molcrafts-ci @ git+https://github.com/MolCrafts/molcrafts-ci@v1"
+uvx pre-commit install
+```
 
 The wheel build compiles the current platform binary into the package.
 

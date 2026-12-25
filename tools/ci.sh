@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
-# The one definition of the repository checks. CI (.github/workflows/test.yml)
-# and the git hooks (.pre-commit-config.yaml) both call this script, so a
-# change here changes both. tests/v09/test_ci_parity.py keeps the two callers
-# on the same task list. CI alone adds the OS/Python matrix, the Windows
-# control plane job and the workflow policy check.
+# The one definition of the repository checks. .github/ci.toml says when each task
+# runs, on push or on master, and on which systems; tests/v09/test_ci_parity.py
+# keeps its task list equal to this one. Ruff runs as a commit hook.
 #
-# Usage: tools/ci.sh TASK...   tasks: lint docs go race package python typescript
+# Usage: tools/ci.sh TASK...   tasks: contract docs go race package python typescript windows
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export CGO_ENABLED=0
@@ -15,11 +13,14 @@ serve_binary() {
   go build -o src/molq/_bin/molq ./cmd/molq
 }
 
-task_lint() {
+typescript_packages() {
+  (cd sdk/typescript && npm ci)
+}
+
+task_contract() {
+  typescript_packages
   uv sync --extra dev
   uv run python tools/check_generated.py
-  uv run ruff check src tests tools examples
-  uv run ruff format --check src tests tools examples
   uv run ty check src/
 }
 
@@ -57,9 +58,19 @@ task_python() {
 task_typescript() {
   serve_binary
   uv sync --extra dev
-  (cd sdk/typescript && if [ -f package-lock.json ]; then npm ci; else npm install; fi)
+  typescript_packages
   MOLQ_TEST_PYTHON="$PWD/.venv/bin/python" npm --prefix sdk/typescript test
   (cd sdk/typescript && npm pack --dry-run)
+}
+
+# Windows is a remote control plane: serve compiles, its tests compile, and the
+# client tests that need no local service pass.
+task_windows() {
+  mkdir -p src/molq/_bin
+  go build -o src/molq/_bin/molq.exe ./cmd/molq
+  go test ./... -run '^$'
+  uv sync --extra dev
+  uv run pytest -q tests/v09/test_control_plane.py tests/v09/test_contract.py tests/v09/test_wire.py -k "not no_service"
 }
 
 [ "$#" -gt 0 ] || { sed -n 's/^# Usage: //p' "$0"; exit 2; }

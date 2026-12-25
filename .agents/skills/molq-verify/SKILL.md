@@ -6,7 +6,7 @@ description: Runs every molq gate from AGENTS.md before a push or pull request a
 # molq-verify
 
 Every check in AGENTS.md `## Build and gates` is required; none is optional
-and none is skipped. CI (`.github/workflows/test.yml`) also builds the
+and none is skipped. CI (`.github/ci.toml`) also builds the
 manual. The rules a failure points at live in AGENTS.md `## Design
 preferences`.
 
