@@ -26,6 +26,10 @@ RUN = "0123456789abcdef0123456789abcdef"
 
 @pytest.fixture
 def box(tmp_path, monkeypatch):
+    if sys.platform != "linux":
+        pytest.skip(
+            "a sandbox is Linux: its scripts use GNU timeout, stat and sha256sum"
+        )
     monkeypatch.setattr(staging, "CONTROL_ROOT", str(tmp_path / "ctl"))
     app = tmp_path / "app"
     app.mkdir()
