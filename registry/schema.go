@@ -131,7 +131,10 @@ func (r *Registry) initialize() error {
 			return incompatible()
 		}
 	}
-	for _, setting := range []string{"journal_mode=WAL", "foreign_keys=ON", "synchronous=FULL"} {
+	for _, setting := range []string{
+		"auto_vacuum=INCREMENTAL", // Takes effect in a new file, or with the VACUUM of an upgrade.
+		"journal_mode=WAL", "journal_size_limit=4194304", "foreign_keys=ON", "synchronous=FULL",
+	} {
 		if _, err := r.db.Exec("PRAGMA " + setting); err != nil {
 			return fmt.Errorf("set %s: %w", setting, err)
 		}

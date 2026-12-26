@@ -1,9 +1,12 @@
 package registry
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"database/sql"
 	"errors"
+	"io"
 	"os"
 	"time"
 )
@@ -201,10 +204,21 @@ func (r *Registry) DropJobs(ctx context.Context, ids ...string) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	// Give the space back; one Query, because each step of it frees one page.
+	rows, err := r.db.QueryContext(ctx, "PRAGMA incremental_vacuum")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+	}
+	return rows.Err()
 }
 
-// StoreOutput keeps what a job wrote, by file name.
+// StoreOutput keeps what a job wrote, by file name, compressed.
 func (r *Registry) StoreOutput(ctx context.Context, id string, files map[string][]byte) error {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -212,10 +226,15 @@ func (r *Registry) StoreOutput(ctx context.Context, id string, files map[string]
 	}
 	defer tx.Rollback()
 	for name, data := range files {
-		if data == nil {
-			data = []byte{}
+		var packed bytes.Buffer
+		writer := gzip.NewWriter(&packed)
+		if _, err := writer.Write(data); err != nil {
+			return err
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO job_output VALUES (?, ?, ?) ON CONFLICT(job_id, name) DO UPDATE SET data=excluded.data", id, name, data); err != nil {
+		if err := writer.Close(); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO job_output VALUES (?, ?, ?) ON CONFLICT(job_id, name) DO UPDATE SET data=excluded.data", id, name, packed.Bytes()); err != nil {
 			return err
 		}
 	}
@@ -224,10 +243,22 @@ func (r *Registry) StoreOutput(ctx context.Context, id string, files map[string]
 
 // Output returns a part of one stored file, or os.ErrNotExist.
 func (r *Registry) Output(ctx context.Context, id, name string, offset, limit int) ([]byte, error) {
-	data := []byte{}
-	err := r.db.QueryRowContext(ctx, "SELECT substr(data, ?, ?) FROM job_output WHERE job_id=? AND name=?", offset+1, limit, id, name).Scan(&data)
+	var packed []byte
+	err := r.db.QueryRowContext(ctx, "SELECT data FROM job_output WHERE job_id=? AND name=?", id, name).Scan(&packed)
 	if errors.Is(err, sql.ErrNoRows) {
-		err = os.ErrNotExist
+		return nil, os.ErrNotExist
 	}
-	return data, err
+	if err != nil {
+		return nil, err
+	}
+	reader, err := gzip.NewReader(bytes.NewReader(packed))
+	if err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, err
+	}
+	start := min(offset, len(data))
+	return data[start:min(start+limit, len(data))], nil
 }

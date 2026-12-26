@@ -28,7 +28,7 @@ const (
 
 // jobRetention is how long the record and the output of an ended job stay. It is
 // a variable for tests.
-var jobRetention = 30 * 24 * time.Hour
+var jobRetention = 3 * 24 * time.Hour
 
 // jobQueue starts waiting jobs when gpu_budget and cpu_budget allow, and
 // follows every job to its end.
@@ -161,6 +161,9 @@ func (s *Service) startQueued(ctx context.Context, row registry.Job, budget budg
 }
 
 func (s *Service) moveJob(ctx context.Context, row registry.Job, to string, record jobRecord) (bool, error) {
+	if to == registry.Ended && row.RequestKey == "" {
+		record.Result = nil // Only a repeated submission reads the answer again.
+	}
 	body, err := json.Marshal(record)
 	if err != nil {
 		return false, err
@@ -248,7 +251,13 @@ func (s *Service) releaseMachine(ctx context.Context, id string, rows []registry
 			continue
 		}
 		if row.State == registry.Starting {
-			item.find(queryCtx, row, record)
+			// A repeated submission may have found it while this one waited.
+			if row, err = s.Registry.Job(ctx, row.ID); err != nil || row.State != registry.Starting {
+				continue
+			}
+			if record, err = readJobRecord(row); err == nil {
+				item.find(queryCtx, row, record)
+			}
 			continue
 		}
 		project, _ := scheduler.RunLocation(row.Directory)

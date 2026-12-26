@@ -204,7 +204,8 @@ Every submission is a row in `jobs` before its scheduler hears of it. While a jo
 runs, its state comes from the scheduler. When it has ended, the running
 `molq serve` process
 
-1. stores how it ended, and its `stdout`, `stderr`, `gpu` and `watchdog` files;
+1. stores how it ended, and its `stdout`, `stderr`, `gpu` and `watchdog` files,
+   compressed;
 2. deletes these files and molq's own receipts from
    `<project_root>/.molq/jobs/<run_id>`, and the directories that are then empty.
 
@@ -213,10 +214,10 @@ Files the job itself wrote there stay. So does an output file of more than
 scheduler this happens a minute after the job has ended, because its files may
 need that long to be complete on a shared file system.
 
-30 days after the end, the row and the output are deleted, with any output file
+Three days after the end, the row and the output are deleted, with any output file
 that was too large to store. A `request_key` can be used again from then on. A
 job that its scheduler stopped reporting without an end keeps its files for the
-same 30 days.
+same three days.
 
 On its first start, this version upgrades the registry of the version before it.
 Stop every old serve and stdio process first and let the jobs finish. Clusters

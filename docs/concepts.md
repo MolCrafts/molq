@@ -21,7 +21,7 @@ when you want separate allocations. See [execution plans](jobs.md#execution-plan
 
 The scheduler owns queue and accounting records. For local Shell jobs, target
 launch and exit receipts provide execution evidence. When a job has ended, molq
-stores its end and its output in the registry for 30 days and removes its own
+stores its end and its output in the registry for 3 days and removes its own
 files from the project. See [configuration](configuration.md#what-is-kept-and-for-how-long).
 
 A reference includes the native ID and its incarnation. Keep the whole reference:

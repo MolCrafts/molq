@@ -30,8 +30,8 @@ One database, tidied up. The registry has five tables, `settings`, `clusters`,
 Settings, presets and project defaults moved there from the configuration file,
 which now holds only `serve` and `client`; set them with `config.set`,
 `presets.set` and `projects.set`. When a job has ended, serve stores its end and
-its output and deletes its own files from the project; the record goes after 30
-days. Older molq versions cannot open the upgraded registry. Removed:
+its output and deletes its own files from the project; both go after three
+days, and the database file shrinks with them. Older molq versions cannot open the upgraded registry. Removed:
 `config.reload`, `maintenance.*` and the import of 0.8 submission files.
 
 Lavas opens one devbox per cluster this way (`python -m molq.lavas.devbox`)

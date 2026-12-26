@@ -1,7 +1,9 @@
 package registry
 
 import (
+	"bytes"
 	"database/sql"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"testing"
@@ -215,6 +217,37 @@ func TestTheRegistryInUseIsUpgraded(t *testing.T) {
 			t.Fatalf("tables = %v, %v", tables, err)
 		}
 		reg.Close()
+	}
+}
+
+func TestOutputIsCompressedAndGivesItsSpaceBack(t *testing.T) {
+	reg := open(t, filepath.Join(t.TempDir(), "registry.db"))
+	pages := func() (count, free int) {
+		for name, into := range map[string]*int{"page_count": &count, "freelist_count": &free} {
+			if err := reg.db.QueryRow("PRAGMA " + name).Scan(into); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return count, free
+	}
+	empty, _ := pages()
+	noise := make([]byte, 400<<10) // Does not compress, so it needs pages.
+	rand.New(rand.NewSource(1)).Read(noise)
+	files := map[string][]byte{"stdout": bytes.Repeat([]byte("step 1 of 10: ok\n"), 40_000), "stderr": noise}
+	if _, err := reg.AddJob(t.Context(), Job{ID: "molq-a", ClusterID: "c", Machine: "c", State: Active, Record: []byte("{}")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.StoreOutput(t.Context(), "molq-a", files); err != nil {
+		t.Fatal(err)
+	}
+	if full, _ := pages(); full-empty < 100 || full-empty > 130 {
+		t.Fatalf("the output takes %d pages", full-empty)
+	}
+	if err := reg.DropJobs(t.Context(), "molq-a"); err != nil {
+		t.Fatal(err)
+	}
+	if count, free := pages(); free != 0 || count > empty+2 {
+		t.Fatalf("%d pages, %d free, %d when empty", count, free, empty)
 	}
 }
 

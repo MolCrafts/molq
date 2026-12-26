@@ -44,12 +44,13 @@ type machineFixture struct {
 	root    string
 }
 
+// Set once: the services of all tests read it.
+func init() { machineCheck = 50 * time.Millisecond }
+
 func newMachineFixture(t *testing.T, settings string, names ...string) *machineFixture {
 	t.Helper()
 	f := &machineFixture{budgetFixture: newBudgetFixture(t, settings)}
-	previous := machineCheck
-	machineCheck = 50 * time.Millisecond
-	t.Cleanup(func() { f.service.Close(); machineCheck = previous }) // before the fixture's own
+	t.Cleanup(func() { f.service.Close() }) // before the fixture's own
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

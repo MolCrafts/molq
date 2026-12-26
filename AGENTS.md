@@ -69,7 +69,7 @@ backward compatibility.
   Submissions name a target project root and run beneath
   `<project_root>/.molq/jobs`. Once the end is confirmed, serve stores it with
   the output and deletes molq's own files there by name (`serve/output.go`),
-  never the user's; the row goes 30 days later. No other state history.
+  never the user's; the row goes 3 days later. No other state history.
 - **Cluster stores destination semantics only**: ID/name,
   Scheduler and Transport or lifecycle binding, SSH alias, defaults and necessary site
   launcher/dialect configuration. No cadence or notification policies.

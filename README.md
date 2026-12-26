@@ -239,7 +239,7 @@ molq is distributed under the [BSD 3-Clause License](LICENSE).
   - RPC: JSON-RPC 2.0 over stdio, HTTP and WebSocket, with bearer-token
     authentication on the network endpoints
   - Storage: one SQLite registry of settings, clusters, machines, jobs and the
-    output of finished jobs, deleted after 30 days
+    output of finished jobs, deleted after 3 days
 - Clients
   - Command line: `cluster`, `job`, `image`, `transfer`, `serve`, `watch`, `rpc`,
     `discover`, `ping`, `health`, `doctor`
