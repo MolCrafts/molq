@@ -18,7 +18,7 @@ Lavas pulls ``repo:tag`` and refuses digests, so molq needs, for a pinned
   preparer's ``pipeline-*``, then willmat's ``mirror-*``), then a tag Harbor
   marks immutable, then any other tag; ``latest`` and an untagged artifact are
   refused. The tag is re-read and checked against the digest before every
-  sandbox is created.
+  machine is opened.
 """
 
 from __future__ import annotations
@@ -93,7 +93,7 @@ def parse(reference: str) -> Reference:
 
 
 def run_tag(tags: list[dict[str, Any]]) -> str | None:
-    """The tag a sandbox pulls for a digest, or ``None`` when none is acceptable."""
+    """The tag a machine pulls for a digest, or ``None`` when none is acceptable."""
 
     def rank(tag: dict[str, Any]) -> tuple[int, str]:
         name = str(tag["name"])
