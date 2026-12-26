@@ -56,7 +56,7 @@ func (s *Service) submitOnce(ctx context.Context, key string, params, spec, clus
 		Fingerprint: fingerprint("jobs.submit", params),
 		ClusterID:   stringField(cluster["id"]), Revision: revision,
 		Binding: submissionBinding(cluster),
-		Lookup:  scheduler.SubmissionLookup{Directory: directory, Since: time.Now().UTC(), Name: stringField(scheduling["name"]), RequestKey: key},
+		Lookup:  scheduler.SubmissionLookup{Directory: directory, Since: time.Now().UTC(), Name: stringField(scheduling["name"])},
 	}
 	receipt.Lookup.Indices = arrayIndices(spec)
 	body, err := json.Marshal(receipt)
@@ -74,7 +74,7 @@ func (s *Service) submitOnce(ctx context.Context, key string, params, spec, clus
 		}
 		return receiptReplay(params, existing)
 	}
-	job, err := item.Submit(scheduler.WithRequestKey(ctx, key), spec, directory)
+	job, err := item.Submit(ctx, spec, directory)
 	if err != nil {
 		if failure, ok := err.(*protocol.Error); ok {
 			receipt.Lookup.NativeID = stringField(failure.Context["native_id"])
@@ -109,13 +109,8 @@ func arrayIndices(spec map[string]any) []int {
 }
 
 // submissionBinding names the Scheduler/Transport pair that owns a receipt.
-// An external Scheduler binding also names its plugin.
 func submissionBinding(cluster map[string]any) string {
-	binding := map[string]any{"scheduler": cluster["scheduler"], "transport": clusterTransport(cluster)}
-	if external := mapValue(cluster["external"]); len(external) > 0 {
-		binding["external"] = external["name"]
-	}
-	return fingerprint("submission_binding", binding)
+	return fingerprint("submission_binding", map[string]any{"scheduler": cluster["scheduler"], "transport": clusterTransport(cluster)})
 }
 
 func receiptReplay(params map[string]any, receipt submissionReceipt) (any, error) {

@@ -57,9 +57,9 @@ def load_cluster(path: str) -> tuple[str | None, LavasConfig]:
     if not isinstance(document, dict):
         raise refused("Lavas cluster definition must be a JSON object", path=path)
     name = None
-    if isinstance(document.get("external"), dict):
+    if isinstance(document.get("lifecycle"), dict):
         name = document.get("name")
-        document = document["external"].get("config") or {}
+        document = document["lifecycle"].get("config") or {}
     return name, LavasConfig.parse(document)
 
 

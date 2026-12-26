@@ -1,4 +1,4 @@
-"""Private Harbor target project: build-log digest, resolve probe, built_images.
+"""Private Harbor target project: build-log digest, resolve probe.
 
 Fixtures do not prove real Lavas or Harbor work.
 """
@@ -14,7 +14,6 @@ from test_preparer import (
     BASE_DIGEST,
     BASE_REPO,
     BASE_TAG,
-    RUN,
     build,  # noqa: F401  (fixture)
     builds_created,
     preparer,
@@ -23,8 +22,6 @@ from test_preparer import (
 
 from molq.errors import MolqError
 from molq.image import plan_image, prepare_image
-from molq.lavas import built
-from molq.lavas.plugin import LavasPlugin
 
 PRIVATE = "personal-tester"
 
@@ -35,10 +32,8 @@ def private(lavas, tmp_path):
     lavas.tag(BASE_REPO, BASE_TAG, BASE_DIGEST)
     lavas.private.add(PRIVATE)
     lavas.relabel = True
-    registry = str(tmp_path / "built-images.json")
     config = {
         **lavas.config,
-        "built_images": registry,
         "image_build": {
             "repository_prefix": f"{PRIVATE}/molq",
             "receipts": str(tmp_path / "receipts"),
@@ -48,31 +43,16 @@ def private(lavas, tmp_path):
             "digest_from_build_log": True,
         },
     }
-    lavas.private_config = config
     cluster = tmp_path / "cluster.json"
-    cluster.write_text(json.dumps({"name": "lavas", "external": {"config": config}}))
+    cluster.write_text(json.dumps({"name": "lavas", "lifecycle": {"config": config}}))
     context = tmp_path / "context"
     context.mkdir()
     (context / "Dockerfile").write_text(f"FROM {BASE}\nRUN echo molq > /marker\n")
     lavas.cluster = str(cluster)
     lavas.context = context
     lavas.receipts = tmp_path / "receipts"
-    lavas.registry_file = registry
     lavas.clock = [0.0]
     return lavas
-
-
-def job(image):
-    return {
-        "resources": {"tasks": 1, "cpus_per_task": 1},
-        "scheduling": {},
-        "execution": {
-            "units": [{"id": "main", "command": {"kind": "argv", "argv": ["true"]}}],
-            "plan": {"kind": "unit", "ref": "main"},
-            "env": {},
-            "container": {"image": image},
-        },
-    }
 
 
 def probes(lavas):
@@ -115,39 +95,15 @@ def test_private_build_takes_the_digest_from_log_and_probe(private):
     assert probe_item["State"] == "IMAGE_BUILD_STATE_CANCELLED"
     receipt = json.loads(Path(image.details["receipt"]).read_text())
     assert "private project" in receipt["target_check"]
-    entry = built.load(private.registry_file)[image.reference]
-    assert entry["tag"] == target and entry["build_id"] == image.details["build_id"]
     # Reuse: the receipt answers; no new build, no new probe.
     again = prepare_image(request(private), preparer(private))
     assert again.reference == image.reference
     assert len(builds_created(private)) == 2
-    # The Scheduler names the private tag from built_images and records that
-    # its check relies on the build receipt.
-    plugin = LavasPlugin(private.private_config)
-    directory = f"{private.shared}/project/.molq/jobs/{RUN}"
-    plugin.submit(job(image.reference), directory, "true\n", None)
-    assert private.templates[f"molq-{RUN}"]["Spec"]["Image"] == target
-    record = json.loads((Path(directory) / ".molq-lavas-submit.json").read_text())
-    assert record["image"]["source"] == "built_images"
-    assert "relies on build receipt" in record["image"]["check"]
-
-
-def test_scheduler_refuses_a_private_image_its_receipt_does_not_confirm(private):
-    image = prepare_image(request(private), preparer(private))
-    receipt = Path(image.details["receipt"])
-    record = json.loads(receipt.read_text())
-    receipt.write_text(json.dumps({**record, "image": record["image"][:-1] + "0"}))
-    plugin = LavasPlugin(private.private_config)
-    directory = f"{private.shared}/project/.molq/jobs/{RUN}"
-    with pytest.raises(MolqError) as caught:
-        plugin.submit(job(image.reference), directory, "true\n", None)
-    assert caught.value.kind == "SUBMISSION_REJECTED"
-    assert f"molq-{RUN}" not in private.templates
 
 
 def test_private_target_needs_the_opt_in(private):
     document = json.loads(Path(private.cluster).read_text())
-    document["external"]["config"]["image_build"]["digest_from_build_log"] = False
+    document["lifecycle"]["config"]["image_build"]["digest_from_build_log"] = False
     Path(private.cluster).write_text(json.dumps(document))
     with pytest.raises(MolqError) as caught:
         prepare_image(request(private), preparer(private))
@@ -170,33 +126,6 @@ def test_absent_or_ambiguous_push_digest_is_refused(private, push_log):
         prepare_image(request(private), preparer(private))
     assert caught.value.kind == "IMAGE_DIGEST_UNVERIFIED"
     assert probes(private) == []
-    assert not Path(private.registry_file).exists()
-
-
-def test_public_built_image_is_checked_against_harbor(build):  # noqa: F811
-    """A built_images entry in a readable project is still checked by Harbor."""
-    registry = str(Path(build.cluster).parent / "built-images.json")
-    image = prepare_image(request(build), preparer(build))
-    target = image.details["target"]
-    built.record(registry, image.reference, {"tag": target})
-    plugin = LavasPlugin({**build.config, "built_images": registry})
-    repo, tag = target.rsplit(":", 1)
-    build.tag(repo, tag, "sha256:" + "e" * 64)
-    directory = f"{build.shared}/project/.molq/jobs/{RUN}"
-    with pytest.raises(MolqError) as caught:
-        plugin.submit(job(image.reference), directory, "true\n", None)
-    assert caught.value.kind == "SUBMISSION_REJECTED"
-
-
-def test_registry_entries_never_change(tmp_path):
-    path = str(tmp_path / "b.json")
-    ref = "harbor.will/p/r@sha256:" + "a" * 64
-    built.record(path, ref, {"tag": "harbor.will/p/r:pipeline-1"})
-    built.record(path, ref, {"tag": "harbor.will/p/r:pipeline-1", "note": 1})
-    with pytest.raises(built.Invalid):
-        built.record(path, ref, {"tag": "harbor.will/p/r:pipeline-2"})
-    with pytest.raises(built.Invalid):
-        built.record(path, ref.replace("p/r@", "p/x@"), {"tag": "harbor.will/p/r:t"})
 
 
 def test_resolve_reads_a_private_tag_through_a_probe(private):

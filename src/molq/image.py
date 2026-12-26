@@ -16,7 +16,6 @@ from importlib.metadata import entry_points
 from typing import Any
 
 from molq.errors import MolqError
-from molq.protocol import contract
 
 ENTRY_POINT_GROUP = "molq.image_preparers"
 
@@ -97,9 +96,10 @@ class ImagePreparer(ABC):
         )
 
 
-def _reference_pattern() -> re.Pattern[str]:
-    image = contract()["$defs"]["Container"]["properties"]["image"]
-    return re.compile(image["pattern"])
+_REFERENCE = re.compile(
+    r"[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]{1,5})?"
+    r"(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)+@sha256:[0-9a-f]{64}"
+)
 
 
 def validate_reference(reference: object) -> str:
@@ -114,7 +114,7 @@ def validate_reference(reference: object) -> str:
     Raises:
         MolqError: ``IMAGE_REFERENCE_INVALID`` for tags or malformed references.
     """
-    if not isinstance(reference, str) or not _reference_pattern().fullmatch(reference):
+    if not isinstance(reference, str) or not _REFERENCE.fullmatch(reference):
         raise MolqError(
             "IMAGE_REFERENCE_INVALID",
             "Image reference must be repo@sha256:<64 hex>; tags are not accepted",
@@ -206,7 +206,7 @@ def resolve_image(
     A reference already addressed by digest is returned unchanged without
     calling the preparer. The preparer's result must be addressed by digest.
     """
-    if isinstance(reference, str) and _reference_pattern().fullmatch(reference):
+    if isinstance(reference, str) and _REFERENCE.fullmatch(reference):
         return PreparedImage(reference=reference, details={"source": "already pinned"})
     item = get_preparer(preparer) if isinstance(preparer, str) else preparer
     result = item.resolve(reference, target)

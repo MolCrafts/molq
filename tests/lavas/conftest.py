@@ -1,4 +1,4 @@
-"""Fixtures for the Lavas external Scheduler tests."""
+"""Fixtures for the Lavas tests."""
 
 import pytest
 from fake_lavas import certificate, lavas

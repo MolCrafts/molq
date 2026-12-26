@@ -119,8 +119,8 @@ file; molq reads budgets again for every submission.
   program or registry, or restarted with `job requeue`, are not counted.
 - Waiting jobs start only while a `molq serve` process runs. Every 15 seconds it
   asks the schedulers about the unfinished jobs it counts, so a finished job
-  frees its place, and a Lavas job starts and releases its sandbox, without
-  anybody asking for its status. Without one they wait in the registry. The registry keeps the
+  frees its place without anybody asking for its status. It also opens and
+  closes [machines](schedulers.md#open-and-close-the-machine). Without one they wait in the registry. The registry keeps the
   request, with its environment variables, until the job starts.
 
 ## Preferences
@@ -230,5 +230,5 @@ not look up old Shell runs through these archives.
 SSH connection options belong in OpenSSH configuration. molq does not read
 `MOLQ_*` environment variables. (The `lavas` image preparer shipped in
 `molq.lavas` reads `LAVAS_CLUSTER_FILE`, the path of its cluster definition;
-see [Lavas](lavas.md#image-preparation-lavas-preparer).) See [watch configuration](plugins.md#defaults)
+see [Lavas](lavas.md).) See [watch configuration](plugins.md#defaults)
 for cadence and notification routes.

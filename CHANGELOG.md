@@ -5,29 +5,31 @@
 Budgets. The settings `gpu_budget` and `cpu_budget` limit the GPUs and CPUs of
 all unfinished jobs together, over every cluster. Jobs without room wait as
 `queued` and start in order when earlier ones end; with `gpu_budget` 1, GPU
-jobs run one after another. The service asks about counted jobs by itself, so
-a Lavas sandbox is released when its job ends. The registry moves to schema 4, which older molq
-versions cannot open.
+jobs run one after another. The service asks about counted jobs by itself.
 
-Lavas accounts. `scheduling.account` selects the Lavas user group, so a project
-binding decides which account a project's jobs run on. Lavas jobs are listed
-under the name they were submitted with, and `job list --project-root` finds
-them.
+Machines that molq opens and closes. A Shell cluster can have a `lifecycle`
+instead of a `transport`: a program with three calls, `open`, `status` and
+`close` (`molq.lifecycle` in Python). molq opens the machine for the first job,
+runs every job on it over SSH, and closes it after `idle_seconds` without one.
+`cluster list` shows its state and `cluster close` closes it. The registry
+moves to schema 5, which older molq versions cannot open.
+
+Lavas opens one devbox per cluster this way (`python -m molq.lavas.devbox`)
+instead of a sandbox per job. Removed with that: external Schedulers
+(`scheduler: "external"`, `molq.scheduler_plugin`, `molq-scheduler-lavas`),
+`transport: none`, `execution.container`, `jobs.connect` with `job ssh`, the
+Lavas input packs and the separate CPU ledger. Remove such clusters before you
+upgrade.
 
 Shell capacity. A Shell cluster can declare `capacity` (`cpus`, optional
 `memory_bytes`). Its jobs then accept CPU, memory and time requests, wait in
 submission order, get CPUs of their own, and report `queued`, `timed_out` and
 their submit, start and end times. With `"bind": false` the CPUs are only
-counted and every job may use the whole machine. No daemon runs on the target. Listing live
+counted and every job may use the whole machine. With `gpus`, jobs may ask for
+GPUs and see only their own. No daemon runs on the target. Listing live
 Shell jobs reads the process list once instead of once per job.
 Shell commands run with the account's umask, not the private one of the
 receipts.
-
-Lavas input packs. Inputs are sent as cached packs instead of one archive: an
-unchanged file is never read or packed again, staging is cut into bounded
-steps, and an interrupted transfer continues with the missing pieces.
-Previously a transfer longer than `external.timeout_seconds` started over each
-time and never ended.
 
 GPU watchdog. `execution.watchdog.gpu` (`Watchdog(GPUWatchdog(...))` in
 Python, `--gpu-watchdog JSON` in argv mode) samples GPU utilization inside the
@@ -62,26 +64,14 @@ when the change may have happened; they now report an unknown outcome.
 Saving settings or presets no longer adds empty `client` and `serve` sections
 to the configuration file.
 
-External Schedulers: `scheduler: "external"` forwards every Scheduler call to a
-long-lived child process over stdio JSON-RPC (`scheduler.*`, defined in the
-contract's `scheduler_plugin` section and checked by `contract_sha256`).
-`transport: none` marks a cluster without serve-side target I/O.
-`execution.container` names a digest-addressed job image with optional
-`mounts` (`source`, `target`, `read_only`); built-in Schedulers reject it. Python adds `molq.scheduler_plugin` and the client-side
-`molq.image` preparer hook (`plan_image`, `prepare_image`); there is no image CLI command.
-
-Interactive allocations: `jobs.connect` returns the SSH destination
-(`Connection`: `host`, `user`, `port`, `proxy_jump`) of an unfinished job, and
-`molq job ssh --ref JSON [-- COMMAND...]` runs system ssh to it with ssh's exit
-status; `molq job connect` prints it. External Schedulers provide it through
-`scheduler.connect`; built-in Schedulers return `SCHEDULER_UNSUPPORTED`. The
-Python and TypeScript SDKs add `Job.connect()`.
+Image preparers: `molq.image` (`plan_image`, `prepare_image`, `resolve_image`)
+and `molq-image` run an installed preparer on the client; molq ships `lavas`.
 
 Wheels are tagged `py3-none-<platform>` and published for Linux (glibc and
 musl), macOS 12+, and Windows on x86_64 and arm64, so any Python 3.12+ installs
 the compiled service without Go.
 
-The CLI names the object. Destinations are `molq cluster list|get|register|update|remove`. Allocations are `molq job list|submit|preview|status|cancel|requeue|logs|wait|history|observe`. `molq list`, `molq clusters`, and the old top-level job verbs are rejected with the replacement usage. On a terminal, the two list commands print a table; a pipe, a redirect, or `--json` keeps the JSON object. `--help` is text.
+The CLI names the object. Destinations are `molq cluster list|get|register|update|close|remove`. Allocations are `molq job list|submit|preview|status|cancel|requeue|logs|wait|history|observe`. `molq list`, `molq clusters`, and the old top-level job verbs are rejected with the replacement usage. On a terminal, the two list commands print a table; a pipe, a redirect, or `--json` keeps the JSON object. `--help` is text.
 
 CLI argv submissions accept partition, account, and CPU resource flags.
 `job preview` renders the same job specification without submitting.

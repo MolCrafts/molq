@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
 from pathlib import Path
 
 import pytest
@@ -16,14 +15,12 @@ from fake_lavas import OWNER
 from molq.errors import MolqError
 from molq.image import ImageRequest, get_preparer, plan_image, prepare_image
 from molq.lavas.image import CLUSTER_ENV, LavasImagePreparer, context_digest
-from molq.lavas.plugin import LavasPlugin
 
 BASE_REPO = "harbor.will/willmat/base/python"
 BASE_DIGEST = "sha256:" + "b" * 64
 BASE = f"{BASE_REPO}@{BASE_DIGEST}"
 BASE_TAG = "mirror-" + "9" * 64
 PREFIX = "personal-tester/molq"
-RUN = "0123456789abcdef0123456789abcdef"
 
 
 @pytest.fixture
@@ -42,7 +39,7 @@ def build(lavas, tmp_path):
     }
     cluster = tmp_path / "cluster.json"
     cluster.write_text(
-        json.dumps({"name": "lavas", "external": {"config": config}}), "utf-8"
+        json.dumps({"name": "lavas", "lifecycle": {"config": config}}), "utf-8"
     )
     context = tmp_path / "context"
     context.mkdir()
@@ -119,7 +116,7 @@ def test_plan_resolves_without_building_or_writing(build):
     assert not build.receipts.exists()
 
 
-def test_build_success_returns_harbor_digest_and_runs_on_lavas(build):
+def test_build_success_returns_harbor_digest(build):
     image = prepare_image(request(build), preparer(build))
     target, digest = expected_target(build)
     (body,) = builds_created(build)
@@ -153,21 +150,7 @@ def test_build_success_returns_harbor_digest_and_runs_on_lavas(build):
     assert (out / "Dockerfile.lavas").read_text() == rendered
     assert json.loads((out / "logs.json").read_text())["Logs"]
     assert json.loads((out / "spec.json").read_text()) == body
-    # The scheduler resolves the digest back to the preparer's tag.
-    plugin = LavasPlugin(build.config)
-    project = f"{build.shared}/project"
-    job = {
-        "resources": {"tasks": 1, "cpus_per_task": 1},
-        "scheduling": {},
-        "execution": {
-            "units": [{"id": "main", "command": {"kind": "argv", "argv": ["true"]}}],
-            "plan": {"kind": "unit", "ref": "main"},
-            "env": {},
-            "container": {"image": image.reference},
-        },
-    }
-    plugin.submit(job, f"{project}/.molq/jobs/{RUN}", "true\n", None)
-    assert build.templates[f"molq-{RUN}"]["Spec"]["Image"] == target
+    assert details["target"] == target  # what a cluster names as its image
 
 
 def test_repeated_prepare_reuses_the_build(build):
@@ -340,15 +323,7 @@ def test_unknown_create_outcome_is_reconciled_by_name(build):
 
 
 @pytest.mark.parametrize("mode", ["reject", "insufficient"])
-def test_rejected_create_is_recorded_and_retried(build, mode, tmp_path):
-    state = tmp_path / "budget" / "cpu.db"
-    settings = tmp_path / "cpu-budget.json"
-    settings.write_text(
-        json.dumps({"enabled": True, "max_cpu": 64, "state": str(state)})
-    )
-    document = json.loads(Path(build.cluster).read_text())
-    document["external"]["config"]["cpu_budget"] = str(settings)
-    Path(build.cluster).write_text(json.dumps(document))
+def test_rejected_create_is_recorded_and_retried(build, mode):
     build.build_mode = mode
     with pytest.raises(MolqError) as caught:
         prepare_image(request(build), preparer(build))
@@ -356,33 +331,9 @@ def test_rejected_create_is_recorded_and_retried(build, mode, tmp_path):
     assert caught.value.outcome == "not_applied"
     (receipt,) = build.receipts.rglob("receipt.json")
     assert json.loads(receipt.read_text())["state"] == "rejected_before_create"
-    db = sqlite3.connect(state)
-    ((released,),) = db.execute("SELECT released FROM reservations").fetchall()
-    db.close()
-    assert released is not None  # nothing exists remotely: reservation freed
     build.build_mode = None
     assert prepare_image(request(build), preparer(build)).reference
     assert len(builds_created(build)) == 2
-
-
-def test_cpu_budget_reserves_and_releases_the_build(build, tmp_path):
-    state = tmp_path / "budget" / "cpu.db"
-    settings = tmp_path / "cpu-budget.json"
-    settings.write_text(
-        json.dumps({"enabled": True, "max_cpu": 64, "state": str(state)})
-    )
-    document = json.loads(Path(build.cluster).read_text())
-    document["external"]["config"]["cpu_budget"] = str(settings)
-    Path(build.cluster).write_text(json.dumps(document))
-    image = prepare_image(request(build), preparer(build))
-    db = sqlite3.connect(state)
-    ((cpu, kind, owner, remote, released),) = db.execute(
-        "SELECT cpu, kind, owner, remote_id, released FROM reservations"
-    ).fetchall()
-    db.close()
-    assert (cpu, kind) == (4, "image")
-    assert owner == "molq:image:" + image.details["build_key"]
-    assert remote == image.details["build_id"] and released is not None
 
 
 def test_cluster_file_comes_from_the_environment(build, monkeypatch):

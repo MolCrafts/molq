@@ -16,14 +16,6 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
-	if len(os.Args) == 2 && os.Args[1] == "external-scheduler-fixture" {
-		externalFixture()
-		os.Exit(0)
-	}
-	if len(os.Args) == 3 && os.Args[1] == "external-queue-fixture" {
-		queueFixture(os.Args[2])
-		os.Exit(0)
-	}
 	// Job directories live under the target home; keep them out of the real one.
 	home, err := os.MkdirTemp("", "molq-serve-home-")
 	if err != nil {

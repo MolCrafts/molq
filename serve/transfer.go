@@ -169,9 +169,9 @@ func (s *Service) location(ctx context.Context, value map[string]any) (location,
 	if err != nil {
 		return location{}, err
 	}
-	if binding["kind"] == "none" {
-		return location{}, protocol.Fail("TRANSPORT_UNAVAILABLE", "This cluster has no serve-side target transport", map[string]any{
-			"cluster": name, "transport": "none", "dispatched": false,
+	if _, none := transport.Create(binding).(transport.None); none {
+		return location{}, protocol.Fail("TRANSPORT_UNAVAILABLE", "Unknown transport of this Cluster", map[string]any{
+			"cluster": name, "transport": binding["kind"], "dispatched": false,
 		})
 	}
 	resolved, err := clusterPath(binding, requested)
@@ -226,12 +226,8 @@ func clusterTransport(cluster map[string]any) map[string]any {
 	if hasLifecycle(cluster) {
 		return map[string]any{"kind": "lifecycle"}
 	}
-	binding := mapValue(cluster["transport"])
-	if binding["kind"] == "ssh" {
+	if binding := mapValue(cluster["transport"]); len(binding) > 0 {
 		return binding
-	}
-	if binding["kind"] == "none" {
-		return map[string]any{"kind": "none"}
 	}
 	return map[string]any{"kind": "local"}
 }

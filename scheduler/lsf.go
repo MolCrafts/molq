@@ -26,9 +26,6 @@ func NewLSF(target transport.Transport, cluster map[string]any) *LSF {
 }
 
 func (l *LSF) Validate(spec map[string]any) error {
-	if err := rejectContainer(spec, "lsf"); err != nil {
-		return err
-	}
 	if err := l.validate(spec); err != nil {
 		return err
 	}

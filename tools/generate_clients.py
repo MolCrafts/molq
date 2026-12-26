@@ -123,6 +123,7 @@ async_names = {
     "authenticate",
     "update",
     "remove",
+    "close_machine",
     "submit",
     "transfer",
     "validate",

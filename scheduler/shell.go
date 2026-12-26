@@ -23,9 +23,6 @@ func NewShell(target transport.Transport, cluster map[string]any) *Shell {
 }
 
 func (s *Shell) Validate(spec map[string]any) error {
-	if err := rejectContainer(spec, "shell"); err != nil {
-		return err
-	}
 	if _, _, shared := s.capacity(); shared {
 		if err := s.validateCapacity(spec); err != nil {
 			return err

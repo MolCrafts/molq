@@ -14,8 +14,7 @@ import (
 
 func gpuJob(gpus int) map[string]any {
 	spec := map[string]any{"execution": map[string]any{
-		"units":     []any{map[string]any{"id": "main", "command": map[string]any{"kind": "argv", "argv": []any{"true"}}}},
-		"container": map[string]any{"image": "harbor.example/x@sha256:" + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		"units": []any{map[string]any{"id": "main", "command": map[string]any{"kind": "argv", "argv": []any{"true"}}}},
 	}}
 	if gpus > 0 {
 		spec["resources"] = map[string]any{"accelerators": []any{map[string]any{"kind": "gpu", "quantity": gpus, "scope": "per_node"}}}
@@ -27,10 +26,11 @@ type budgetFixture struct {
 	*testing.T
 	service *Service
 	state   string
+	project string
 }
 
-// newBudgetFixture opens a service with two external Clusters whose jobs live
-// in files, so a test can end one.
+// newBudgetFixture opens a service with two Clusters whose jobs live in
+// files, so a test can end one.
 func newBudgetFixture(t *testing.T, settings string) *budgetFixture {
 	t.Helper()
 	previous := queueInterval
@@ -51,17 +51,29 @@ func newBudgetFixture(t *testing.T, settings string) *budgetFixture {
 		service.Close()
 		queueInterval = previous
 	})
-	f := &budgetFixture{T: t, service: service, state: filepath.Join(root, "jobs")}
-	if err := os.Mkdir(f.state, 0o700); err != nil {
-		t.Fatal(err)
+	f := &budgetFixture{T: t, service: service, state: filepath.Join(root, "jobs"), project: filepath.Join(root, "project")}
+	for _, folder := range []string{f.state, f.project} {
+		if err := os.Mkdir(folder, 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for _, name := range []string{"one", "two"} {
-		f.call("clusters.register", map[string]any{
-			"name": name, "scheduler": "external", "transport": map[string]any{"kind": "none"},
-			"external": map[string]any{"command": []any{os.Args[0], "external-queue-fixture", f.state}, "name": "fixture", "timeout_seconds": 10, "config": map[string]any{"cluster": name}},
-		})
+		f.call("clusters.register", map[string]any{"name": name, "scheduler": "slurm"})
 	}
+	f.attach()
 	return f
+}
+
+// attach gives the service the Schedulers of the fixture's Clusters.
+func (f *budgetFixture) attach() {
+	f.Helper()
+	for _, name := range []string{"one", "two"} {
+		_, item, err := f.service.cluster(name)
+		if err != nil {
+			f.Fatal(err)
+		}
+		item.(*budgeted).Scheduler = fileScheduler{state: f.state, cluster: name}
+	}
 }
 
 func (f *budgetFixture) call(method string, params map[string]any) map[string]any {
@@ -75,7 +87,7 @@ func (f *budgetFixture) call(method string, params map[string]any) map[string]an
 
 func (f *budgetFixture) submit(cluster string, spec map[string]any, key string) map[string]any {
 	f.Helper()
-	params := map[string]any{"cluster": cluster, "spec": spec, "project_root": "/shared/project"}
+	params := map[string]any{"cluster": cluster, "spec": spec, "project_root": f.project}
 	if key != "" {
 		params["request_key"] = key
 	}
@@ -98,7 +110,7 @@ func (f *budgetFixture) await(ref map[string]any, raw string) {
 	f.Fatalf("job never became %s: %#v", raw, last)
 }
 
-// running lists the jobs the external Scheduler holds and has not ended.
+// running lists the jobs the Schedulers hold and have not ended.
 func (f *budgetFixture) running() []string {
 	f.Helper()
 	entries, err := os.ReadDir(f.state)
@@ -151,7 +163,7 @@ func TestGPUJobsRunOneAfterAnotherAcrossClusters(t *testing.T) {
 	if again := f.submit("two", gpuJob(1), "second"); again["native_id"] != second["native_id"] {
 		t.Fatalf("replay = %v, want %v", again, second)
 	}
-	listed := f.call("jobs.list", map[string]any{"cluster": "two", "project_root": "/shared/project"})["snapshots"].([]map[string]any)
+	listed := f.call("jobs.list", map[string]any{"cluster": "two", "project_root": f.project})["snapshots"].([]map[string]any)
 	if len(listed) != 1 || RefKey(mapValue(listed[0]["ref"])) != RefKey(second) {
 		t.Fatalf("list = %#v", listed)
 	}
@@ -162,11 +174,10 @@ func TestGPUJobsRunOneAfterAnotherAcrossClusters(t *testing.T) {
 		t.Fatalf("third = %v", state)
 	}
 	// The ID handed out while the job waited stays its ID everywhere.
-	listed = f.call("jobs.list", map[string]any{"cluster": "two", "project_root": "/shared/project"})["snapshots"].([]map[string]any)
+	listed = f.call("jobs.list", map[string]any{"cluster": "two", "project_root": f.project})["snapshots"].([]map[string]any)
 	if len(listed) != 1 || RefKey(mapValue(listed[0]["ref"])) != RefKey(second) || listed[0]["state"] != "running" {
 		t.Fatalf("list after start = %#v", listed)
 	}
-	f.call("jobs.connect", map[string]any{"ref": second})
 	if outcome := f.call("jobs.cancel", map[string]any{"ref": second})["outcome"]; outcome != "accepted" {
 		t.Fatalf("cancel = %v", outcome)
 	}
@@ -214,7 +225,7 @@ func TestJobOverTheBudgetIsRejected(t *testing.T) {
 	for _, method := range []string{"jobs.validate", "jobs.submit"} {
 		params := map[string]any{"cluster": "one", "spec": gpuJob(2)}
 		if method == "jobs.submit" {
-			params["project_root"] = "/shared/project"
+			params["project_root"] = f.project
 		}
 		_, err := f.service.Call(method, params)
 		failure, ok := err.(*protocol.Error)
@@ -240,6 +251,7 @@ func TestWaitingJobSurvivesARestartAndABudgetChange(t *testing.T) {
 	if err := service.UseConfig(config); err != nil {
 		t.Fatal(err)
 	}
+	f.attach()
 	if state := f.snapshot(second)["raw_state"]; state != "MOLQ_WAITING" {
 		t.Fatalf("after restart = %v", state)
 	}
@@ -257,7 +269,7 @@ func TestInterruptedStartIsFoundAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The Scheduler accepted the job, but its serve process died before writing that down.
-	directory := "/shared/project/.molq/jobs/" + "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	directory := f.project + "/.molq/jobs/" + "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	record := queueRecord{Spec: gpuJob(1)}
 	record.Lookup.Directory, record.Lookup.Since = directory, time.Now().Add(-time.Hour)
 	body, _ := json.Marshal(record)

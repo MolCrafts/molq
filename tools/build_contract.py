@@ -3,8 +3,6 @@
 import json
 from pathlib import Path
 
-from contract_plugin import ERROR_KINDS, plugin_methods
-
 
 def obj(properties, required=()):
     return {
@@ -186,7 +184,6 @@ defs = {
             "env": env,
             "cwd": string,
             "watchdog": ref("Watchdog"),
-            "container": ref("Container"),
         },
         ["units"],
     ),
@@ -210,24 +207,8 @@ defs = {
         "oneOf": [
             obj({"kind": {"const": "local"}}, ["kind"]),
             obj({"kind": {"const": "ssh"}, "alias": identifier}, ["kind", "alias"]),
-            obj({"kind": {"const": "none"}}, ["kind"]),
         ]
     },
-    "ExternalScheduler": obj(
-        {
-            "command": {
-                "type": "array",
-                "items": string,
-                "minItems": 1,
-                "maxItems": 64,
-            },
-            "name": identifier,
-            "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
-            "max_concurrency": {"type": "integer", "minimum": 1, "maximum": 64},
-            "config": {"type": "object"},
-        },
-        ["command", "name"],
-    ),
     # What a Shell target's jobs share on its one machine.
     "Capacity": obj(
         {
@@ -256,78 +237,18 @@ defs = {
     "ClusterDefinition": obj(
         {
             "name": identifier,
-            "scheduler": {"enum": ["shell", "slurm", "pbs", "lsf", "external"]},
+            "scheduler": {"enum": ["shell", "slurm", "pbs", "lsf"]},
             "transport": ref("TransportDefinition"),
             "defaults": ref("Defaults"),
             "launcher": {"enum": ["srun", "mpirun", "mpiexec"]},
             "pbs_dialect": {"enum": ["openpbs"]},
-            "external": ref("ExternalScheduler"),
             "capacity": ref("Capacity"),
             "lifecycle": ref("Lifecycle"),
         },
         ["name", "scheduler"],
     ),
 }
-# A container image is addressed by digest only; tags are rejected (spec C6).
-defs["Container"] = obj(
-    {
-        "image": {
-            "type": "string",
-            "maxLength": 512,
-            "pattern": (
-                "^[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]{1,5})?"
-                "(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)+"
-                "@sha256:[0-9a-f]{64}$"
-            ),
-        },
-        "env": env,
-        "workdir": {"type": "string", "pattern": "^/", "maxLength": 4096},
-        "mounts": {
-            "type": "array",
-            "maxItems": 16,
-            "items": obj(
-                {
-                    "source": {"type": "string", "pattern": "^/", "maxLength": 4096},
-                    "target": {"type": "string", "pattern": "^/", "maxLength": 4096},
-                    "read_only": {"type": "boolean"},
-                },
-                ["source", "target"],
-            ),
-        },
-    },
-    ["image"],
-)
-defs["Container"]["properties"]["mounts"]["description"] = (
-    "Extra target paths shown inside the container. A Scheduler that cannot "
-    "place a mount exactly (source, target, read-only) rejects the Job."
-)
-defs["Container"]["properties"]["image"]["description"] = (
-    "Image reference repo@sha256:<64 hex>; Schedulers that cannot run it reject the Job."
-)
-# An external Scheduler binding exists exactly when scheduler is external, and
-# names its Transport explicitly (the default would silently be local I/O).
-# Built-in Schedulers submit through their Transport, so they cannot use none.
 defs["ClusterDefinition"]["allOf"] = [
-    {
-        "if": {"properties": {"scheduler": {"const": "external"}}},
-        "then": {"required": ["external", "transport"]},
-        "else": {
-            "not": {
-                "anyOf": [
-                    {"required": ["external"]},
-                    {
-                        "required": ["transport"],
-                        "properties": {
-                            "transport": {
-                                "properties": {"kind": {"const": "none"}},
-                                "required": ["kind"],
-                            }
-                        },
-                    },
-                ]
-            }
-        },
-    },
     # A batch system owns its nodes; only a Shell target has a capacity of ours.
     {
         "if": {"required": ["capacity"]},
@@ -634,7 +555,6 @@ params = {
     },
     "jobs.cancel": obj({"ref": ref("JobRef"), "request_key": identifier}, ["ref"]),
     "jobs.requeue": obj({"ref": ref("JobRef")}, ["ref"]),
-    "jobs.connect": obj({"ref": ref("JobRef")}, ["ref"]),
     "jobs.cancel_many": obj({"refs": query["refs"]}, ["refs"]),
     "maintenance.inspect": obj({"cluster": string, "after": file_path}, ["cluster"]),
     "maintenance.prune": obj(
@@ -822,8 +742,7 @@ unknown = set(mutations) - set(params)
 if unknown:
     raise SystemExit(f"Mutations name unknown methods: {sorted(unknown)}")
 
-# Where a client's system ssh reaches a running allocation. OpenSSH owns keys,
-# known hosts and everything else in ~/.ssh/config; no field may start with "-".
+# Where ssh reaches an open machine; no field may start with "-".
 _ssh_word = {"type": "string", "maxLength": 1024, "pattern": "^[^-\\s][^\\s]*$"}
 defs["Connection"] = obj(
     {
@@ -836,7 +755,7 @@ defs["Connection"] = obj(
     ["host"],
 )
 defs["Connection"]["description"] = (
-    "SSH destination of a running allocation: ssh [-l user] [-p port] "
+    "SSH destination of an open machine: ssh [-l user] [-p port] "
     "[-J proxy_jump] [-i identity_file] host."
 )
 # What a lifecycle command prints: the answer to one call, or why it failed.
@@ -865,22 +784,12 @@ defs["LifecycleReply"] = {
     ]
 }
 
-# External Scheduler plugin protocol: serve process <-> one child process.
-scheduler_plugin = plugin_methods(defs, obj, ref, string, identifier, file_path)
-
 contract = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$id": "https://molcrafts.org/molq/protocol",
     "$defs": defs,
     "methods": params,
     "mutations": mutations,
-    "scheduler_plugin": {
-        "methods": {
-            name: {"params": request, "result": result}
-            for name, (request, result) in scheduler_plugin.items()
-        },
-        "error_kinds": ERROR_KINDS,
-    },
     "release": "0.9.0",
 }
 text = json.dumps(contract, indent=2) + "\n"

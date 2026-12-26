@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path"
 	"slices"
@@ -39,14 +38,6 @@ func queueStoreError(err error) error {
 	return protocol.Fail("STATE_BUSY", "Cannot read or write the job queue", map[string]any{"detail": err.Error()})
 }
 
-// Close releases the wrapped Scheduler's helper process, if it has one.
-func (b *budgeted) Close() error {
-	if closer, ok := b.Scheduler.(io.Closer); ok {
-		return closer.Close()
-	}
-	return nil
-}
-
 func (b *budgeted) Validate(spec map[string]any) error {
 	if err := b.Scheduler.Validate(spec); err != nil {
 		return err
@@ -69,7 +60,7 @@ func (b *budgeted) Submit(ctx context.Context, spec map[string]any, directory st
 	}
 	record := queueRecord{Spec: spec, Lookup: scheduler.SubmissionLookup{
 		Directory: directory, Since: time.Now().UTC(), Name: stringField(mapValue(spec["scheduling"])["name"]),
-		Indices: arrayIndices(spec), RequestKey: scheduler.RequestKey(ctx),
+		Indices: arrayIndices(spec),
 	}}
 	if b.machine != nil {
 		need = demand{} // The machine holds the place.
@@ -119,7 +110,7 @@ func (b *budgeted) hand(ctx context.Context, row registry.QueueEntry, record que
 	if err != nil {
 		return scheduler.Job{}, err
 	}
-	job, err := b.Scheduler.Submit(scheduler.WithRequestKey(ctx, record.Lookup.RequestKey), spec, row.Directory)
+	job, err := b.Scheduler.Submit(ctx, spec, row.Directory)
 	if err != nil {
 		if failure, ok := err.(*protocol.Error); ok {
 			if id := stringField(failure.Context["native_id"]); id != "" && failure.Outcome != "not_applied" {
@@ -509,15 +500,4 @@ func (b *budgeted) Requeue(ctx context.Context, job scheduler.Job) error {
 		return protocol.Fail("INVALID_INPUT", "The job has not started; submit it again instead", nil)
 	}
 	return b.Scheduler.Requeue(ctx, job)
-}
-
-func (b *budgeted) Connect(ctx context.Context, job scheduler.Job) (map[string]any, error) {
-	job, row, _, err := b.native(ctx, job)
-	if err != nil {
-		return nil, err
-	}
-	if row != nil {
-		return nil, protocol.Fail("INVALID_INPUT", "The job still waits for its turn; there is no allocation to connect to", nil)
-	}
-	return b.Scheduler.Connect(ctx, job)
 }

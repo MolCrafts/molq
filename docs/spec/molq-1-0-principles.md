@@ -88,7 +88,8 @@
     - molq settings；
     - presets/defaults；
     - 必要的 Runtime-owned 用户偏好；
-    - 因本机 `gpu_budget`/`cpu_budget` 尚未交给调度器的提交，及其占用的额度。
+    - 因本机 `gpu_budget`/`cpu_budget` 尚未交给调度器的提交，及其占用的额度；
+    - 由 molq 打开的机器：状态与地址。
 
     原生调度器已经拥有的状态不得为了方便查询而永久复制。
 
@@ -134,7 +135,7 @@
     不得因为 runtime 停止而关闭一个由用户或其他程序建立的 ControlMaster。
 
 32. **Transport 与 Scheduler 必须正交。**
-    SSH Transport 不理解 Slurm 语义；SlurmScheduler 不实现 SSH。Scheduler 只通过 Transport 执行操作。
+    SSH Transport 不理解 Slurm 语义；SlurmScheduler 不实现 SSH。Scheduler 只通过 Transport 执行操作。机器的开与关（Lifecycle）是第三个正交的概念：平台程序只实现怎么开、怎么关，何时开关由 molq 决定。
 
 ---
 

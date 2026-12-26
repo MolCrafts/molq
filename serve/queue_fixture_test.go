@@ -1,92 +1,84 @@
 package serve
 
 import (
-	"bufio"
-	"encoding/json"
+	"context"
 	"os"
 	"path/filepath"
 
-	"github.com/MolCrafts/molq/protocol"
+	"github.com/MolCrafts/molq/scheduler"
 )
 
-// queueFixture is an external Scheduler whose jobs are files named after their
-// ID: "R" (running) or "D" (ended), then the run directory. Every Cluster and
-// serve process of a test shares them.
-func queueFixture(state string) {
-	reader := bufio.NewReader(os.Stdin)
-	read := func(id string) map[string]any {
-		body, err := os.ReadFile(filepath.Join(state, id))
-		if err != nil || len(body) == 0 {
-			return nil
-		}
-		job := map[string]any{"native_id": id, "incarnation": "uid-" + id, "state": "running", "source": "queue",
-			"raw_state": "JOB_STATE_RUNNING", "workdir": string(body[1:])}
-		if body[0] == 'D' {
-			job["state"], job["raw_state"] = "succeeded", "JOB_STATE_ENDED"
-		}
-		return job
+// fileScheduler keeps jobs as files named after their ID: "R" (running) or "D"
+// (ended), then the run directory. The Clusters of a test share them.
+type fileScheduler struct {
+	scheduler.Scheduler
+	state, cluster string
+}
+
+func (f fileScheduler) read(id string) (scheduler.Job, bool) {
+	body, err := os.ReadFile(filepath.Join(f.state, id))
+	if err != nil || len(body) == 0 {
+		return scheduler.Job{}, false
 	}
-	all := func(cluster string) []any {
-		jobs := []any{}
-		entries, _ := os.ReadDir(state)
-		for _, entry := range entries {
-			if job := read(entry.Name()); job != nil && (cluster == "" || filepath.Ext(entry.Name()) == "."+cluster) {
-				jobs = append(jobs, job)
-			}
-		}
-		return jobs
+	workdir := string(body[1:])
+	job := scheduler.Job{NativeID: id, Incarnation: "uid-" + id, State: "running", Source: "queue",
+		RawState: "JOB_STATE_RUNNING", Workdir: &workdir}
+	if body[0] == 'D' {
+		job.State, job.RawState = "succeeded", "JOB_STATE_ENDED"
 	}
-	cluster := ""
-	for {
-		line, err := reader.ReadBytes('\n')
-		if err != nil {
-			return
+	return job, true
+}
+
+func (f fileScheduler) all(cluster string) []scheduler.Job {
+	jobs := []scheduler.Job{}
+	entries, _ := os.ReadDir(f.state)
+	for _, entry := range entries {
+		if job, ok := f.read(entry.Name()); ok && (cluster == "" || filepath.Ext(entry.Name()) == "."+cluster) {
+			jobs = append(jobs, job)
 		}
-		var request struct {
-			ID     any            `json:"id"`
-			Method string         `json:"method"`
-			Params map[string]any `json:"params"`
-		}
-		if json.Unmarshal(line, &request) != nil {
-			return
-		}
-		var result any = map[string]any{}
-		switch request.Method {
-		case "scheduler.hello":
-			cluster = stringField(mapValue(request.Params["config"])["cluster"])
-			result = map[string]any{"name": "fixture", "molq_version": "0.9.0", "contract_sha256": protocol.Current().SHA256()}
-		case "scheduler.submit":
-			directory := request.Params["directory"].(string)
-			id := "job-" + filepath.Base(directory) + "." + cluster
-			_ = os.WriteFile(filepath.Join(state, id), []byte("R"+directory), 0o600)
-			result = map[string]any{"job": read(id)}
-		case "scheduler.recover_submission":
-			var found any
-			for _, job := range all("") {
-				if mapValue(job)["workdir"] == request.Params["directory"] {
-					found = job
-				}
-			}
-			result = map[string]any{"job": found}
-		case "scheduler.query_many":
-			jobs := map[string]any{}
-			for _, id := range request.Params["ids"].([]any) {
-				if job := read(id.(string)); job != nil {
-					jobs[id.(string)] = job
-				}
-			}
-			result = map[string]any{"jobs": jobs}
-		case "scheduler.list":
-			result = map[string]any{"jobs": all(cluster)}
-		case "scheduler.cancel":
-			job := request.Params["job"].(map[string]any)
-			body, _ := os.ReadFile(filepath.Join(state, job["native_id"].(string)))
-			_ = os.WriteFile(filepath.Join(state, job["native_id"].(string)), append([]byte("D"), body[1:]...), 0o600)
-			result = map[string]any{"result": map[string]any{"outcome": "accepted"}}
-		case "scheduler.connect":
-			result = map[string]any{"connection": map[string]any{"host": "node"}}
-		}
-		encoded, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": result})
-		os.Stdout.Write(append(encoded, '\n'))
 	}
+	return jobs
+}
+
+func (f fileScheduler) Validate(map[string]any) error { return nil }
+
+func (f fileScheduler) Submit(_ context.Context, _ map[string]any, directory string) (scheduler.Job, error) {
+	id := "job-" + filepath.Base(directory) + "." + f.cluster
+	if err := os.WriteFile(filepath.Join(f.state, id), []byte("R"+directory), 0o600); err != nil {
+		return scheduler.Job{}, err
+	}
+	job, _ := f.read(id)
+	return job, nil
+}
+
+func (f fileScheduler) RecoverSubmission(_ context.Context, lookup scheduler.SubmissionLookup) (scheduler.Job, error) {
+	for _, job := range f.all("") {
+		if *job.Workdir == lookup.Directory {
+			return job, nil
+		}
+	}
+	return scheduler.Job{}, os.ErrNotExist
+}
+
+func (f fileScheduler) QueryMany(_ context.Context, ids []string, _ string) (map[string]scheduler.Job, error) {
+	jobs := map[string]scheduler.Job{}
+	for _, id := range ids {
+		if job, ok := f.read(id); ok {
+			jobs[id] = job
+		}
+	}
+	return jobs, nil
+}
+
+func (f fileScheduler) List(context.Context, string) ([]scheduler.Job, error) {
+	return f.all(f.cluster), nil
+}
+
+func (f fileScheduler) Cancel(_ context.Context, job scheduler.Job) (map[string]any, error) {
+	name := filepath.Join(f.state, job.NativeID)
+	body, err := os.ReadFile(name)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"outcome": "accepted"}, os.WriteFile(name, append([]byte("D"), body[1:]...), 0o600)
 }

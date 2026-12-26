@@ -33,13 +33,9 @@ outcome before Lavas does, the pushed digest is parsed strictly from the log,
 and the digest the tag finally names is confirmed by a resolve probe
 (:mod:`molq.lavas.image_build`). willmat reads the target from Harbor instead.
 
-Every approved image is recorded in the cluster's ``built_images`` registry
-(:mod:`molq.lavas.built`), which the Scheduler uses to name the tag Lavas
-pulls.
-
 The preparer reads the molq cluster definition named by ``$LAVAS_CLUSTER_FILE``
-(or given to the constructor): its ``external.config`` is the Lavas cluster
-config, including ``harbor``, ``image_build`` and ``built_images``.
+(or given to the constructor): its ``lifecycle.config`` is the Lavas cluster
+config, including ``harbor`` and ``image_build``.
 """
 
 from __future__ import annotations
@@ -54,7 +50,6 @@ from typing import Any
 
 from molq.errors import MolqError
 from molq.image import ImagePlan, ImagePreparer, ImageRequest, PreparedImage
-from molq.lavas import budget, built
 from molq.lavas import request as wire
 from molq.lavas.config import BuildSettings, LavasConfig
 from molq.lavas.harbor import PIPELINE_PREFIX, Harbor, Refused, base_tag, parse
@@ -448,7 +443,6 @@ class LavasImagePreparer(ImagePreparer):
                     actual=current,
                     expected=record["image"],
                 )
-            self._register(config, record, receipt)
             return _prepared(record, receipt)
         record = self._wait(lavas, plan, record, receipt, config)
         return self._approve(lavas, harbor, plan, record, receipt, out)
@@ -582,33 +576,17 @@ class LavasImagePreparer(ImagePreparer):
         )
         write_json(out / "spec.json", body)
         write_json(receipt, {**record, "state": "create_requested"})
-        ledger = config.cpu_budget
-        owner = "image:" + plan["build_key"]
-        if ledger:
-            record["cpu_reservation"] = budget.acquire(
-                ledger, build.cpu, owner, kind=budget.IMAGE
-            )
-            write_json(receipt, {**record, "state": "create_requested"})
         try:
             created = lavas.create(body)
         except MolqError as error:
             if error.outcome == "not_applied" and not lavas.matching(
                 plan["name"], plan["target"], quiet=True
             ):
-                if ledger:
-                    budget.release(
-                        ledger,
-                        owner,
-                        "backend rejected; exact remote name and target absent",
-                        kind=budget.IMAGE,
-                    )
                 write_json(
                     receipt,
                     {**record, "state": "rejected_before_create", "error": error.kind},
                 )
             raise
-        if ledger:
-            budget.bind(ledger, owner, created["id"], kind=budget.IMAGE)
         record["id"] = created["id"]
         write_json(receipt, record)
         return record
@@ -649,13 +627,6 @@ class LavasImagePreparer(ImagePreparer):
                 record["remote_state"] = "IMAGE_BUILD_STATE_" + row["state"]
                 record["namespace"] = row["namespace"]
                 if row["state"] in wire.BUILD_TERMINAL:
-                    if config.cpu_budget:
-                        budget.release(
-                            config.cpu_budget,
-                            "image:" + plan["build_key"],
-                            "image build confirmed " + row["state"],
-                            kind=budget.IMAGE,
-                        )
                     write_json(receipt, record)
                     return record
                 write_json(receipt, record)
@@ -717,7 +688,6 @@ class LavasImagePreparer(ImagePreparer):
         record["image"] = target.pinned(digest)
         record["catalog_entry"] = {"image": record["image"], "tags": [plan["tag"]]}
         write_json(receipt, record)
-        self._register(plan["_config"], record, receipt)
         return _prepared(record, receipt)
 
     def _private_digest(
@@ -763,29 +733,6 @@ class LavasImagePreparer(ImagePreparer):
             f"pushed digest {record['pushed_digest']} from build {record['id']} log"
         )
         return str(probe["digest"])
-
-    @staticmethod
-    def _register(config: LavasConfig, record: dict[str, Any], receipt: Path) -> None:
-        """Add the approved image to the cluster's ``built_images`` registry."""
-        if not config.built_images:
-            return
-        try:
-            built.record(
-                config.built_images,
-                record["image"],
-                {
-                    "tag": record["target"],
-                    "build_id": record.get("id"),
-                    "receipt": str(receipt),
-                    "context_sha256": record.get("context_sha256"),
-                    "digest_source": record.get("digest_source"),
-                    "pushed_digest": record.get("pushed_digest"),
-                },
-            )
-        except built.Invalid as error:
-            raise MolqError(
-                "IMAGE_TARGET_CHANGED", str(error), image=record["image"]
-            ) from None
 
 
 # -- results -----------------------------------------------------------------------

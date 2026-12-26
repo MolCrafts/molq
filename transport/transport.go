@@ -59,8 +59,8 @@ type Address struct {
 	Opening string
 }
 
-// None binds a destination whose Scheduler owns all platform I/O itself.
-// The serve process performs no target command or file I/O for it.
+// None fails every call. It stands for a transport molq does not know, so that
+// nothing meant for another machine ever runs on this one.
 type None struct{}
 
 // Create selects the configured transport.
@@ -81,8 +81,8 @@ func Create(definition map[string]any) Transport {
 }
 
 func noTarget() error {
-	return protocol.Fail("TRANSPORT_UNAVAILABLE", "This cluster has no serve-side target transport", map[string]any{
-		"transport": "none", "dispatched": false,
+	return protocol.Fail("TRANSPORT_UNAVAILABLE", "Unknown transport of this Cluster", map[string]any{
+		"dispatched": false,
 	})
 }
 

@@ -37,6 +37,11 @@ backward compatibility.
   submit/query/history/cancel and native state normalization. Runtime does
   not branch on Scheduler names for business logic. Transport is orthogonal
   and owns bounded target I/O.
+- **Transport, Scheduler and Lifecycle are orthogonal**: files and commands,
+  jobs, and opening or closing the machine. A platform program overrides
+  `open`, `status` and `close` (`molq/lifecycle.py`, `lifecycle/`) and nothing
+  else; when to open or close, queueing, budgets, files and jobs are molq's
+  (`serve/machine.go`). A machine's state lives only in `clusters.machine`.
 - **No capability inventory, probing, feature negotiation or fallback.**
   Validation proves schema validity and exact representation only; real
   scheduling resources and permissions remain native decisions.
@@ -61,7 +66,7 @@ backward compatibility.
   copy or delete job files. Explicit legacy maintenance only removes proven
   duplicates on the serve host and verified imported sidecars.
 - **Cluster stores destination semantics only**: ID/name,
-  Scheduler/Transport binding, SSH alias, defaults and necessary site
+  Scheduler and Transport or lifecycle binding, SSH alias, defaults and necessary site
   launcher/dialect configuration. No cadence or notification policies.
 - **One registry normally has one active serve process**; temporary stdio is
   the no-service mode. Independent instances do not share

@@ -63,8 +63,8 @@ async def asubmit(
         token (str | None): HTTP bearer credential.
         timeout (float): Per-RPC response deadline in seconds.
         registry_id (str | None): Expected registry identity.
-        **definition (Any): Destination fields such as transport, defaults and
-            launcher. New local destinations default to local transport. Existing
+        **definition (Any): Destination fields such as transport, lifecycle,
+            capacity, defaults and launcher. New local destinations default to local transport. Existing
             bindings must match the supplied fields.
 
     Returns:
@@ -430,6 +430,21 @@ class AsyncCluster:
             definition=definition,
             expected_revision=expected_revision,
         )
+
+    async def close_machine(self) -> dict:
+        """Close the machine of a destination with a ``lifecycle`` now.
+
+        molq closes an idle machine by itself, and opens it again for the next
+        job. (``close`` releases this client's connection instead.)
+
+        Returns:
+            dict: The destination and the state of its machine.
+
+        Raises:
+            MolqError: The destination has unfinished jobs or no lifecycle, or
+                the RPC fails.
+        """
+        return await self.molq.rpc("clusters.close", cluster=self.name)
 
     async def remove(self, *, expected_revision: int) -> dict:
         """Remove a destination definition without cancelling native jobs.
