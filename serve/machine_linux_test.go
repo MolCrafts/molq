@@ -15,21 +15,26 @@ import (
 	"github.com/MolCrafts/molq/registry"
 )
 
-// lifecycleScript is a site's lifecycle whose machine is a file: $0.d/box. The
+// lifecycleScript is a site's lifecycle whose machines are files: $0.d/m.<id>. The
 // fake ssh of machineFixture then runs on this host what is meant for it.
 const lifecycleScript = `#!/bin/sh
 d=$0.d
-cat > "$d/request.$1"
+request=$(cat)
+echo "$request" > "$d/request.$1"
 echo "$1" >> "$d/calls"
+box=$d/m.$(sed 's/.*"id":"\([^"]*\)".*/\1/' <<EOF
+$request
+EOF
+)
 if [ -f "$d/answer.$1" ]; then cat "$d/answer.$1"; exit 0; fi
 case $1 in
 open)
-  [ -f "$d/box" ] || { echo made >> "$d/made"; : > "$d/box"; }
+  [ -f "$box" ] || { echo made >> "$d/made"; : > "$box"; }
   echo '{"result":{}}' ;;
 status)
-  if [ ! -f "$d/box" ]; then echo '{"result":{"state":"closed"}}'
+  if [ ! -f "$box" ]; then echo '{"result":{"state":"closed"}}'
   else echo '{"result":{"state":"open","connection":{"host":"10.0.0.1","port":2222,"user":"root"}}}'; fi ;;
-close) rm -f "$d/box"; echo '{"result":{}}' ;;
+close) rm -f "$box"; echo '{"result":{}}' ;;
 esac
 `
 
@@ -339,11 +344,11 @@ func TestLinkedProjectIsRefusedOnTheMachine(t *testing.T) {
 func TestTurnsOfMachines(t *testing.T) {
 	now := time.Now()
 	box := func(id, state string) registry.Machine {
-		return registry.Machine{ClusterID: id, State: state, Since: now.Unix(), Definition: map[string]any{
+		return registry.Machine{ID: id, ClusterID: id, State: state, Since: now.Unix(), Definition: map[string]any{
 			"capacity": map[string]any{"cpus": 4, "gpus": 1}, "lifecycle": map[string]any{"idle_seconds": 60}}}
 	}
 	row := func(id, cluster, state string) registry.Job {
-		return registry.Job{ID: id, ClusterID: cluster, State: state, Record: []byte("{}")}
+		return registry.Job{ID: id, ClusterID: cluster, Machine: cluster, State: state, Record: []byte("{}")}
 	}
 	for name, item := range map[string]struct {
 		rows     []registry.Job

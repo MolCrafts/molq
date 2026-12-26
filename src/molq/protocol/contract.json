@@ -504,10 +504,50 @@
         },
         "watchdog": {
           "$ref": "#/$defs/Watchdog"
+        },
+        "container": {
+          "$ref": "#/$defs/Container"
         }
       },
       "required": [
         "units"
+      ],
+      "additionalProperties": false
+    },
+    "Container": {
+      "type": "object",
+      "properties": {
+        "image": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^\\S+$"
+        },
+        "mounts": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "properties": {
+              "source": {
+                "type": "string",
+                "pattern": "^/"
+              },
+              "target": {
+                "type": "string",
+                "pattern": "^/"
+              }
+            },
+            "required": [
+              "source",
+              "target"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "image"
       ],
       "additionalProperties": false
     },

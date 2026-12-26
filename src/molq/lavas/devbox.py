@@ -9,8 +9,8 @@ A cluster definition runs it as its lifecycle::
                               "resource_group": "...", "user_group": "...",
                               "machine_type": ["..."], "image": "harbor.will/...:tag"}}}
 
-The size of the devbox is the cluster's ``capacity``. The devbox is found again
-by a label with the cluster ID, so nothing is stored here. Lavas gives each
+A job that names an image gets a devbox of its own. Each devbox is found again by
+a label with the ID molq gave it, so nothing is stored here. Lavas gives each
 devbox a login password; it is used once, to put an SSH key there.
 """
 
@@ -27,6 +27,7 @@ from urllib.parse import urlsplit
 
 from molq.errors import MolqError
 from molq.lavas.config import LavasConfig, invalid
+from molq.lavas.harbor import PIPELINE_PREFIX, Harbor, Refused, parse, run_tag
 from molq.lavas.http import (
     HTTPFailure,
     LavasHTTP,
@@ -54,16 +55,17 @@ SSH_SECONDS = 20
 
 
 class Devbox(Lifecycle):
-    """One devbox per cluster, owned by the configured Lavas account."""
+    """Devboxes owned by the configured Lavas account."""
 
     def __init__(self, config: Mapping[str, Any]) -> None:
         super().__init__(config)
         self.settings = LavasConfig.parse(config)
         self.http = LavasHTTP(self.settings)
 
-    def open(self, id: str, capacity: Capacity) -> None:
+    def open(self, id: str, capacity: Capacity, image: str | None) -> None:
         settings = self.settings
-        if not settings.image or not settings.machine_type:
+        image = self._pull_name(image) if image else settings.image
+        if not image or not settings.machine_type:
             raise invalid("image and machine_type are required to open a devbox")
         if "memory_bytes" not in capacity:
             raise invalid("the cluster's capacity needs memory_bytes")
@@ -75,9 +77,9 @@ class Devbox(Lifecycle):
             {
                 "Action": "CreateLLMDevBox",
                 "llm_devbox": {
-                    "Name": f"molq-{id[:8]}",
+                    "Name": f"molq-{id.removeprefix('molq-')[:8]}",
                     "Labels": {"managed-by": "molq", LABEL: id},
-                    "ContainerSpec": {"Image": settings.image},
+                    "ContainerSpec": {"Image": image},
                     "Resources": {
                         "Cpu": capacity["cpus"],
                         "Gpu": capacity.get("gpus", 0),
@@ -127,7 +129,7 @@ class Devbox(Lifecycle):
     # -- Lavas ------------------------------------------------------------------
 
     def _boxes(self, id: str) -> list[dict[str, Any]]:
-        """The devboxes of this cluster, newest first."""
+        """The devboxes with this ID, newest first."""
         result = self._call(
             "GET",
             {
@@ -145,6 +147,50 @@ class Devbox(Lifecycle):
             and item.get("Creator") == self.settings.owner
         ]
         return sorted(own, key=lambda item: str(item.get("CreateTime")), reverse=True)
+
+    def _pull_name(self, reference: str) -> str:
+        """The ``repo:tag`` Lavas pulls for an image a job named.
+
+        Lavas takes no digest. A pinned image is therefore opened only by a tag
+        that names exactly this digest: Harbor confirms it, or, in a private
+        project, the tag is derived from the content of the image.
+        """
+        harbor = Harbor(self.settings)
+        try:
+            wanted = harbor.canonical(reference)
+            if wanted.digest is None:
+                return wanted.tagged(str(wanted.tag))
+            tag = wanted.tag
+            try:
+                if tag is None:
+                    tag = run_tag(harbor.tags(wanted))
+                found = tag and harbor.digest(parse(wanted.tagged(tag)))
+            except HTTPFailure as error:
+                if error.status not in (401, 403) or not (tag or "").startswith(
+                    PIPELINE_PREFIX
+                ):
+                    raise
+                return wanted.tagged(str(tag))
+            if not tag or found != wanted.digest:
+                raise Refused("no tag in Harbor names this digest")
+            return wanted.tagged(tag)
+        except Refused as error:
+            raise MolqError("INVALID_INPUT", str(error), image=reference) from None
+        except HTTPFailure as error:
+            if error.status in (401, 403):
+                raise MolqError(
+                    "INVALID_INPUT",
+                    "Harbor does not show this project; name a pipeline-... tag "
+                    "with the digest, repo:tag@sha256:...",
+                    image=reference,
+                ) from None
+            raise MolqError(
+                "SCHEDULER_UNAVAILABLE", "Harbor did not answer", detail=str(error)
+            ) from None
+        except (NotSent, Uncertain) as error:
+            raise MolqError(
+                "SCHEDULER_UNAVAILABLE", "Harbor did not answer", detail=str(error)
+            ) from None
 
     def _check_owner(self) -> None:
         answer = self._call("VERIFY", {})

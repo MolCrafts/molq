@@ -113,7 +113,7 @@ func (q *jobQueue) advance(ctx context.Context) {
 		again := s.startQueued(startCtx, row, budget)
 		cancel()
 		s.Notify()
-		unreachable[row.ClusterID] = !again
+		unreachable[row.Machine] = !again
 	}
 	q.tend(ctx)
 	q.collect(ctx)
@@ -130,13 +130,13 @@ func (s *Service) startQueued(ctx context.Context, row registry.Job, budget budg
 	if err == nil {
 		need := demand{gpus: row.GPUs, cpus: row.CPUs}
 		if item.machine != nil {
-			need = *item.machine
+			need = item.size(record)
 		}
 		err = budget.check(need)
 	}
 	if err == nil {
 		var release func()
-		if release, err = s.acquire(ctx, row.ClusterID); err == nil {
+		if release, err = s.acquire(ctx, row.Machine); err == nil {
 			_, err = item.hand(ctx, row, record, true)
 			release()
 		}
@@ -188,18 +188,19 @@ func (s *Service) releasePlaces(ctx context.Context) {
 			(row.State == registry.Starting && time.Since(row.ChangedAt) < queueStartLimit) {
 			continue
 		}
-		if groups[row.ClusterID] == nil {
-			ids = append(ids, row.ClusterID)
+		if groups[row.Machine] == nil {
+			ids = append(ids, row.Machine)
 		}
-		groups[row.ClusterID] = append(groups[row.ClusterID], row)
+		groups[row.Machine] = append(groups[row.Machine], row)
 	}
-	runBatches(len(ids), func(i int) { s.releaseCluster(ctx, ids[i], groups[ids[i]]) })
+	runBatches(len(ids), func(i int) { s.releaseMachine(ctx, ids[i], groups[ids[i]]) })
 }
 
-func (s *Service) releaseCluster(ctx context.Context, id string, rows []registry.Job) {
+// releaseMachine asks about the jobs of one Cluster, or of one machine.
+func (s *Service) releaseMachine(ctx context.Context, id string, rows []registry.Job) {
 	queryCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
-	_, item, err := s.cluster(id)
+	_, item, err := s.cluster(rows[0].ClusterID)
 	if failure, ok := err.(*protocol.Error); ok && failure.Kind == "CLUSTER_NOT_FOUND" {
 		for _, row := range rows {
 			record, _ := readJobRecord(row)
@@ -255,7 +256,7 @@ func (s *Service) releaseCluster(ctx context.Context, id string, rows []registry
 		}
 	}
 	for project, rows := range projects {
-		jobs, err := item.Scheduler.QueryMany(queryCtx, natives[project], project)
+		jobs, err := item.at(rows[0], records[rows[0].ID]).QueryMany(queryCtx, natives[project], project)
 		if err != nil {
 			return
 		}

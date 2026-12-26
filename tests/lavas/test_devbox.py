@@ -45,8 +45,8 @@ def box(lavas, tmp_path, monkeypatch):
 def test_open_status_and_close(box):
     machine = Devbox(box.config)
     assert machine.status(ID) == {"state": "closed", "reason": ""}
-    machine.open(ID, CAPACITY)
-    machine.open(ID, CAPACITY)  # A repeated call finds the first devbox.
+    machine.open(ID, CAPACITY, None)
+    machine.open(ID, CAPACITY, None)  # A repeated call finds the first devbox.
     ((name, item),) = box.devboxes.items()
     assert item["Resources"] == {"Cpu": 16, "Gpu": 1, "Memory": 60}
     assert item["Labels"]["molq-cluster"] == ID and item["EnableSshAccess"] is True
@@ -81,7 +81,7 @@ def test_open_status_and_close(box):
 
 def test_an_ended_devbox_is_closed_and_an_unknown_state_is_not(box):
     machine = Devbox(box.config)
-    machine.open(ID, CAPACITY)
+    machine.open(ID, CAPACITY, None)
     (item,) = box.devboxes.values()
     item["State"] = "LLM_DEVBOX_STATE_EVICTED"
     assert machine.status(ID) == {"state": "closed", "reason": "Lavas state EVICTED"}
@@ -93,17 +93,17 @@ def test_a_devbox_opened_without_an_answer_is_found_again(box):
     machine = Devbox(box.config)
     box.mode = "drop"
     with pytest.raises(MolqError) as caught:
-        machine.open(ID, CAPACITY)
+        machine.open(ID, CAPACITY, None)
     assert caught.value.kind == "SCHEDULER_UNAVAILABLE"
-    machine.open(ID, CAPACITY)
+    machine.open(ID, CAPACITY, None)
     assert len(box.devboxes) == 1
 
 
 def test_another_account_opens_and_closes_nothing(box):
     machine = Devbox(box.config)
-    machine.open(ID, CAPACITY)
+    machine.open(ID, CAPACITY, None)
     box.username = "someone-else"
-    for call in (lambda: machine.open(ID, CAPACITY), lambda: machine.close(ID)):
+    for call in (lambda: machine.open(ID, CAPACITY, None), lambda: machine.close(ID)):
         with pytest.raises(MolqError) as caught:
             call()
         assert caught.value.kind == "PERMISSION_DENIED"
@@ -158,3 +158,48 @@ def test_the_program_answers_one_call(box, monkeypatch):
     assert refusal["kind"] == "INVALID_INPUT"
     monkeypatch.delenv(box.config["api_key_env"])
     assert ask("status")["error"]["kind"] == "AUTH_REQUIRED"
+
+
+DIGEST = "sha256:" + "a" * 64
+REPO = "harbor.will/me/task"
+
+
+@pytest.mark.parametrize(
+    ("image", "opened"),
+    [
+        (f"{REPO}:7", f"{REPO}:7"),
+        ("harbor.will.wq/me/task:7", f"{REPO}:7"),
+        (f"{REPO}@{DIGEST}", f"{REPO}:pipeline-1"),  # not by "latest" or "7"
+        (f"{REPO}:7@{DIGEST}", f"{REPO}:7"),
+        # A private project hides its digests; this tag is made from the content.
+        (f"harbor.will/own/x:pipeline-2@{DIGEST}", "harbor.will/own/x:pipeline-2"),
+    ],
+)
+def test_a_job_names_its_own_image(box, image, opened):
+    for tag in ("latest", "7", "pipeline-1"):
+        box.tag(REPO, tag, DIGEST)
+    box.private.add("own")
+    Devbox(box.config).open("molq-" + ID, CAPACITY, image)
+    (item,) = box.devboxes.values()
+    assert item["ContainerSpec"] == {"Image": opened}
+    assert item["Name"] == "molq-01234567"
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        "docker.io/me/task:7",
+        REPO,
+        f"{REPO}@{DIGEST}",  # nothing in Harbor
+        f"{REPO}:8@{DIGEST}",  # moved
+        f"harbor.will/own/x@{DIGEST}",
+        f"harbor.will/own/x:7@{DIGEST}",
+    ],
+)
+def test_an_image_lavas_cannot_be_sure_of_opens_nothing(box, image):
+    box.tag(REPO, "8", "sha256:" + "b" * 64)
+    box.private.add("own")
+    with pytest.raises(MolqError) as caught:
+        Devbox(box.config).open(ID, CAPACITY, image)
+    assert caught.value.kind == "INVALID_INPUT"
+    assert box.devboxes == {}

@@ -184,8 +184,28 @@ defs = {
             "env": env,
             "cwd": string,
             "watchdog": ref("Watchdog"),
+            "container": ref("Container"),
         },
         ["units"],
+    ),
+    # A machine of its own for one job. Only the lifecycle reads the image name;
+    # mounts are copied from the serve host to the machine before the job runs.
+    "Container": obj(
+        {
+            "image": {**string, "pattern": "^\\S+$", "maxLength": 512},
+            "mounts": {
+                "type": "array",
+                "maxItems": 64,
+                "items": obj(
+                    {
+                        "source": {"type": "string", "pattern": "^/"},
+                        "target": {"type": "string", "pattern": "^/"},
+                    },
+                    ["source", "target"],
+                ),
+            },
+        },
+        ["image"],
     ),
     "JobSpec": obj(
         {

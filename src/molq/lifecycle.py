@@ -1,4 +1,4 @@
-"""Open and close the machine behind a cluster: override three methods.
+"""Open and close the machines behind a cluster: override three methods.
 
 A cluster definition names a program as ``lifecycle.command``. molq runs it as
 ``<command> open|status|close`` with a JSON request on stdin and reads one JSON
@@ -8,7 +8,7 @@ SSH.
 
 Example:
     >>> class MyMachines(Lifecycle):  # doctest: +SKIP
-    ...     def open(self, id, capacity): ...
+    ...     def open(self, id, capacity, image): ...
     ...     def status(self, id): ...
     ...     def close(self, id): ...
     >>> main(MyMachines)  # doctest: +SKIP
@@ -48,7 +48,10 @@ def closed(reason: str = "") -> dict[str, Any]:
 
 
 class Lifecycle(ABC):
-    """The machine of one cluster; ``id`` is the cluster's ID.
+    """Machines, each with an ``id`` that molq chose.
+
+    A cluster has one for its jobs, and one more for each job that brings its
+    own image; every machine is opened, observed and closed by its ``id``.
 
     Args:
         config: The cluster's ``lifecycle.config``, which molq does not read.
@@ -65,8 +68,11 @@ class Lifecycle(ABC):
         self.config = config
 
     @abstractmethod
-    def open(self, id: str, capacity: Capacity) -> None:
-        """Ask for the machine. Do nothing if the cluster already has one."""
+    def open(self, id: str, capacity: Capacity, image: str | None) -> None:
+        """Ask for the machine ``id``. Do nothing if it already exists.
+
+        ``image`` is the one a job named, or ``None`` for the cluster's machine.
+        """
 
     @abstractmethod
     def status(self, id: str) -> dict[str, Any]:
@@ -87,7 +93,7 @@ def _answer(
     machine = factory(request["config"])
     match arguments:
         case ["open"]:
-            machine.open(request["id"], request["capacity"])
+            machine.open(request["id"], request["capacity"], request.get("image"))
         case ["status"]:
             return machine.status(request["id"])
         case ["close"]:

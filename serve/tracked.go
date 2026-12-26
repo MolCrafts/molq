@@ -41,15 +41,26 @@ func storeError(err error) error {
 }
 
 func (b *tracked) Validate(spec map[string]any) error {
+	if len(container(spec)) > 0 && b.machine == nil {
+		return protocol.Fail("INVALID_INPUT", "Only a Cluster whose machines molq opens can run a job in an image of its own", nil)
+	}
 	if err := b.Scheduler.Validate(spec); err != nil {
 		return err
 	}
 	return b.service.budget().check(b.demand(spec))
 }
 
+// size is what the machine of a job takes from the budgets.
+func (b *tracked) size(record jobRecord) demand {
+	if record.Machine != nil {
+		return machineDemand(&registry.Machine{Capacity: record.Machine.Capacity})
+	}
+	return *b.machine
+}
+
 // demand is what must fit the budgets before a job can start.
 func (b *tracked) demand(spec map[string]any) demand {
-	if b.machine != nil {
+	if b.machine != nil && len(container(spec)) == 0 {
 		return *b.machine
 	}
 	return demandOf(spec)
@@ -65,10 +76,17 @@ func (b *tracked) submit(ctx context.Context, params, spec map[string]any, direc
 		Directory: directory, Since: time.Now().UTC(), Name: stringField(mapValue(spec["scheduling"])["name"]),
 		Indices: arrayIndices(spec),
 	}}
-	row := registry.Job{ID: queuePrefix + path.Base(directory), ClusterID: b.cluster, Directory: directory,
+	row := registry.Job{ID: queuePrefix + path.Base(directory), ClusterID: b.cluster, Machine: b.cluster, Directory: directory,
 		State: registry.Waiting, RequestKey: submissionDigest(stringField(params["request_key"]))}
 	if row.RequestKey != "" {
 		record.Fingerprint = fingerprint("jobs.submit", params)
+	}
+	var err error
+	if record.Machine, err = b.describeMachine(spec); err != nil {
+		return nil, err
+	}
+	if record.Machine != nil {
+		row.Machine = row.ID
 	}
 	if b.machine != nil {
 		need = demand{} // The machine holds the place.
@@ -77,7 +95,6 @@ func (b *tracked) submit(ctx context.Context, params, spec map[string]any, direc
 	}
 	row.GPUs, row.CPUs = need.gpus, need.cpus
 	if row.State == registry.Waiting {
-		var err error
 		if record.Result, err = b.answer(groupJob(row.ID, b.waiting(ctx, row, record), record), record); err != nil {
 			return nil, err
 		}
@@ -150,7 +167,7 @@ func (b *tracked) refused(ctx context.Context, row registry.Job, record jobRecor
 // job starting; releasePlaces looks for it.
 func (b *tracked) hand(ctx context.Context, row registry.Job, record jobRecord, renamed bool) (map[string]any, error) {
 	if b.machine != nil {
-		if err := b.checkProject(ctx, row.Directory); err != nil {
+		if err := b.checkProject(ctx, row); err != nil {
 			return nil, err
 		}
 	}
@@ -158,7 +175,7 @@ func (b *tracked) hand(ctx context.Context, row registry.Job, record jobRecord, 
 	if err != nil {
 		return nil, err
 	}
-	job, err := b.Scheduler.Submit(ctx, spec, row.Directory)
+	job, err := b.at(row, record).Submit(ctx, spec, row.Directory)
 	if err != nil {
 		if failure, ok := err.(*protocol.Error); ok {
 			if id := stringField(failure.Context["native_id"]); id != "" && failure.Outcome != "not_applied" {
@@ -190,9 +207,9 @@ func (b *tracked) accept(row registry.Job, record *jobRecord, job scheduler.Job,
 }
 
 // checkProject does on the open machine what a submission could not do yet.
-func (b *tracked) checkProject(ctx context.Context, directory string) error {
-	project, _ := scheduler.RunLocation(directory)
-	physical, err := physicalProject(ctx, b.runner(), project, "")
+func (b *tracked) checkProject(ctx context.Context, row registry.Job) error {
+	project, _ := scheduler.RunLocation(row.Directory)
+	physical, err := physicalProject(ctx, b.runner(row), project, "")
 	if err == nil && physical != project {
 		err = protocol.Fail("INVALID_INPUT", "project_root is a link on this machine; submit with the physical path", map[string]any{"project_root": project, "physical": physical})
 	}
@@ -205,11 +222,12 @@ func (b *tracked) waiting(ctx context.Context, row registry.Job, record jobRecor
 	if b.machine == nil || row.Over() {
 		return jobs
 	}
-	machine, err := b.service.Registry.Machine(ctx, b.cluster)
+	machine, err := b.service.Registry.Machine(ctx, row.Machine)
 	if err != nil {
 		return jobs
 	}
-	diagnostic := map[string]any{"machine": machineState(machine), "gpus": b.machine.gpus, "cpus": b.machine.cpus}
+	size := b.size(record)
+	diagnostic := map[string]any{"machine": machineState(machine), "gpus": size.gpus, "cpus": size.cpus}
 	if machine.Failure != nil {
 		diagnostic["error"] = machine.Failure
 	} else if record.Failure != nil {
@@ -223,7 +241,7 @@ func (b *tracked) waiting(ctx context.Context, row registry.Job, record jobRecor
 
 // find looks for a job whose submission was interrupted.
 func (b *tracked) find(ctx context.Context, row registry.Job, record jobRecord) (jobRecord, bool) {
-	job, err := b.Scheduler.RecoverSubmission(ctx, record.Lookup)
+	job, err := b.at(row, record).RecoverSubmission(ctx, record.Lookup)
 	if err == nil {
 		if err = b.accept(row, &record, job, record.Result != nil); err == nil {
 			moved, err := b.service.moveJob(ctx, row, registry.Active, record)
@@ -286,26 +304,41 @@ func groupJob(id string, jobs []scheduler.Job, record jobRecord) scheduler.Job {
 	return scheduler.Job{NativeID: id, Members: jobs}
 }
 
-type jobQuery func(ctx context.Context, ids []string) (map[string]scheduler.Job, error)
+type jobQuery func(ctx context.Context, item scheduler.Scheduler, ids []string) (map[string]scheduler.Job, error)
 
 func (b *tracked) QueryMany(ctx context.Context, ids []string, projectRoot string) (map[string]scheduler.Job, error) {
-	return b.query(ctx, ids, func(ctx context.Context, ids []string) (map[string]scheduler.Job, error) {
-		return b.Scheduler.QueryMany(ctx, ids, projectRoot)
+	return b.query(ctx, ids, func(ctx context.Context, item scheduler.Scheduler, ids []string) (map[string]scheduler.Job, error) {
+		return item.QueryMany(ctx, ids, projectRoot)
 	})
 }
 
 func (b *tracked) History(ctx context.Context, ids []string) (map[string]scheduler.Job, error) {
-	return b.query(ctx, ids, b.Scheduler.History)
+	return b.query(ctx, ids, func(ctx context.Context, item scheduler.Scheduler, ids []string) (map[string]scheduler.Job, error) {
+		return item.History(ctx, ids)
+	})
 }
 
 // query answers for jobs in the queue itself and asks the Scheduler about the rest.
 func (b *tracked) query(ctx context.Context, ids []string, ask jobQuery) (map[string]scheduler.Job, error) {
 	own := map[string]scheduler.Job{}
-	renamed := map[string]string{}
-	var natives []string
+	// Two machines may give the same native ID, so each is asked on its own.
+	type place struct {
+		item    scheduler.Scheduler
+		natives []string
+		renamed map[string]string
+		row     registry.Job
+	}
+	places := map[string]*place{}
+	at := func(row registry.Job, record jobRecord) *place {
+		if places[row.Machine] == nil {
+			places[row.Machine] = &place{item: b.at(row, record), renamed: map[string]string{}, row: row}
+		}
+		return places[row.Machine]
+	}
 	for _, id := range ids {
 		if queueID(id) == "" {
-			natives = append(natives, id)
+			here := at(registry.Job{ClusterID: b.cluster, Machine: b.cluster}, jobRecord{})
+			here.natives = append(here.natives, id)
 			continue
 		}
 		row, record, err := b.entry(ctx, id)
@@ -315,13 +348,14 @@ func (b *tracked) query(ctx context.Context, ids []string, ask jobQuery) (map[st
 		if err != nil {
 			return nil, err
 		}
-		if job, ok := record.Final[id]; ok {
+		if job, ok := record.ends(row)[id]; ok {
 			own[id] = job
 			continue
 		}
 		if native, ok := record.Natives[id]; ok {
-			renamed[native.ID] = id
-			natives = append(natives, native.ID)
+			there := at(row, record)
+			there.natives = append(there.natives, native.ID)
+			there.renamed[native.ID] = id
 			own[id] = scheduler.Job{Incarnation: native.Incarnation}
 			continue
 		}
@@ -331,20 +365,23 @@ func (b *tracked) query(ctx context.Context, ids []string, ask jobQuery) (map[st
 			}
 		}
 	}
-	if len(natives) == 0 {
-		return own, nil
-	}
-	jobs, err := ask(ctx, natives)
-	if err != nil {
-		return nil, err
-	}
-	for native, id := range renamed {
-		job, ok := jobs[native]
-		expected := own[id].Incarnation
-		delete(jobs, native)
-		delete(own, id)
-		if ok {
-			own[id] = publicJob(job, id, expected)
+	jobs := map[string]scheduler.Job{}
+	for _, there := range places {
+		known, err := ask(ctx, there.item, there.natives)
+		if err != nil {
+			return nil, err
+		}
+		for native, id := range there.renamed {
+			job, ok := known[native]
+			expected := own[id].Incarnation
+			delete(known, native)
+			delete(own, id)
+			if ok {
+				own[id] = shown(there.row, publicJob(job, id, expected))
+			}
+		}
+		for id, job := range known {
+			jobs[id] = job
 		}
 	}
 	for id, job := range own {
@@ -440,7 +477,7 @@ func (b *tracked) merge(ctx context.Context, jobs []scheduler.Job, since time.Ti
 		if err != nil {
 			return nil, storeError(err)
 		}
-		for _, job := range record.Final {
+		for _, job := range record.ends(row) {
 			if include(job) {
 				own = append(own, job)
 			}
@@ -469,40 +506,33 @@ func (b *tracked) merge(ctx context.Context, jobs []scheduler.Job, since time.Ti
 	return append(out, own...), nil
 }
 
-// native returns the Scheduler's identity of a job, or the entry that shows
-// why it has none.
-func (b *tracked) native(ctx context.Context, job scheduler.Job) (scheduler.Job, *registry.Job, jobRecord, error) {
+// native returns the Scheduler's identity of a job, if it has one, and its row.
+func (b *tracked) native(ctx context.Context, job scheduler.Job) (scheduler.Job, bool, registry.Job, jobRecord, error) {
 	if queueID(job.NativeID) == "" {
-		return job, nil, jobRecord{}, nil
+		return job, true, registry.Job{ClusterID: b.cluster, Machine: b.cluster, State: registry.Active}, jobRecord{}, nil
 	}
 	row, record, err := b.entry(ctx, job.NativeID)
-	if err != nil {
-		return job, nil, record, err
-	}
 	native, ok := record.Natives[job.NativeID]
-	if !ok {
-		return job, &row, record, nil
+	if ok {
+		job.NativeID, job.Incarnation = native.ID, native.Incarnation
 	}
-	job.NativeID, job.Incarnation = native.ID, native.Incarnation
-	return job, nil, record, nil
+	return job, ok, row, record, err
 }
 
 // Cancel removes a waiting submission. Cancelling one member of
 // a waiting array removes the whole array, which is still one submission.
 func (b *tracked) Cancel(ctx context.Context, job scheduler.Job) (map[string]any, error) {
-	job, row, record, err := b.native(ctx, job)
-	if err != nil {
+	job, started, row, record, err := b.native(ctx, job)
+	switch {
+	case err != nil:
 		return nil, err
-	}
-	if row == nil {
-		return b.Scheduler.Cancel(ctx, job)
-	}
-	switch row.State {
-	case registry.Finished, registry.Ended:
+	case row.Over():
 		return map[string]any{"outcome": "already_terminal"}, nil
-	case registry.Waiting:
+	case started:
+		return b.at(row, record).Cancel(ctx, job)
+	case row.State == registry.Waiting:
 		record.finish("cancelled", nil)
-		moved, err := b.service.moveJob(ctx, *row, registry.Ended, record)
+		moved, err := b.service.moveJob(ctx, row, registry.Ended, record)
 		if err != nil {
 			return nil, storeError(err)
 		}
@@ -515,11 +545,11 @@ func (b *tracked) Cancel(ctx context.Context, job scheduler.Job) (map[string]any
 
 func (b *tracked) Requeue(ctx context.Context, job scheduler.Job) error {
 	known := job
-	job, waiting, _, err := b.native(ctx, job)
+	job, started, _, _, err := b.native(ctx, job)
 	if err != nil {
 		return err
 	}
-	if waiting != nil {
+	if !started {
 		return protocol.Fail("INVALID_INPUT", "The job has not started; submit it again instead", nil)
 	}
 	row, record, err := b.service.recorded(ctx, known)
@@ -528,7 +558,7 @@ func (b *tracked) Requeue(ctx context.Context, job scheduler.Job) error {
 	}
 	if row.Over() {
 		// The new run writes where the first one did.
-		if _, err := runFileScript(ctx, b.runner(), true, row.Directory, `for d do mkdir -p -- "$d" || exit 1; done`, record.directories(row)...); err != nil {
+		if _, err := runFileScript(ctx, b.runner(row), true, row.Directory, `for d do mkdir -p -- "$d" || exit 1; done`, record.directories(row)...); err != nil {
 			return err
 		}
 	}

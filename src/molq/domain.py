@@ -304,6 +304,35 @@ class Watchdog(Value):
 
 
 @dataclass(frozen=True)
+class Mount(Value):
+    """A file or directory that is copied to the machine of one job.
+
+    Args:
+        source (str): Absolute path where ``molq serve`` runs.
+        target (str): Absolute path on the machine. Changes there stay there.
+    """
+
+    source: str
+    target: str
+
+
+@dataclass(frozen=True)
+class Container(Value):
+    """A machine of its own for one job, in an image the job names.
+
+    Args:
+        image (str): Image name as the cluster's lifecycle program reads it.
+        mounts (tuple[Mount, ...] | None): Copied before the job runs.
+
+    Only a cluster with a ``lifecycle`` accepts it. What the job writes into its
+    run directory is copied back to the same path where ``molq serve`` runs.
+    """
+
+    image: str
+    mounts: tuple[Mount, ...] | None = None
+
+
+@dataclass(frozen=True)
 class Execution(Value):
     """One or more units with an optional compositional plan.
 
@@ -314,6 +343,7 @@ class Execution(Value):
         env (dict[str, str] | None): Execution-wide environment additions.
         cwd (str | None): Execution-wide target working directory.
         watchdog (Watchdog | None): Monitors that run beside the plan.
+        container (Container | None): A machine of its own, in this image.
     """
 
     units: tuple[ExecutionUnit, ...]
@@ -321,6 +351,7 @@ class Execution(Value):
     env: dict[str, str] | None = None
     cwd: str | None = None
     watchdog: Watchdog | None = None
+    container: Container | None = None
 
 
 @dataclass(frozen=True)

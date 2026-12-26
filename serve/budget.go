@@ -74,7 +74,7 @@ func demandOf(spec map[string]any) demand {
 // starts, a machine opens for one, or a machine closes that nobody uses. A
 // submission that lacks room keeps later ones from taking the resource it waits
 // for, and nothing else: a CPU-only job may pass one waiting for a GPU. An open
-// machine holds its whole capacity, and the jobs on it hold nothing. Clusters in
+// machine holds its whole capacity, and the jobs on it hold nothing. Machines in
 // unreachable failed a moment ago and wait for the next round.
 func nextTurn(rows []registry.Job, machines []registry.Machine, budget budgets, now time.Time, unreachable map[string]bool) registry.Turn {
 	var used demand
@@ -82,19 +82,24 @@ func nextTurn(rows []registry.Job, machines []registry.Machine, budget budgets, 
 	machine := map[string]*registry.Machine{}
 	for index := range machines {
 		item := &machines[index]
-		machine[item.ClusterID] = item
+		machine[item.ID] = item
 		if item.State != "" {
-			need := machineDemand(item.Definition)
+			need := machineDemand(item)
 			used.gpus += need.gpus
 			used.cpus += need.cpus
 		}
 	}
 	for _, row := range rows {
 		if row.State == registry.Waiting {
-			open[row.ID], pending[row.ClusterID] = true, true
+			open[row.ID], pending[row.Machine] = true, true
+			if target := machine[row.Machine]; target != nil && row.Alone() && target.State == "" {
+				if record, err := readJobRecord(row); err == nil && record.Machine != nil {
+					target.Capacity, target.Image = record.Machine.Capacity, record.Machine.Image
+				}
+			}
 			continue
 		}
-		busy[row.ClusterID] = true // Also with a finished job, whose output is still there.
+		busy[row.Machine] = true // Also with a finished job, whose output is still there.
 		if row.State != registry.Finished {
 			used.gpus += row.GPUs
 			used.cpus += row.CPUs
@@ -106,19 +111,19 @@ func nextTurn(rows []registry.Job, machines []registry.Machine, budget budgets, 
 		if row.State != registry.Waiting || dependsOnOpen(row, open) {
 			continue
 		}
-		need, target := demand{gpus: row.GPUs, cpus: row.CPUs}, machine[row.ClusterID]
+		need, target := demand{gpus: row.GPUs, cpus: row.CPUs}, machine[row.Machine]
 		if target != nil {
-			need = machineDemand(target.Definition)
+			need = machineDemand(target)
 		}
 		if budget.check(need) != nil {
 			return registry.Turn{Start: row.ID} // The budget was lowered: starting it reports the error.
 		}
 		gpus, cpus := budget.gpus > 0 && need.gpus > 0, budget.cpus > 0 && need.cpus > 0
 		if target == nil || target.State == "" {
-			short.gpus = short.gpus || (gpus && (unreachable[row.ClusterID] || used.gpus+need.gpus > budget.gpus))
-			short.cpus = short.cpus || (cpus && (unreachable[row.ClusterID] || used.cpus+need.cpus > budget.cpus))
+			short.gpus = short.gpus || (gpus && (unreachable[row.Machine] || used.gpus+need.gpus > budget.gpus))
+			short.cpus = short.cpus || (cpus && (unreachable[row.Machine] || used.cpus+need.cpus > budget.cpus))
 		}
-		if (gpus && short.gpus) || (cpus && short.cpus) || unreachable[row.ClusterID] {
+		if (gpus && short.gpus) || (cpus && short.cpus) || unreachable[row.Machine] {
 			continue
 		}
 		switch {
@@ -130,18 +135,21 @@ func nextTurn(rows []registry.Job, machines []registry.Machine, budget budgets, 
 	}
 	for index := range machines {
 		item := &machines[index]
-		if item.State == "" || item.State == closing || busy[item.ClusterID] || item.BusyUntil > now.Unix() {
+		if item.State == "" || item.State == closing || busy[item.ID] || item.BusyUntil > now.Unix() {
 			continue
 		}
-		need := machineDemand(item.Definition)
-		wanted := item.State == lifecycle.Open && !unreachable[item.ClusterID] &&
+		need := machineDemand(item)
+		wanted := item.State == lifecycle.Open && !unreachable[item.ID] &&
 			((short.gpus && need.gpus > 0) || (short.cpus && need.cpus > 0))
-		if pending[item.ClusterID] && !wanted {
+		if pending[item.ID] && !wanted {
 			continue
 		}
 		idle := defaultIdle
 		if seconds, ok := protocol.Int(mapValue(item.Definition["lifecycle"])["idle_seconds"]); ok {
 			idle = time.Duration(seconds) * time.Second
+		}
+		if item.ID != item.ClusterID {
+			idle = 0 // Its only job is over.
 		}
 		used := time.Unix(item.Since, 0)
 		if item.LastEnd.After(used) {
@@ -189,6 +197,8 @@ type jobRecord struct {
 	// Spec is kept until the Scheduler has the job.
 	Spec   map[string]any             `json:"spec,omitempty"`
 	Lookup scheduler.SubmissionLookup `json:"lookup"`
+	// Machine describes the one that is opened for this job alone.
+	Machine *jobMachine `json:"machine,omitempty"`
 	// Fingerprint tells a repeated submission from another one with its key.
 	Fingerprint string `json:"fingerprint,omitempty"`
 	Revision    int    `json:"revision,omitempty"`

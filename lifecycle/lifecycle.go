@@ -56,8 +56,14 @@ func Create(definition map[string]any) Command {
 	return command
 }
 
-func (c Command) Open(ctx context.Context, id string, capacity map[string]any) error {
-	_, err := c.call(ctx, "open", map[string]any{"id": id, "capacity": capacity})
+// Open asks for a machine of the given size. An empty image means the one of the
+// configuration.
+func (c Command) Open(ctx context.Context, id string, capacity map[string]any, image string) error {
+	request := map[string]any{"id": id, "capacity": capacity}
+	if image != "" {
+		request["image"] = image
+	}
+	_, err := c.call(ctx, "open", request)
 	return err
 }
 

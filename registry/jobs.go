@@ -24,6 +24,9 @@ type Job struct {
 	Seq       int64
 	ID        string
 	ClusterID string
+	// Machine is where the job runs: its Cluster, or, under the job's own ID, a
+	// machine that is opened for this job alone.
+	Machine   string
 	Directory string
 	State     string
 	GPUs      int
@@ -34,10 +37,13 @@ type Job struct {
 	Record     []byte
 }
 
+// Alone reports that a machine is opened for this job only.
+func (j Job) Alone() bool { return j.Machine != j.ClusterID }
+
 // Over reports that the job no longer runs.
 func (j Job) Over() bool { return j.State == Finished || j.State == Ended }
 
-const jobColumns = "seq, id, cluster_id, directory, state, gpus, cpus, changed_at, COALESCE(request_key, ''), record"
+const jobColumns = "seq, id, cluster_id, machine, directory, state, gpus, cpus, changed_at, COALESCE(request_key, ''), record"
 
 type queryer interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
@@ -53,7 +59,7 @@ func jobRows(ctx context.Context, db queryer, where string, args ...any) ([]Job,
 	for rows.Next() {
 		var item Job
 		var changed int64
-		if err := rows.Scan(&item.Seq, &item.ID, &item.ClusterID, &item.Directory, &item.State, &item.GPUs, &item.CPUs, &changed, &item.RequestKey, &item.Record); err != nil {
+		if err := rows.Scan(&item.Seq, &item.ID, &item.ClusterID, &item.Machine, &item.Directory, &item.State, &item.GPUs, &item.CPUs, &changed, &item.RequestKey, &item.Record); err != nil {
 			return nil, err
 		}
 		item.ChangedAt = time.Unix(changed, 0).UTC()
@@ -65,9 +71,9 @@ func jobRows(ctx context.Context, db queryer, where string, args ...any) ([]Job,
 // AddJob stores a submission, unless its request key is taken.
 func (r *Registry) AddJob(ctx context.Context, item Job) (bool, error) {
 	key := sql.NullString{String: item.RequestKey, Valid: item.RequestKey != ""}
-	result, err := r.db.ExecContext(ctx, `INSERT INTO jobs(id, cluster_id, directory, state, gpus, cpus, changed_at, request_key, record)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(request_key) DO NOTHING`,
-		item.ID, item.ClusterID, item.Directory, item.State, item.GPUs, item.CPUs, time.Now().Unix(), key, string(item.Record))
+	result, err := r.db.ExecContext(ctx, `INSERT INTO jobs(id, cluster_id, machine, directory, state, gpus, cpus, changed_at, request_key, record)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(request_key) DO NOTHING`,
+		item.ID, item.ClusterID, item.Machine, item.Directory, item.State, item.GPUs, item.CPUs, time.Now().Unix(), key, string(item.Record))
 	if err != nil {
 		return false, err
 	}

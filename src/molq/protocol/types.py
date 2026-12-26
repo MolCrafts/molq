@@ -167,6 +167,21 @@ class Execution(TypedDict):
     env: NotRequired[dict[str, str]]
     cwd: NotRequired[str]
     watchdog: NotRequired[Watchdog]
+    container: NotRequired[Container]
+
+
+class ContainermountsItem(TypedDict):
+    """Canonical wire shape."""
+
+    source: str
+    target: str
+
+
+class Container(TypedDict):
+    """Canonical wire shape."""
+
+    image: str
+    mounts: NotRequired[list[ContainermountsItem]]
 
 
 class JobSpec(TypedDict):

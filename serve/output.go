@@ -15,7 +15,6 @@ import (
 	"github.com/MolCrafts/molq/protocol"
 	"github.com/MolCrafts/molq/registry"
 	"github.com/MolCrafts/molq/scheduler"
-	"github.com/MolCrafts/molq/transport"
 )
 
 const (
@@ -96,7 +95,7 @@ func (b *tracked) removeFiles(ctx context.Context, row registry.Job, record jobR
 	if _, run := scheduler.RunLocation(row.Directory); run == "" {
 		return nil
 	}
-	_, err := runFileScript(ctx, b.runner(), true, row.Directory, removeFilesScript,
+	_, err := runFileScript(ctx, b.runner(row), true, row.Directory, removeFilesScript,
 		append([]string{row.Directory, strings.Join(keep, " ")}, record.folders()...)...)
 	return gone(err)
 }
@@ -115,7 +114,7 @@ func (b *tracked) readOutput(ctx context.Context, row registry.Job, record jobRe
 	files = map[string][]byte{}
 	var want []string
 	for {
-		data, err := runFileScript(ctx, b.runner(), false, row.Directory, readOutputScript,
+		data, err := runFileScript(ctx, b.runner(row), false, row.Directory, readOutputScript,
 			append([]string{row.Directory, strconv.Itoa(outputLimit), strings.Join(want, " ")}, record.folders()...)...)
 		if err != nil {
 			return nil, nil, gone(err)
@@ -162,10 +161,10 @@ func (q *jobQueue) collect(ctx context.Context) {
 		if row.State != registry.Finished {
 			continue
 		}
-		if groups[row.ClusterID] == nil {
-			ids = append(ids, row.ClusterID)
+		if groups[row.Machine] == nil {
+			ids = append(ids, row.Machine)
 		}
-		groups[row.ClusterID] = append(groups[row.ClusterID], row)
+		groups[row.Machine] = append(groups[row.Machine], row)
 	}
 	if err != nil || len(ids) == 0 {
 		q.collecting.Unlock()
@@ -200,16 +199,20 @@ func (s *Service) collectJob(ctx context.Context, row registry.Job) bool {
 		return true
 	}
 	if item.machine != nil {
-		if machine, err := s.Registry.Machine(ctx, row.ClusterID); err != nil || machine.State != lifecycle.Open {
+		if machine, err := s.Registry.Machine(ctx, row.Machine); err != nil || machine.State != lifecycle.Open {
 			if err == nil {
 				_, _ = s.moveJob(ctx, row, registry.Ended, record)
 			}
 			return true
 		}
 	}
-	jobCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+	limit := 2 * time.Minute
+	if row.Alone() {
+		limit += copyLimit
+	}
+	jobCtx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
-	release, err := s.acquire(jobCtx, row.ClusterID)
+	release, err := s.acquire(jobCtx, row.Machine)
 	if err != nil {
 		return false
 	}
@@ -218,12 +221,25 @@ func (s *Service) collectJob(ctx context.Context, row registry.Job) bool {
 	if err == nil {
 		err = s.Registry.StoreOutput(jobCtx, row.ID, files)
 	}
+	if err == nil && row.Alone() {
+		err = item.fetch(jobCtx, row, large)
+	}
 	if err == nil {
 		err = item.removeFiles(jobCtx, row, record, large)
 	}
-	record.Left = len(large) > 0 || err != nil
-	if err != nil && time.Since(row.ChangedAt) < collectLimit {
+	limit = collectLimit
+	if item.machine != nil {
+		limit = furnishLimit // It costs something while it is open.
+	}
+	if err != nil && time.Since(row.ChangedAt) < limit {
 		return !protocol.Transient(err)
+	}
+	record.Left = len(large) > 0 || err != nil
+	for id, job := range record.Final {
+		if err != nil { // What the job left may be incomplete: say so.
+			job.NativeDiagnostic = map[string]any{"error": asData(err)}
+			record.Final[id] = job
+		}
 	}
 	_, _ = s.moveJob(ctx, row, registry.Ended, record)
 	return true
@@ -277,26 +293,24 @@ func (s *Service) recorded(ctx context.Context, job scheduler.Job) (registry.Job
 // onRecord returns how the jobs of refs ended, by native ID, for those that did.
 func (s *Service) onRecord(ctx context.Context, refs []map[string]any) map[string]scheduler.Job {
 	out := map[string]scheduler.Job{}
-	records := map[string]jobRecord{}
+	ends := map[string]map[string]scheduler.Job{}
 	for _, ref := range refs {
 		run := stringField(ref["run_id"])
-		record, ok := records[run]
+		known, ok := ends[run]
 		if !ok {
 			row, err := s.Registry.Job(ctx, queuePrefix+run)
 			if err == nil && row.ClusterID == ref["cluster_id"] {
-				record, _ = readJobRecord(row)
+				record, _ := readJobRecord(row)
+				known = record.ends(row)
 			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 				continue
 			}
-			records[run] = record
+			ends[run] = known
 		}
 		id := stringField(ref["native_id"])
-		if job, ok := record.Final[id]; ok && matchesRef(job, ref) {
+		if job, ok := known[id]; ok && matchesRef(job, ref) {
 			out[id] = job
 		}
 	}
 	return out
 }
-
-// runner reaches the target of the Cluster.
-func (b *tracked) runner() transport.Transport { return b.service.runner(b.definition) }

@@ -211,7 +211,7 @@ func TestTheRegistryInUseIsUpgraded(t *testing.T) {
 
 func TestOutputGoesWithItsJob(t *testing.T) {
 	reg := open(t, filepath.Join(t.TempDir(), "registry.db"))
-	job := Job{ID: "molq-a", ClusterID: "c", State: Active, RequestKey: "k", Record: []byte("{}")}
+	job := Job{ID: "molq-a", ClusterID: "c", Machine: "c", State: Active, RequestKey: "k", Record: []byte("{}")}
 	for _, want := range []bool{true, false} {
 		if added, err := reg.AddJob(t.Context(), job); err != nil || added != want {
 			t.Fatalf("added = %v, %v", added, err)

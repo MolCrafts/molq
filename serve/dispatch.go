@@ -41,7 +41,7 @@ func (s *Service) cluster(name string) (map[string]any, *tracked, error) {
 		}
 		item = &tracked{Scheduler: native, service: s, cluster: id, definition: cluster}
 		if hasLifecycle(cluster) {
-			need := machineDemand(cluster)
+			need := machineDemand(&registry.Machine{Definition: cluster})
 			item.machine = &need
 		}
 		s.schedulers[id] = item
@@ -247,7 +247,11 @@ func (s *Service) submit(ctx context.Context, method string, params map[string]a
 		return nil, err
 	}
 	defer release()
-	project, err := s.resolveProject(ctx, cluster, stringField(params["project_root"]), stringField(params["project_scope"]))
+	where := cluster
+	if len(container(mapValue(params["spec"]))) > 0 {
+		where = nil // The results of a job with its own machine come to this computer.
+	}
+	project, err := s.resolveProject(ctx, where, stringField(params["project_root"]), stringField(params["project_scope"]))
 	if err != nil {
 		return nil, err
 	}
@@ -300,6 +304,7 @@ func (s *Service) plan(cluster map[string]any, item *tracked, params map[string]
 	if err != nil {
 		return nil, nil, err
 	}
+	item.fill(spec)
 	if err := item.Validate(spec); err != nil {
 		return nil, nil, err
 	}
@@ -466,21 +471,20 @@ func (s *Service) logs(ctx context.Context, params map[string]any) (any, error) 
 	if !ok {
 		limit = 262144
 	}
-	if _, run := scheduler.RunLocation(path.Dir(location)); run != "" {
-		_, name, _ := strings.Cut(location, "/"+run+"/")
-		run = queuePrefix + run
-		data, err := s.Registry.Output(ctx, run, name, offset, limit)
-		if errors.Is(err, os.ErrNotExist) {
-			if data, err = s.readLog(ctx, cluster, location, project, offset, limit); err != nil {
-				// It may have been brought in while this call looked for it.
-				if stored, storedErr := s.Registry.Output(ctx, run, name, offset, limit); storedErr == nil {
-					data, err = stored, nil
-				}
+	row, _, err := s.recorded(ctx, job)
+	if err != nil { // Not submitted by this molq: the files are all there is.
+		row = registry.Job{ClusterID: item.cluster, Machine: item.cluster}
+	}
+	_, name, _ := strings.Cut(location, "/"+stringField(ref["run_id"])+"/")
+	data, err := s.Registry.Output(ctx, row.ID, name, offset, limit)
+	if errors.Is(err, os.ErrNotExist) {
+		if data, err = s.readLog(ctx, item.runner(row), row.Machine, location, project, offset, limit); err != nil {
+			// It may have been brought in while this call looked for it.
+			if stored, storedErr := s.Registry.Output(ctx, row.ID, name, offset, limit); storedErr == nil {
+				data, err = stored, nil
 			}
 		}
-		return logChunk(offset, data, err)
 	}
-	data, err := s.readLog(ctx, cluster, location, project, offset, limit)
 	return logChunk(offset, data, err)
 }
 
@@ -491,13 +495,12 @@ func logChunk(offset int, data []byte, err error) (map[string]any, error) {
 	return map[string]any{"text": string(data), "next_offset": offset + len(data), "bytes_read": len(data)}, nil
 }
 
-func (s *Service) readLog(ctx context.Context, cluster map[string]any, location, project string, offset, limit int) ([]byte, error) {
-	release, err := s.acquire(ctx, stringField(cluster["id"]))
+func (s *Service) readLog(ctx context.Context, runner transport.Transport, machine, location, project string, offset, limit int) ([]byte, error) {
+	release, err := s.acquire(ctx, machine)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	runner := s.runner(cluster)
 	if project != "" {
 		resolved, err := resolveFilePath(ctx, runner, location, project)
 		if err != nil {

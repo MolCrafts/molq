@@ -35,6 +35,7 @@ var schema = []string{
 		seq INTEGER PRIMARY KEY,
 		id TEXT UNIQUE NOT NULL,
 		cluster_id TEXT NOT NULL,
+		machine TEXT NOT NULL,
 		directory TEXT NOT NULL,
 		state TEXT NOT NULL CHECK(state IN ('waiting','starting','active','finished','ended')),
 		gpus INTEGER NOT NULL,
@@ -45,6 +46,7 @@ var schema = []string{
 	)`,
 	`CREATE INDEX open_jobs ON jobs(seq) WHERE state<>'ended'`,
 	`CREATE INDEX cluster_jobs ON jobs(cluster_id, changed_at)`,
+	`CREATE INDEX machine_jobs ON jobs(machine, changed_at)`,
 	// What an ended job wrote, one row per file.
 	`CREATE TABLE job_output (
 		job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
@@ -82,7 +84,7 @@ var currentTables = map[string]string{
 	"settings":   "kind key value",
 	"clusters":   "id name definition revision",
 	"machines":   "id cluster_id record",
-	"jobs":       "seq id cluster_id directory state gpus cpus changed_at request_key record",
+	"jobs":       "seq id cluster_id machine directory state gpus cpus changed_at request_key record",
 	"job_output": "job_id name data",
 }
 
@@ -191,7 +193,7 @@ var before4 = []string{"ALTER TABLE clusters RENAME TO clusters4"}
 
 var after4 = []string{
 	"INSERT INTO clusters SELECT id, name, definition, revision FROM clusters4",
-	`INSERT INTO jobs(id, cluster_id, directory, state, gpus, cpus, changed_at, record)
-		SELECT id, cluster_id, directory, state, gpus, cpus, changed_at, record FROM job_queue WHERE state<>'ended' ORDER BY seq`,
+	`INSERT INTO jobs(id, cluster_id, machine, directory, state, gpus, cpus, changed_at, record)
+		SELECT id, cluster_id, cluster_id, directory, state, gpus, cpus, changed_at, record FROM job_queue WHERE state<>'ended' ORDER BY seq`,
 	"DROP TABLE clusters4", "DROP TABLE job_queue", "DROP TABLE submission_operations", "DROP TABLE schema_meta",
 }

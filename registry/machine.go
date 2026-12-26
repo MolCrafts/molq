@@ -31,14 +31,20 @@ type Machine struct {
 	BusyUntil int64          `json:"busy_until,omitempty"`
 	Address   map[string]any `json:"address,omitempty"`
 	Failure   map[string]any `json:"failure,omitempty"`
+	// Capacity and Image belong to the machine of a single job. Another one is
+	// as its Cluster describes it.
+	Capacity map[string]any `json:"capacity,omitempty"`
+	Image    string         `json:"image,omitempty"`
 
 	stored sql.NullString // the text this value was read from
 }
 
 func machineRows(ctx context.Context, db queryer, where string, args ...any) ([]Machine, error) {
-	rows, err := db.QueryContext(ctx, `SELECT c.id, c.id, c.definition, m.record,
-		(SELECT COALESCE(MAX(changed_at), 0) FROM jobs WHERE cluster_id=c.id AND state='ended')
-		FROM clusters c LEFT JOIN machines m ON m.id=c.id WHERE `+where, args...)
+	rows, err := db.QueryContext(ctx, `SELECT k.id, c.id, c.definition, m.record,
+		(SELECT COALESCE(MAX(changed_at), 0) FROM jobs WHERE machine=k.id AND state='ended')
+		FROM (SELECT id, id AS cluster_id FROM clusters UNION SELECT id, cluster_id FROM machines
+			UNION SELECT machine, cluster_id FROM jobs WHERE state<>'ended') k
+		JOIN clusters c ON c.id=k.cluster_id LEFT JOIN machines m ON m.id=k.id WHERE `+where, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -69,16 +75,17 @@ func machineRows(ctx context.Context, db queryer, where string, args ...any) ([]
 	return out, rows.Err()
 }
 
-// Machines returns the machine of every Cluster that has a lifecycle.
+// Machines returns the machine of every Cluster that has a lifecycle, and of
+// every open job that has one of its own.
 func (r *Registry) Machines(ctx context.Context) ([]Machine, error) {
 	return machineRows(ctx, r.db, "1")
 }
 
-// Machine returns the machine of one Cluster, closed if it has none.
-func (r *Registry) Machine(ctx context.Context, cluster string) (Machine, error) {
-	items, err := machineRows(ctx, r.db, "c.id=?", cluster)
+// Machine returns one machine. One that does not exist is closed.
+func (r *Registry) Machine(ctx context.Context, id string) (Machine, error) {
+	items, err := machineRows(ctx, r.db, "k.id=?", id)
 	if err != nil || len(items) == 0 {
-		return Machine{ID: cluster, ClusterID: cluster}, err
+		return Machine{ID: id}, err
 	}
 	return items[0], nil
 }
