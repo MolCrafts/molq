@@ -655,10 +655,42 @@
         },
         "bind": {
           "type": "boolean"
+        },
+        "gpus": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
         }
       },
       "required": [
         "cpus"
+      ],
+      "additionalProperties": false
+    },
+    "Lifecycle": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "config": {
+          "type": "object"
+        },
+        "idle_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 604800
+        }
+      },
+      "required": [
+        "command"
       ],
       "additionalProperties": false
     },
@@ -701,6 +733,9 @@
         },
         "capacity": {
           "$ref": "#/$defs/Capacity"
+        },
+        "lifecycle": {
+          "$ref": "#/$defs/Lifecycle"
         }
       },
       "required": [
@@ -763,6 +798,23 @@
               "scheduler": {
                 "const": "shell"
               }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "lifecycle"
+            ]
+          },
+          "then": {
+            "required": [
+              "capacity"
+            ],
+            "not": {
+              "required": [
+                "transport"
+              ]
             }
           }
         }
@@ -1317,6 +1369,9 @@
         "capacity": {
           "$ref": "#/$defs/Capacity"
         },
+        "lifecycle": {
+          "$ref": "#/$defs/Lifecycle"
+        },
         "id": {
           "type": "string",
           "minLength": 1,
@@ -1326,6 +1381,31 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 1000000
+        },
+        "machine": {
+          "type": "object",
+          "properties": {
+            "state": {
+              "enum": [
+                "opening",
+                "open",
+                "closing",
+                "closed"
+              ]
+            },
+            "since": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "error": {
+              "$ref": "#/$defs/ErrorData"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -1357,13 +1437,79 @@
           "type": "string",
           "maxLength": 1024,
           "pattern": "^[^-\\s][^\\s]*$"
+        },
+        "identity_file": {
+          "type": "string",
+          "maxLength": 1024,
+          "pattern": "^[^-\\s][^\\s]*$"
         }
       },
       "required": [
         "host"
       ],
       "additionalProperties": false,
-      "description": "SSH destination of a running allocation: ssh [-l user] [-p port] [-J proxy_jump] host."
+      "description": "SSH destination of a running allocation: ssh [-l user] [-p port] [-J proxy_jump] [-i identity_file] host."
+    },
+    "LifecycleReply": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "result": {
+              "type": "object",
+              "properties": {
+                "state": {
+                  "enum": [
+                    "opening",
+                    "open",
+                    "closed"
+                  ]
+                },
+                "connection": {
+                  "$ref": "#/$defs/Connection"
+                },
+                "reason": {
+                  "type": "string",
+                  "maxLength": 4096
+                }
+              },
+              "required": [],
+              "additionalProperties": false,
+              "if": {
+                "required": [
+                  "state"
+                ],
+                "properties": {
+                  "state": {
+                    "const": "open"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "connection"
+                ]
+              }
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/ErrorData"
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "additionalProperties": false
+        }
+      ]
     },
     "SchedulerJob": {
       "type": "object",
@@ -1571,6 +1717,20 @@
       "required": [
         "cluster",
         "expected_revision"
+      ],
+      "additionalProperties": false
+    },
+    "clusters.close": {
+      "type": "object",
+      "properties": {
+        "cluster": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "cluster"
       ],
       "additionalProperties": false
     },
@@ -2619,6 +2779,7 @@
     "clusters.register",
     "clusters.update",
     "clusters.remove",
+    "clusters.close",
     "config.set",
     "config.reload",
     "presets.set",

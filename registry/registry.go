@@ -13,7 +13,9 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = "4"
+const schemaVersion = "5"
+
+const machineColumn = "ALTER TABLE clusters ADD COLUMN machine TEXT"
 
 const incompatibleRegistry = "Registry file is not a molq registry"
 
@@ -81,7 +83,7 @@ func (r *Registry) initialize() error {
 	}
 	_ = rows.Close()
 	owned := map[string]bool{"schema_meta": true, "clusters": true, "submission_operations": true, "job_queue": true}
-	var upgrade, addQueue bool
+	var upgrade string
 	extra := false
 	for name := range tables {
 		if !owned[name] {
@@ -107,10 +109,13 @@ func (r *Registry) initialize() error {
 		}
 		err = rows.Err()
 		_ = rows.Close()
-		upgrade = meta["schema_version"] == "2" && !tables["submission_operations"]
-		addQueue = meta["schema_version"] == "3" && tables["submission_operations"]
-		current := meta["schema_version"] == schemaVersion && tables["submission_operations"] && tables["job_queue"]
-		if err != nil || (!upgrade && !addQueue && !current) || meta["registry_id"] == "" {
+		stored := meta["schema_version"]
+		known := stored == "2" && !tables["submission_operations"] || stored == "3" && tables["submission_operations"] ||
+			(stored == "4" || stored == schemaVersion) && tables["submission_operations"] && tables["job_queue"]
+		if stored != schemaVersion {
+			upgrade = stored
+		}
+		if err != nil || !known || meta["registry_id"] == "" {
 			return protocol.Fail("STATE_SCHEMA_INCOMPATIBLE", incompatibleRegistry, nil)
 		}
 		rows, err = r.db.Query("SELECT id, name, definition, revision FROM clusters LIMIT 0")
@@ -129,11 +134,8 @@ func (r *Registry) initialize() error {
 	if _, err := r.db.Exec("PRAGMA synchronous=FULL"); err != nil {
 		return protocol.Fail("STATE_BUSY", "Cannot configure durable submission receipts", nil)
 	}
-	if upgrade {
-		return r.migrateSubmissions()
-	}
-	if addQueue {
-		return r.upgradeQueue()
+	if upgrade != "" {
+		return r.upgradeSchema(upgrade)
 	}
 	if len(tables) > 0 {
 		rows, err := r.db.Query("SELECT key_digest, record, final, legacy FROM submission_operations LIMIT 0")
@@ -150,7 +152,7 @@ func (r *Registry) initialize() error {
 	if _, err := tx.Exec(`CREATE TABLE schema_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)`); err != nil {
 		return protocol.Fail("STATE_BUSY", "Cannot open registry configuration", nil)
 	}
-	if _, err := tx.Exec(`CREATE TABLE clusters(id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, definition TEXT NOT NULL, revision INTEGER NOT NULL)`); err != nil {
+	if _, err := tx.Exec(`CREATE TABLE clusters(id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, definition TEXT NOT NULL, revision INTEGER NOT NULL, machine TEXT)`); err != nil {
 		return protocol.Fail("STATE_BUSY", "Cannot open registry configuration", nil)
 	}
 	for _, table := range []string{submissionTable, queueTable} {

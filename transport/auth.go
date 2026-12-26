@@ -7,18 +7,28 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/MolCrafts/molq/protocol"
 )
 
-// SSHCommand is also used by rsync. An alias that already has a ControlPath
+// Destination is what follows the options on an ssh command line, and what
+// precedes the colon of an rsync operand.
+func (s SSH) Destination() string {
+	if s.Alias != "" {
+		return s.Alias
+	}
+	return s.Address.Host
+}
+
+// Command is also used by rsync. An alias that already has a ControlPath
 // keeps that OpenSSH master; molq does not override it and does not close it.
 // Without one, authentication and later I/O share a private ControlPath.
-func SSHCommand(alias string) ([]string, error) {
+func (s SSH) Command() ([]string, error) {
 	args := []string{"ssh", "-T", "-o", "BatchMode=yes"}
-	if userControlsMultiplexing(alias) {
+	if s.Alias != "" && userControlsMultiplexing(s.Alias) {
 		return args, nil
 	}
 	dir := filepath.Join(os.TempDir(), fmt.Sprintf("molq-ssh-%d", os.Getuid()))
@@ -29,8 +39,28 @@ func SSHCommand(alias string) ([]string, error) {
 	if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
 		return nil, protocol.Fail("TRANSPORT_UNAVAILABLE", "Unsafe SSH control directory", nil)
 	}
-	digest := sha256.Sum256([]byte(alias))
+	name := s.Alias
+	if name == "" {
+		name = fmt.Sprintf("%#v", s.Address)
+	}
+	digest := sha256.Sum256([]byte(name))
 	socket := filepath.Join(dir, fmt.Sprintf("%x", digest[:12]))
+	if at := s.Address; s.Alias == "" {
+		// The first host key of an opening is accepted and then held.
+		args = append(args, "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile="+socket+".hosts",
+			"-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15")
+		if at.Port != 0 {
+			args = append(args, "-p", strconv.Itoa(at.Port))
+		}
+		if at.IdentityFile != "" {
+			args = append(args, "-o", "IdentitiesOnly=yes")
+		}
+		for _, option := range [][2]string{{"-l", at.User}, {"-J", at.ProxyJump}, {"-i", at.IdentityFile}} {
+			if option[1] != "" {
+				args = append(args, option[0], option[1])
+			}
+		}
+	}
 	return append(args, "-o", "ControlMaster=auto", "-o", "ControlPersist=600", "-o", "ControlPath="+socket), nil
 }
 
@@ -73,13 +103,13 @@ func (s SSH) Authenticate(ctx context.Context, code string) error {
 	if err := os.WriteFile(askpass, []byte(script), 0o700); err != nil {
 		return err
 	}
-	args, err := SSHCommand(s.Alias)
+	args, err := s.Command()
 	if err != nil {
 		return err
 	}
 	// Put the interactive override first: OpenSSH uses the first option value.
 	args = append([]string{"ssh", "-o", "BatchMode=no", "-o", "NumberOfPasswordPrompts=1"}, args[1:]...)
-	args = append(args, "--", s.Alias, "true")
+	args = append(args, "--", s.Destination(), "true")
 	args = append([]string{"env", "SSH_ASKPASS=" + askpass, "SSH_ASKPASS_REQUIRE=force", "DISPLAY=:0"}, args...)
 	authCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()

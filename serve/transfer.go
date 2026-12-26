@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path"
+	"reflect"
 	"strings"
 	"time"
 
@@ -27,7 +28,7 @@ func (l location) ssh() bool { return l.transport["kind"] == "ssh" }
 // operand spells the location the way rsync reads it from the side that runs.
 func (l location) operand(remote bool) string {
 	if remote {
-		return stringField(l.transport["alias"]) + ":" + l.path
+		return transport.Create(l.transport).(transport.SSH).Destination() + ":" + l.path
 	}
 	if l.path == "" {
 		return "."
@@ -129,11 +130,11 @@ func transferRoute(sources []location, destination location) (transport.Transpor
 		operands = append(operands, source.operand(source.ssh()))
 	}
 	operands = append(operands, destination.operand(destination.ssh()))
-	alias := stringField(destination.transport["alias"])
+	remote := destination.transport
 	if sources[0].ssh() {
-		alias = stringField(sources[0].transport["alias"])
+		remote = sources[0].transport
 	}
-	sshArgs, err := transport.SSHCommand(alias)
+	sshArgs, err := transport.Create(remote).(transport.SSH).Command()
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -164,7 +165,10 @@ func (s *Service) location(ctx context.Context, value map[string]any) (location,
 	if err != nil {
 		return location{}, err
 	}
-	binding := clusterTransport(cluster)
+	binding, err := s.binding(ctx, cluster)
+	if err != nil {
+		return location{}, err
+	}
 	if binding["kind"] == "none" {
 		return location{}, protocol.Fail("TRANSPORT_UNAVAILABLE", "This cluster has no serve-side target transport", map[string]any{
 			"cluster": name, "transport": "none", "dispatched": false,
@@ -181,7 +185,7 @@ func (s *Service) location(ctx context.Context, value map[string]any) (location,
 // clusterPath makes a local-transport path absolute against the serve user's
 // home, the directory an SSH login would start in.
 func clusterPath(binding map[string]any, requested string) (string, error) {
-	if binding["kind"] == "ssh" || strings.HasPrefix(requested, "/") {
+	if binding["kind"] != "local" || strings.HasPrefix(requested, "/") {
 		return requested, nil
 	}
 	home, err := os.UserHomeDir()
@@ -216,7 +220,12 @@ func (s *Service) acquireTransfer(ctx context.Context, source, destination locat
 	return func() {}, nil
 }
 
+// clusterTransport is the Transport a Cluster is registered with. A lifecycle
+// stands for one: its machine has an address only while it is open (binding).
 func clusterTransport(cluster map[string]any) map[string]any {
+	if hasLifecycle(cluster) {
+		return map[string]any{"kind": "lifecycle"}
+	}
 	binding := mapValue(cluster["transport"])
 	if binding["kind"] == "ssh" {
 		return binding
@@ -228,5 +237,5 @@ func clusterTransport(cluster map[string]any) map[string]any {
 }
 
 func sameTransport(left, right map[string]any) bool {
-	return left["kind"] == right["kind"] && left["alias"] == right["alias"]
+	return reflect.DeepEqual(left, right)
 }

@@ -225,6 +225,15 @@ class Capacity(TypedDict):
     cpus: int
     memory_bytes: NotRequired[str]
     bind: NotRequired[bool]
+    gpus: NotRequired[int]
+
+
+class Lifecycle(TypedDict):
+    """Canonical wire shape."""
+
+    command: list[str]
+    config: NotRequired[dict[str, Any]]
+    idle_seconds: NotRequired[int]
 
 
 class ClusterDefinition(TypedDict):
@@ -238,6 +247,7 @@ class ClusterDefinition(TypedDict):
     pbs_dialect: NotRequired[Literal["openpbs"]]
     external: NotRequired[ExternalScheduler]
     capacity: NotRequired[Capacity]
+    lifecycle: NotRequired[Lifecycle]
 
 
 class ContainermountsItem(TypedDict):
@@ -395,6 +405,14 @@ class ObservationResult(TypedDict):
     resync: NotRequired[bool]
 
 
+class ClusterRecordmachine(TypedDict):
+    """Canonical wire shape."""
+
+    state: Literal["opening", "open", "closing", "closed"]
+    since: NotRequired[str]
+    error: NotRequired[ErrorData]
+
+
 class ClusterRecord(TypedDict):
     """Canonical wire shape."""
 
@@ -406,8 +424,10 @@ class ClusterRecord(TypedDict):
     pbs_dialect: NotRequired[Literal["openpbs"]]
     external: NotRequired[ExternalScheduler]
     capacity: NotRequired[Capacity]
+    lifecycle: NotRequired[Lifecycle]
     id: str
     revision: int
+    machine: NotRequired[ClusterRecordmachine]
 
 
 class Connection(TypedDict):
@@ -417,6 +437,30 @@ class Connection(TypedDict):
     user: NotRequired[str]
     port: NotRequired[int]
     proxy_jump: NotRequired[str]
+    identity_file: NotRequired[str]
+
+
+class LifecycleReply0result(TypedDict):
+    """Canonical wire shape."""
+
+    state: NotRequired[Literal["opening", "open", "closed"]]
+    connection: NotRequired[Connection]
+    reason: NotRequired[str]
+
+
+class LifecycleReply0(TypedDict):
+    """Canonical wire shape."""
+
+    result: LifecycleReply0result
+
+
+class LifecycleReply1(TypedDict):
+    """Canonical wire shape."""
+
+    error: ErrorData
+
+
+LifecycleReply = LifecycleReply0 | LifecycleReply1
 
 
 class SchedulerJob(TypedDict):
@@ -494,6 +538,12 @@ class ClustersRemoveParams(TypedDict):
 
     cluster: str
     expected_revision: int
+
+
+class ClustersCloseParams(TypedDict):
+    """Canonical wire shape."""
+
+    cluster: str
 
 
 class JobsValidateParams(TypedDict):

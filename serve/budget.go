@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MolCrafts/molq/lifecycle"
 	"github.com/MolCrafts/molq/protocol"
 	"github.com/MolCrafts/molq/registry"
 	"github.com/MolCrafts/molq/scheduler"
@@ -69,38 +70,86 @@ func demandOf(spec map[string]any) demand {
 	return need
 }
 
-// nextQueued picks the waiting submission that may start now, in submission
-// order. A submission that lacks room keeps later ones from taking the resource
-// it waits for, and nothing else: a CPU-only job may pass one waiting for a GPU.
-func nextQueued(rows []registry.QueueEntry, budget budgets) string {
+// nextTurn decides what happens next, in submission order: a waiting submission
+// starts, a machine opens for one, or a machine closes that nobody uses. A
+// submission that lacks room keeps later ones from taking the resource it waits
+// for, and nothing else: a CPU-only job may pass one waiting for a GPU. An open
+// machine holds its whole capacity, and the jobs on it hold nothing. Clusters in
+// unreachable failed a moment ago and wait for the next round.
+func nextTurn(rows []registry.QueueEntry, machines []registry.Machine, budget budgets, now time.Time, unreachable map[string]bool) registry.Turn {
 	var used demand
-	open := map[string]bool{}
+	open, pending, busy := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	machine := map[string]*registry.Machine{}
+	for index := range machines {
+		item := &machines[index]
+		machine[item.ClusterID] = item
+		if item.State != "" {
+			need := machineDemand(item.Definition)
+			used.gpus += need.gpus
+			used.cpus += need.cpus
+		}
+	}
 	for _, row := range rows {
 		if row.State == registry.QueueWaiting {
-			open[row.ID] = true
+			open[row.ID], pending[row.ClusterID] = true, true
 			continue
 		}
 		used.gpus += row.GPUs
 		used.cpus += row.CPUs
 		open[row.ID] = row.State == registry.QueueStarting
+		busy[row.ClusterID] = true
 	}
 	var short struct{ gpus, cpus bool }
 	for _, row := range rows {
 		if row.State != registry.QueueWaiting || dependsOnOpen(row, open) {
 			continue
 		}
-		if budget.check(demand{gpus: row.GPUs, cpus: row.CPUs}) != nil {
-			return row.ID // The budget was lowered: starting it reports the error.
+		need, target := demand{gpus: row.GPUs, cpus: row.CPUs}, machine[row.ClusterID]
+		if target != nil {
+			need = machineDemand(target.Definition)
 		}
-		gpus, cpus := budget.gpus > 0 && row.GPUs > 0, budget.cpus > 0 && row.CPUs > 0
-		short.gpus = short.gpus || (gpus && used.gpus+row.GPUs > budget.gpus)
-		short.cpus = short.cpus || (cpus && used.cpus+row.CPUs > budget.cpus)
-		if (gpus && short.gpus) || (cpus && short.cpus) {
+		if budget.check(need) != nil {
+			return registry.Turn{Start: row.ID} // The budget was lowered: starting it reports the error.
+		}
+		gpus, cpus := budget.gpus > 0 && need.gpus > 0, budget.cpus > 0 && need.cpus > 0
+		if target == nil || target.State == "" {
+			short.gpus = short.gpus || (gpus && (unreachable[row.ClusterID] || used.gpus+need.gpus > budget.gpus))
+			short.cpus = short.cpus || (cpus && (unreachable[row.ClusterID] || used.cpus+need.cpus > budget.cpus))
+		}
+		if (gpus && short.gpus) || (cpus && short.cpus) || unreachable[row.ClusterID] {
 			continue
 		}
-		return row.ID
+		switch {
+		case target == nil || target.State == lifecycle.Open:
+			return registry.Turn{Start: row.ID}
+		case target.State == "":
+			return registry.Turn{Machine: moved(target, lifecycle.Opening)}
+		}
 	}
-	return ""
+	for index := range machines {
+		item := &machines[index]
+		if item.State == "" || item.State == closing || busy[item.ClusterID] || item.BusyUntil > now.Unix() {
+			continue
+		}
+		need := machineDemand(item.Definition)
+		wanted := item.State == lifecycle.Open && !unreachable[item.ClusterID] &&
+			((short.gpus && need.gpus > 0) || (short.cpus && need.cpus > 0))
+		if pending[item.ClusterID] && !wanted {
+			continue
+		}
+		idle := defaultIdle
+		if seconds, ok := asInt(mapValue(item.Definition["lifecycle"])["idle_seconds"]); ok {
+			idle = time.Duration(seconds) * time.Second
+		}
+		used := time.Unix(item.Since, 0)
+		if item.LastEnd.After(used) {
+			used = item.LastEnd
+		}
+		if wanted || item.State == lifecycle.Opening || now.Sub(used) >= idle {
+			return registry.Turn{Machine: moved(item, closing)}
+		}
+	}
+	return registry.Turn{}
 }
 
 func dependsOnOpen(row registry.QueueEntry, open map[string]bool) bool {
@@ -144,6 +193,11 @@ type queueRecord struct {
 	Outcome string         `json:"outcome,omitempty"`
 	EndedAt string         `json:"ended_at,omitempty"`
 	Failure map[string]any `json:"failure,omitempty"`
+	// Final is how the jobs of a machine ended. The machine closes and takes
+	// their receipts along, so the queue keeps the answer.
+	Final map[string]scheduler.Job `json:"final,omitempty"`
+	// Lost marks a job without a process and without a receipt.
+	Lost bool `json:"lost,omitempty"`
 }
 
 func readQueueRecord(row registry.QueueEntry) (queueRecord, error) {

@@ -66,7 +66,7 @@ func (r *Registry) Mutate(definition map[string]any, key string, expectedRevisio
 		if err != nil {
 			return nil, protocol.Fail("INVALID_INPUT", "Cluster definition is not JSON", nil)
 		}
-		if _, err := tx.Exec("INSERT INTO clusters VALUES (?,?,?,1)", identity, definition["name"], string(encoded)); err != nil {
+		if _, err := tx.Exec("INSERT INTO clusters(id, name, definition, revision) VALUES (?,?,?,1)", identity, definition["name"], string(encoded)); err != nil {
 			return nil, registryWriteError(err)
 		}
 	} else {
@@ -78,6 +78,14 @@ func (r *Registry) Mutate(definition map[string]any, key string, expectedRevisio
 		revision, _ := asInt(old["revision"])
 		if expectedRevision == nil || revision != *expectedRevision {
 			return nil, protocol.Fail("CONFLICT", "Cluster revision changed", map[string]any{"current_revision": revision})
+		}
+		var machine sql.NullString
+		if err := tx.QueryRow("SELECT machine FROM clusters WHERE id=?", identity).Scan(&machine); err != nil {
+			return nil, protocol.Fail("STATE_BUSY", "Registry busy; retry this configuration operation", nil)
+		}
+		if machine.Valid {
+			// Without its definition nobody could close the machine again.
+			return nil, protocol.Fail("CONFLICT", "The machine of this Cluster is not closed; close it first", map[string]any{"cluster": key})
 		}
 		if definition == nil {
 			if _, err := tx.Exec("DELETE FROM clusters WHERE id=?", identity); err != nil {
@@ -148,7 +156,7 @@ func decodeCluster(id, definition string, revision int) (map[string]any, error) 
 
 func registryWriteError(err error) error {
 	var sqliteErr *sqlite.Error
-	if errors.As(err, &sqliteErr) && sqliteErr.Code() == 19 {
+	if errors.As(err, &sqliteErr) && sqliteErr.Code()&0xff == 19 { // SQLITE_CONSTRAINT and its extended codes
 		return protocol.Fail("CONFLICT", "Cluster name already registered", nil)
 	}
 	return protocol.Fail("STATE_BUSY", "Registry busy; retry this configuration operation", nil)

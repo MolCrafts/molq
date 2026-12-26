@@ -87,18 +87,26 @@ func readLegacyFile(dir *os.Root, name string) ([]byte, error) {
 	return body, err
 }
 
-func (r *Registry) migrateSubmissions() error {
-	records, err := r.legacySubmissions()
-	if err != nil {
-		return migrationFailure(err)
+// upgradeSchema brings a registry of an older schema to the current one.
+func (r *Registry) upgradeSchema(from string) error {
+	var records map[string]map[string][]byte
+	var err error
+	if from == "2" {
+		if records, err = r.legacySubmissions(); err != nil {
+			return migrationFailure(err)
+		}
 	}
 	tx, err := r.db.Begin()
 	if err != nil {
 		return migrationFailure(err)
 	}
 	defer tx.Rollback()
-	for _, table := range []string{submissionTable, queueTable} {
-		if _, err := tx.Exec(table); err != nil {
+	statements := []string{queueTable, machineColumn}
+	if from == "2" {
+		statements = append(statements, submissionTable)
+	}
+	for _, statement := range statements {
+		if _, err := tx.Exec(statement); err != nil {
 			return migrationFailure(err)
 		}
 	}

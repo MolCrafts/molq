@@ -41,8 +41,23 @@ type Transport interface {
 // Local runs commands on this machine without a shell.
 type Local struct{}
 
-// SSH invokes system OpenSSH. Connection setup stays in OpenSSH.
-type SSH struct{ Alias string }
+// SSH invokes system OpenSSH. Connection setup stays in OpenSSH. Alias is a
+// name OpenSSH resolves itself; a machine that was just opened has none, so it
+// is reached at Address instead.
+type SSH struct {
+	Alias   string
+	Address Address
+}
+
+// Address is an SSH destination outside the user's OpenSSH configuration.
+type Address struct {
+	Host, User, ProxyJump, IdentityFile string
+	Port                                int
+	// Opening names one opening of the machine. A later machine at the same
+	// address has other host keys, so each opening gets a connection and a
+	// known-hosts file of its own.
+	Opening string
+}
 
 // None binds a destination whose Scheduler owns all platform I/O itself.
 // The serve process performs no target command or file I/O for it.
@@ -50,14 +65,19 @@ type None struct{}
 
 // Create selects the configured transport.
 func Create(definition map[string]any) Transport {
+	word := func(source map[string]any, key string) string { text, _ := source[key].(string); return text }
 	switch definition["kind"] {
 	case "ssh":
-		alias, _ := definition["alias"].(string)
-		return SSH{Alias: alias}
-	case "none":
-		return None{}
+		if at, ok := definition["connection"].(map[string]any); ok {
+			port, _ := at["port"].(float64)
+			return SSH{Address: Address{Host: word(at, "host"), User: word(at, "user"), Port: int(port),
+				ProxyJump: word(at, "proxy_jump"), IdentityFile: word(at, "identity_file"), Opening: word(definition, "opening")}}
+		}
+		return SSH{Alias: word(definition, "alias")}
+	case "local":
+		return Local{}
 	}
-	return Local{}
+	return None{} // Never this host by default.
 }
 
 func noTarget() error {
@@ -122,11 +142,11 @@ func (Local) Run(ctx context.Context, argv []string, timeout time.Duration, inpu
 
 func (s SSH) Run(ctx context.Context, argv []string, timeout time.Duration, input []byte, hasInput bool) (Result, error) {
 	remote := shellJoin(argv)
-	args, err := SSHCommand(s.Alias)
+	args, err := s.Command()
 	if err != nil {
 		return Result{}, err
 	}
-	args = append(args, "--", s.Alias, remote)
+	args = append(args, "--", s.Destination(), remote)
 	result, err := (Local{}).Run(ctx, args, timeout, input, hasInput)
 	if err == nil && result.ReturnCode == 255 {
 		failure := sshFailure(result.Stderr)

@@ -17,7 +17,7 @@ func TestSubmissionMigrationAndExplicitPrune(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := reg.ID
-	if _, err := reg.db.Exec("DROP TABLE submission_operations; UPDATE schema_meta SET value='2' WHERE key='schema_version'"); err != nil {
+	if _, err := reg.db.Exec("DROP TABLE submission_operations; DROP TABLE job_queue; ALTER TABLE clusters DROP COLUMN machine; UPDATE schema_meta SET value='2' WHERE key='schema_version'"); err != nil {
 		t.Fatal(err)
 	}
 	if err := reg.Close(); err != nil {

@@ -3,9 +3,11 @@ package serve
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/MolCrafts/molq/lifecycle"
 	"github.com/MolCrafts/molq/protocol"
 	"github.com/MolCrafts/molq/registry"
 	"github.com/MolCrafts/molq/scheduler"
@@ -35,11 +37,13 @@ type budgetQueue struct {
 	done    chan struct{}
 	// refresh lets one caller at a time make the native queries that free places.
 	refresh sync.Mutex
+	wake    chan struct{}
+	calls   sync.WaitGroup // to the lifecycles of machines
 }
 
 func startQueue(s *Service) *budgetQueue {
 	ctx, cancel := context.WithCancel(context.Background())
-	q := &budgetQueue{service: s, cancel: cancel, done: make(chan struct{})}
+	q := &budgetQueue{service: s, cancel: cancel, done: make(chan struct{}), wake: make(chan struct{}, 1)}
 	go func() {
 		defer close(q.done)
 		ticker := time.NewTicker(queueInterval)
@@ -49,8 +53,9 @@ func startQueue(s *Service) *budgetQueue {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				q.advance(ctx)
+			case <-q.wake:
 			}
+			q.advance(ctx)
 		}
 	}()
 	return q
@@ -60,6 +65,15 @@ func startQueue(s *Service) *budgetQueue {
 func (q *budgetQueue) stop() {
 	q.cancel()
 	<-q.done
+	q.calls.Wait()
+}
+
+// nudge starts the next round now.
+func (q *budgetQueue) nudge() {
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
 }
 
 // budget reads the file each time, so an edit needs no restart. A file that
@@ -75,37 +89,53 @@ func (s *Service) budget() budgets {
 func (q *budgetQueue) advance(ctx context.Context) {
 	s := q.service
 	rows, err := s.Registry.OpenQueue(ctx)
-	if err != nil || len(rows) == 0 {
+	if err != nil {
 		return
 	}
+	if len(rows) == 0 {
+		machines, err := s.Registry.Machines(ctx)
+		if err != nil || !slices.ContainsFunc(machines, func(item registry.Machine) bool { return item.State != "" }) {
+			return
+		}
+	}
 	s.releasePlaces(ctx)
+	unreachable := map[string]bool{}
 	for ctx.Err() == nil {
 		budget := s.budget()
-		row, ok, err := s.Registry.ClaimQueued(ctx, func(rows []registry.QueueEntry) string { return nextQueued(rows, budget) })
+		row, ok, err := s.Registry.TakeTurn(ctx, func(rows []registry.QueueEntry, machines []registry.Machine) registry.Turn {
+			return nextTurn(rows, machines, budget, time.Now(), unreachable)
+		})
 		if err != nil || !ok {
 			break
+		}
+		if row.ID == "" {
+			s.Notify() // A machine opens or closes.
+			continue
 		}
 		// A started submission is finished even when serve is stopping.
 		startCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 120*time.Second)
 		again := s.startQueued(startCtx, row, budget)
 		cancel()
 		s.Notify()
-		if !again {
-			break
-		}
+		unreachable[row.ClusterID] = !again
 	}
+	q.tend(ctx)
 }
 
 // startQueued hands one claimed entry to its Scheduler. It reports false when
-// the Scheduler is out of reach, so the queue waits for the next round.
+// the Scheduler is out of reach, so its Cluster waits for the next round.
 func (s *Service) startQueued(ctx context.Context, row registry.QueueEntry, budget budgets) bool {
 	record, err := readQueueRecord(row)
-	if err == nil {
-		err = budget.check(demand{gpus: row.GPUs, cpus: row.CPUs})
-	}
 	var item *budgeted
 	if err == nil {
 		item, err = s.budgetedCluster(row.ClusterID)
+	}
+	if err == nil {
+		need := demand{gpus: row.GPUs, cpus: row.CPUs}
+		if item.machine != nil {
+			need = *item.machine
+		}
+		err = budget.check(need)
 	}
 	if err == nil {
 		var release func()
@@ -206,6 +236,24 @@ func (s *Service) releaseCluster(ctx context.Context, id string, rows []registry
 		return
 	}
 	defer release()
+	if item.machine != nil {
+		machine, err := s.Registry.Machine(ctx, id)
+		if err != nil {
+			return
+		}
+		if machine.State != lifecycle.Open {
+			// A machine closes only without jobs, so this one was lost with them.
+			for _, row := range rows {
+				record, _ := readQueueRecord(row)
+				record.keep(row, nil, "node_failure")
+				_, _ = s.moveQueued(ctx, row, registry.QueueEnded, record)
+			}
+			return
+		}
+	}
+	records := map[string]queueRecord{}
+	projects := map[string][]registry.QueueEntry{}
+	natives := map[string][]string{}
 	for _, row := range rows {
 		record, err := readQueueRecord(row)
 		if err != nil {
@@ -216,17 +264,63 @@ func (s *Service) releaseCluster(ctx context.Context, id string, rows []registry
 			continue
 		}
 		project, _ := scheduler.RunLocation(row.Directory)
-		natives := make([]string, 0, len(record.Natives))
+		records[row.ID] = record
+		projects[project] = append(projects[project], row)
 		for _, native := range record.Natives {
-			natives = append(natives, native.ID)
+			natives[project] = append(natives[project], native.ID)
 		}
-		jobs, err := item.Scheduler.QueryMany(queryCtx, natives, project)
+	}
+	for project, rows := range projects {
+		jobs, err := item.Scheduler.QueryMany(queryCtx, natives[project], project)
 		if err != nil {
 			return
 		}
-		if ended(record, jobs, time.Since(row.ChangedAt)) {
-			_, _ = s.moveQueued(ctx, row, registry.QueueEnded, record)
+		for _, row := range rows {
+			record := records[row.ID]
+			done := ended(record, jobs, time.Since(row.ChangedAt))
+			if item.machine != nil {
+				lost := record.unknown(jobs)
+				if lost != record.Lost {
+					record.Lost = lost
+					_, _ = s.moveQueued(ctx, row, registry.QueueActive, record)
+					continue
+				}
+				done = done || (lost && time.Since(row.ChangedAt) >= queueAbsentLimit)
+				if done {
+					record.keep(row, jobs, "failed")
+				}
+			}
+			if done {
+				_, _ = s.moveQueued(ctx, row, registry.QueueEnded, record)
+			}
 		}
+	}
+}
+
+// unknown reports a job that was killed before it could write its receipt.
+func (r queueRecord) unknown(jobs map[string]scheduler.Job) bool {
+	for _, native := range r.Natives {
+		if job, ok := jobs[native.ID]; ok && job.Incarnation == native.Incarnation && job.State == "unknown" {
+			return true
+		}
+	}
+	return false
+}
+
+// keep records how the jobs of a machine ended. A job nobody can tell about has
+// failed for the given reason.
+func (r *queueRecord) keep(row registry.QueueEntry, jobs map[string]scheduler.Job, reason string) {
+	row.State, r.Final = registry.QueueEnded, map[string]scheduler.Job{}
+	now := nowRFC3339()
+	for _, job := range r.jobs(row, budgets{}) {
+		public := job.NativeID
+		job.State, job.RawState, job.FailureReason, job.EndedAt = "failed", "MOLQ_LOST", reason, &now
+		if native, ok := r.Natives[public]; ok {
+			if known, ok := jobs[native.ID]; ok && known.Incarnation == native.Incarnation && scheduler.Terminal(known.State) {
+				job = publicJob(known, public, native.Incarnation)
+			}
+		}
+		r.Final[public] = job
 	}
 }
 

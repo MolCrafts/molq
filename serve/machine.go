@@ -1,0 +1,305 @@
+package serve
+
+import (
+	"context"
+	"fmt"
+	"path"
+	"reflect"
+	"strings"
+	"time"
+
+	"github.com/MolCrafts/molq/lifecycle"
+	"github.com/MolCrafts/molq/protocol"
+	"github.com/MolCrafts/molq/registry"
+	"github.com/MolCrafts/molq/transport"
+)
+
+const (
+	// How long an open machine stays without jobs when its Cluster does not say.
+	defaultIdle = 30 * time.Minute
+	// How long a machine may be missing after it was asked for.
+	machineSettle = 30 * time.Second
+	// One turn asks the lifecycle at most twice.
+	machineLease = 2*lifecycle.Limit + 30*time.Second
+)
+
+// machineCheck is how often an open machine is asked for. It is a variable for tests.
+var machineCheck = time.Minute
+
+func hasLifecycle(cluster map[string]any) bool { return cluster["lifecycle"] != nil }
+
+// machineDemand is what an open machine takes from the budgets of this machine;
+// the jobs on it take nothing more.
+func machineDemand(cluster map[string]any) demand {
+	capacity := mapValue(cluster["capacity"])
+	gpus, _ := asInt(capacity["gpus"])
+	cpus, _ := asInt(capacity["cpus"])
+	return demand{gpus: gpus, cpus: cpus}
+}
+
+// binding is the Transport definition that reaches a Cluster now. A Cluster
+// with a lifecycle has one only while its machine is open.
+func (s *Service) binding(ctx context.Context, cluster map[string]any) (map[string]any, error) {
+	if !hasLifecycle(cluster) {
+		return clusterTransport(cluster), nil
+	}
+	id := stringField(cluster["id"])
+	machine, err := s.Registry.Machine(ctx, id)
+	if err != nil {
+		return nil, queueStoreError(err)
+	}
+	if machine.State != lifecycle.Open {
+		return nil, protocol.Fail("TRANSPORT_UNAVAILABLE", "The machine of this Cluster is not open; it opens when a job is submitted", map[string]any{
+			"cluster": cluster["name"], "machine": machineState(machine), "dispatched": false,
+		})
+	}
+	return map[string]any{"kind": "ssh", "connection": machine.Address, "opening": fmt.Sprintf("%s-%d", id, machine.Since)}, nil
+}
+
+// runner is the Transport of a Cluster. It stays valid while machines come and go.
+func (s *Service) runner(cluster map[string]any) transport.Transport {
+	if hasLifecycle(cluster) {
+		return machineTransport{service: s, cluster: cluster}
+	}
+	return transport.Create(clusterTransport(cluster))
+}
+
+// machineTransport asks where the machine is at each call, so nothing keeps the
+// address of a closed one.
+type machineTransport struct {
+	service *Service
+	cluster map[string]any
+}
+
+func (m machineTransport) target(ctx context.Context) (transport.Transport, error) {
+	binding, err := m.service.binding(ctx, m.cluster)
+	if err != nil {
+		return nil, err
+	}
+	return transport.Create(binding), nil
+}
+
+func (m machineTransport) Run(ctx context.Context, argv []string, timeout time.Duration, input []byte, hasInput bool) (transport.Result, error) {
+	target, err := m.target(ctx)
+	if err != nil {
+		return transport.Result{}, err
+	}
+	return target.Run(ctx, argv, timeout, input, hasInput)
+}
+
+func (m machineTransport) Read(ctx context.Context, name string, offset, limit int) ([]byte, error) {
+	target, err := m.target(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return target.Read(ctx, name, offset, limit)
+}
+
+func (m machineTransport) Write(ctx context.Context, name string, data []byte, offset *int) error {
+	target, err := m.target(ctx)
+	if err != nil {
+		return err
+	}
+	return target.Write(ctx, name, data, offset)
+}
+
+const closing = "closing"
+
+// moved changes the state of a machine; "" is closed.
+func moved(machine *registry.Machine, state string) *registry.Machine {
+	machine.State, machine.Since, machine.Requested, machine.Checked = state, time.Now().Unix(), 0, 0
+	if state != lifecycle.Open {
+		machine.Address = nil
+	} else {
+		machine.Checked = machine.Since
+	}
+	return machine
+}
+
+func machineState(machine registry.Machine) string {
+	if machine.State == "" {
+		return lifecycle.Closed
+	}
+	return machine.State
+}
+
+// describe adds the state of the machine to a Cluster that has one.
+func (s *Service) describe(ctx context.Context, cluster map[string]any) (map[string]any, error) {
+	if !hasLifecycle(cluster) {
+		return cluster, nil
+	}
+	machine, err := s.Registry.Machine(ctx, stringField(cluster["id"]))
+	if err != nil {
+		return nil, queueStoreError(err)
+	}
+	value := map[string]any{"state": machineState(machine)}
+	if machine.State != "" {
+		value["since"] = time.Unix(machine.Since, 0).UTC().Format(time.RFC3339)
+	}
+	if machine.Failure != nil {
+		value["error"] = machine.Failure
+	}
+	cluster["machine"] = value
+	return cluster, nil
+}
+
+// closeCluster ends the machine now instead of after its idle time.
+func (s *Service) closeCluster(ctx context.Context, name string) (any, error) {
+	cluster, err := s.Registry.Get(name)
+	if err != nil {
+		return nil, err
+	}
+	if !hasLifecycle(cluster) || s.queue == nil {
+		return nil, protocol.Fail("INVALID_INPUT", "This Cluster has no machine that molq opens and closes", map[string]any{"cluster": name})
+	}
+	id := stringField(cluster["id"])
+	var refused error
+	_, _, err = s.Registry.TakeTurn(ctx, func(rows []registry.QueueEntry, machines []registry.Machine) registry.Turn {
+		unfinished := 0
+		for _, row := range rows {
+			if row.ClusterID == id {
+				unfinished++
+			}
+		}
+		if unfinished > 0 {
+			refused = protocol.Fail("CONFLICT", "The Cluster has unfinished jobs", map[string]any{"cluster": name, "unfinished": unfinished})
+			return registry.Turn{}
+		}
+		for index := range machines {
+			machine := &machines[index]
+			if machine.ClusterID != id || machine.State == "" || machine.State == closing {
+				continue
+			}
+			if machine.BusyUntil > time.Now().Unix() {
+				refused = protocol.Fail("STATE_BUSY", "The machine is being asked for right now; close it again in a moment", nil)
+				return registry.Turn{}
+			}
+			return registry.Turn{Machine: moved(machine, closing)}
+		}
+		return registry.Turn{}
+	})
+	if err != nil {
+		return nil, queueStoreError(err)
+	}
+	if refused != nil {
+		return nil, refused
+	}
+	s.queue.nudge()
+	return s.describe(ctx, cluster)
+}
+
+// tend talks to the lifecycle of every machine that is not closed, each in the
+// background, so a slow answer holds up no other Cluster.
+func (q *budgetQueue) tend(ctx context.Context) {
+	machines, err := q.service.Registry.Machines(ctx)
+	if err != nil {
+		return
+	}
+	for _, machine := range machines {
+		now := time.Now()
+		if machine.State == "" || machine.BusyUntil > now.Unix() ||
+			(machine.State == lifecycle.Open && now.Sub(time.Unix(machine.Checked, 0)) < machineCheck) {
+			continue
+		}
+		machine.BusyUntil = now.Add(machineLease).Unix()
+		if stored, err := q.service.Registry.StoreMachine(ctx, &machine); err != nil || !stored {
+			continue
+		}
+		q.calls.Go(func() {
+			before := machine.State
+			q.service.turnMachine(ctx, &machine)
+			machine.BusyUntil = 0
+			storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			_, _ = q.service.Registry.StoreMachine(storeCtx, &machine)
+			if machine.State != before {
+				q.service.Notify()
+				q.nudge()
+			}
+		})
+	}
+}
+
+// turnMachine brings one machine a step closer to what its state asks for.
+func (s *Service) turnMachine(ctx context.Context, machine *registry.Machine) {
+	definition := mapValue(machine.Definition["lifecycle"])
+	life := lifecycle.Create(definition)
+	var err error
+	switch machine.State {
+	case lifecycle.Opening:
+		if machine.Requested == 0 {
+			if err = life.Open(ctx, machine.ClusterID, mapValue(machine.Definition["capacity"])); err == nil {
+				machine.Requested = time.Now().Unix()
+			}
+		}
+	case closing:
+		err = life.Close(ctx, machine.ClusterID)
+	}
+	var status lifecycle.Status
+	if err == nil {
+		status, err = life.Status(ctx, machine.ClusterID)
+	}
+	if err != nil {
+		machine.Failure = asData(err)
+		if machine.State == lifecycle.Opening && !transient(err) {
+			s.failWaiting(ctx, machine.ClusterID, err)
+			moved(machine, closing) // Whatever was made of it must not stay.
+		}
+		return
+	}
+	machine.Failure, machine.Checked = nil, time.Now().Unix()
+	switch {
+	case machine.State == closing:
+		if status.State == lifecycle.Closed {
+			moved(machine, "")
+		}
+	case status.State == lifecycle.Open:
+		if machine.State != lifecycle.Open || !reflect.DeepEqual(machine.Address, status.Connection) {
+			moved(machine, lifecycle.Open)
+			machine.Address = status.Connection
+		}
+	case status.State == lifecycle.Closed && machine.State == lifecycle.Open:
+		moved(machine, closing) // It is lost, and releaseCluster ends its jobs.
+	case status.State == lifecycle.Closed && time.Since(time.Unix(machine.Requested, 0)) > machineSettle:
+		s.failWaiting(ctx, machine.ClusterID, protocol.Fail("TRANSPORT_UNAVAILABLE", "The machine ended before it was ready", map[string]any{"reason": status.Reason}))
+		moved(machine, closing)
+	}
+}
+
+// transient reports that the same call may succeed later.
+func transient(err error) bool {
+	failure, ok := err.(*protocol.Error)
+	if !ok {
+		return true
+	}
+	switch failure.Kind {
+	case "TRANSPORT_UNAVAILABLE", "SCHEDULER_UNAVAILABLE", "STATE_BUSY", "CONNECTION_TIMEOUT", "OUTCOME_UNKNOWN":
+		return true
+	}
+	return false
+}
+
+func (s *Service) failWaiting(ctx context.Context, cluster string, reason error) {
+	rows, err := s.Registry.OpenQueue(ctx)
+	if err != nil {
+		return
+	}
+	for _, row := range rows {
+		if row.ClusterID != cluster || row.State != registry.QueueWaiting {
+			continue
+		}
+		record, _ := readQueueRecord(row)
+		record.finish("failed", asData(reason))
+		_, _ = s.moveQueued(ctx, row, registry.QueueEnded, record)
+	}
+}
+
+// lexicalProject checks a project path as text. The machine may not be open
+// yet; hand checks there that the path is the physical one.
+func lexicalProject(requested, scope string) (string, error) {
+	requested = path.Clean(requested)
+	if scope != "" && scope != "/" && requested != path.Clean(scope) && !strings.HasPrefix(requested, path.Clean(scope)+"/") {
+		return "", protocol.Fail("INVALID_INPUT", "project_root is outside project_scope", nil)
+	}
+	return requested, nil
+}

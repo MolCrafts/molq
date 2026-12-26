@@ -184,6 +184,44 @@ func TestCapacityCountsMemory(t *testing.T) {
 	f.await(second, "succeeded")
 }
 
+func gpus(count int) []any {
+	return []any{map[string]any{"kind": "gpu", "quantity": count}}
+}
+
+func TestCapacityGivesEachJobItsOwnGPUs(t *testing.T) {
+	f := newCapacity(t, 1000)
+	f.shell.cluster["capacity"].(map[string]any)["bind"] = false
+	f.shell.cluster["capacity"].(map[string]any)["gpus"] = 3
+	command := "echo \"${CUDA_VISIBLE_DEVICES-unset}\"; sleep 60"
+	pair := f.submit("pair", command, map[string]any{"accelerators": gpus(2)})
+	f.await(pair, "running")
+	single := f.submit("single", command, map[string]any{"accelerators": gpus(1)})
+	f.await(single, "running")
+	waiting := f.submit("waiting", "echo $CUDA_VISIBLE_DEVICES", map[string]any{"accelerators": gpus(1)})
+	f.await(waiting, "queued")
+	pid, _ := strconv.Atoi(strings.Split(pair.Incarnation, ":")[0])
+	_ = syscall.Kill(-pid, syscall.SIGKILL) // its ticket stays behind and must count for nothing
+	f.await(waiting, "succeeded")
+	none := f.submit("none", "echo \"[${CUDA_VISIBLE_DEVICES-unset}]\"", nil)
+	f.await(none, "succeeded")
+	for job, want := range map[string]string{f.stdout(pair): "0,1", f.stdout(single): "2", f.stdout(waiting): "0", f.stdout(none): "[]"} {
+		if job != want {
+			t.Errorf("GPUs = %q, want %q", job, want)
+		}
+	}
+	if left, _ := filepath.Glob(filepath.Join(f.shell.state, "g.*")); len(left) != 1 {
+		t.Fatalf("GPU records of ended jobs stay: %v", left)
+	}
+}
+
+func TestCapacityWithoutGPUsLeavesTheVariableAlone(t *testing.T) {
+	t.Setenv("CUDA_VISIBLE_DEVICES", "7")
+	f := newCapacity(t, 1)
+	if job := f.await(f.submit("x", "echo $CUDA_VISIBLE_DEVICES", nil), "succeeded"); f.stdout(job) != "7" {
+		t.Fatalf("CUDA_VISIBLE_DEVICES = %q", f.stdout(job))
+	}
+}
+
 func TestCapacityCancelsAWaitingJobAndForgetsAKilledOne(t *testing.T) {
 	f := newCapacity(t, 1)
 	holder := f.submit("holder", "sleep 60", nil)
@@ -233,6 +271,21 @@ func TestCapacityRejectsWhatOneMachineCannotRepresent(t *testing.T) {
 		if test.scheduling != nil {
 			spec["scheduling"] = test.scheduling
 		}
+		if err := shell.Validate(spec); (err == nil) != test.accepted {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	shell = NewShell(nil, map[string]any{"capacity": map[string]any{"cpus": 8, "gpus": 2}})
+	for name, test := range map[string]struct {
+		accelerator map[string]any
+		accepted    bool
+	}{
+		"fits":  {map[string]any{"kind": "gpu", "quantity": 2, "scope": "node"}, true},
+		"many":  {map[string]any{"kind": "gpu", "quantity": 3}, false},
+		"model": {map[string]any{"kind": "gpu", "quantity": 1, "model": "a100"}, false},
+		"share": {map[string]any{"kind": "nvidia_mps", "quantity": 50}, false},
+	} {
+		spec := capacitySpec("x", "true", map[string]any{"accelerators": []any{test.accelerator}})
 		if err := shell.Validate(spec); (err == nil) != test.accepted {
 			t.Errorf("%s: %v", name, err)
 		}

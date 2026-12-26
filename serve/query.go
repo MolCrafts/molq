@@ -122,7 +122,7 @@ func (s *Service) listCluster(ctx context.Context, name, project, projectScope s
 		return nil, nil, protocol.Fail("INVALID_INPUT", "project_scope requires project_root", nil)
 	}
 	if project != "" {
-		project, err = resolveProject(ctx, cluster, project, projectScope)
+		project, err = s.resolveProject(ctx, cluster, project, projectScope)
 		if err != nil {
 			release()
 			return nil, nil, err

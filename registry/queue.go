@@ -96,10 +96,18 @@ func (r *Registry) ClusterQueue(ctx context.Context, cluster string) ([]QueueEnt
 	return queueRows(ctx, r.db, "cluster_id=?", cluster)
 }
 
-// ClaimQueued marks the waiting entry that choose names as starting. choose
-// sees every open entry and no other process can change them meanwhile, so two
-// serve processes never hand out the same place.
-func (r *Registry) ClaimQueued(ctx context.Context, choose func([]QueueEntry) string) (QueueEntry, bool, error) {
+// Turn is what the queue does next: start one waiting entry, or change one
+// machine. The zero value does nothing.
+type Turn struct {
+	Start   string
+	Machine *Machine
+}
+
+// TakeTurn lets choose decide on every open entry and machine, and carries the
+// decision out before anything else can change them. So two serve processes never
+// hand out the same place, and no entry starts on a machine that is closing. It
+// returns the entry that is starting now, and whether anything was done.
+func (r *Registry) TakeTurn(ctx context.Context, choose func([]QueueEntry, []Machine) Turn) (QueueEntry, bool, error) {
 	conn, err := r.db.Conn(ctx)
 	if err != nil {
 		return QueueEntry{}, false, err
@@ -118,23 +126,35 @@ func (r *Registry) ClaimQueued(ctx context.Context, choose func([]QueueEntry) st
 	if err != nil {
 		return QueueEntry{}, false, err
 	}
-	id := choose(rows)
-	for _, item := range rows {
-		if item.ID != id || item.State != QueueWaiting {
-			continue
-		}
-		now := time.Now().UTC()
-		if _, err := conn.ExecContext(ctx, "UPDATE job_queue SET state='starting', changed_at=? WHERE id=?", now.Unix(), id); err != nil {
-			return QueueEntry{}, false, err
-		}
-		if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-			return QueueEntry{}, false, err
-		}
-		done = true
-		item.State, item.ChangedAt = QueueStarting, now
-		return item, true, nil
+	machines, err := machineRows(ctx, conn, "1")
+	if err != nil {
+		return QueueEntry{}, false, err
 	}
-	return QueueEntry{}, false, nil
+	turn := choose(rows, machines)
+	var started QueueEntry
+	if turn.Machine != nil {
+		if stored, err := storeMachine(ctx, conn, turn.Machine); err != nil || !stored {
+			return QueueEntry{}, false, err
+		}
+	} else {
+		for _, item := range rows {
+			if item.ID == turn.Start && item.State == QueueWaiting {
+				started = item
+			}
+		}
+		if started.ID == "" {
+			return QueueEntry{}, false, nil
+		}
+		started.State, started.ChangedAt = QueueStarting, time.Now().UTC()
+		if _, err := conn.ExecContext(ctx, "UPDATE job_queue SET state='starting', changed_at=? WHERE id=?", started.ChangedAt.Unix(), started.ID); err != nil {
+			return QueueEntry{}, false, err
+		}
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return QueueEntry{}, false, err
+	}
+	done = true
+	return started, true, nil
 }
 
 // MoveQueued changes an entry's state and record if it is still in state from.
@@ -158,19 +178,4 @@ func (r *Registry) DropQueued(ctx context.Context, id string) error {
 func (r *Registry) PruneQueue(ctx context.Context, before time.Time) error {
 	_, err := r.db.ExecContext(ctx, "DELETE FROM job_queue WHERE state='ended' AND changed_at<?", before.Unix())
 	return err
-}
-
-// upgradeQueue adds the queue to a registry of schema 3.
-func (r *Registry) upgradeQueue() error {
-	tx, err := r.db.Begin()
-	if err != nil {
-		return migrationFailure(err)
-	}
-	defer tx.Rollback()
-	for _, statement := range []string{queueTable, "UPDATE schema_meta SET value='" + schemaVersion + "' WHERE key='schema_version'"} {
-		if _, err := tx.Exec(statement); err != nil {
-			return migrationFailure(err)
-		}
-	}
-	return tx.Commit()
 }

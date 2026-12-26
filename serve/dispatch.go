@@ -35,13 +35,19 @@ func (s *Service) cluster(name string) (map[string]any, scheduler.Scheduler, err
 	id, _ := cluster["id"].(string)
 	item := s.schedulers[id]
 	if item == nil {
-		target := transport.Create(mapValue(cluster["transport"]))
-		item, err = scheduler.Create(cluster, target)
+		item, err = scheduler.Create(cluster, s.runner(cluster))
 		if err != nil {
 			return nil, nil, err
 		}
 		if s.config != nil {
-			item = &budgeted{Scheduler: item, service: s, cluster: id}
+			wrapped := &budgeted{Scheduler: item, service: s, cluster: id}
+			if hasLifecycle(cluster) {
+				need := machineDemand(cluster)
+				wrapped.machine = &need
+			}
+			item = wrapped
+		} else if hasLifecycle(cluster) {
+			return nil, nil, protocol.Fail("INVALID_INPUT", "A Cluster with a lifecycle requires a configuration file", nil)
 		}
 		s.schedulers[id] = item
 	}
@@ -66,9 +72,21 @@ func (s *Service) dispatch(method string, params map[string]any) (any, error) {
 		}
 		return document, nil
 	case "clusters.list":
-		return s.Registry.List()
+		clusters, err := s.Registry.List()
+		for index := range clusters {
+			if err == nil {
+				clusters[index], err = s.describe(ctx, clusters[index])
+			}
+		}
+		return clusters, err
 	case "clusters.get":
-		return s.Registry.Get(stringField(params["cluster"]))
+		cluster, err := s.Registry.Get(stringField(params["cluster"]))
+		if err != nil {
+			return nil, err
+		}
+		return s.describe(ctx, cluster)
+	case "clusters.close":
+		return s.closeCluster(ctx, stringField(params["cluster"]))
 	case "clusters.register", "clusters.update", "clusters.remove":
 		return s.mutateCluster(method, params)
 	case "jobs.validate", "jobs.preview", "jobs.submit":
@@ -202,7 +220,7 @@ func closeSchedulers(items map[string]scheduler.Scheduler) {
 
 func cleanDefinition(source map[string]any) (map[string]any, error) {
 	definition := mapValue(deepCopy(source))
-	if definition["transport"] == nil {
+	if definition["transport"] == nil && !hasLifecycle(definition) {
 		definition["transport"] = map[string]any{"kind": "local"}
 	}
 	if definition["defaults"] == nil {
@@ -253,7 +271,7 @@ func (s *Service) submit(ctx context.Context, method string, params map[string]a
 		return nil, err
 	}
 	defer release()
-	project, err := resolveProject(ctx, cluster, stringField(params["project_root"]), stringField(params["project_scope"]))
+	project, err := s.resolveProject(ctx, cluster, stringField(params["project_root"]), stringField(params["project_scope"]))
 	if err != nil {
 		return nil, err
 	}
@@ -351,20 +369,17 @@ func validProjectPath(name string) bool {
 	return path.IsAbs(name) && path.Clean(name) != "/" && !strings.ContainsAny(name, "\r\n\x00")
 }
 
-func resolveProject(ctx context.Context, cluster map[string]any, requested, scope string) (string, error) {
+func (s *Service) resolveProject(ctx context.Context, cluster map[string]any, requested, scope string) (string, error) {
 	if !validProjectPath(requested) || (scope != "" && scope != "/" && !validProjectPath(scope)) {
 		return "", protocol.Fail("INVALID_INPUT", "project_root must be an absolute target project directory", nil)
 	}
-	runner := transport.Create(clusterTransport(cluster))
-	if _, ok := runner.(transport.None); ok {
-		// Without serve-side target I/O the project root stays lexical; the
-		// Scheduler validates it against its own platform storage.
-		requested = path.Clean(requested)
-		if scope != "" && scope != "/" && requested != path.Clean(scope) && !strings.HasPrefix(requested, path.Clean(scope)+"/") {
-			return "", protocol.Fail("INVALID_INPUT", "project_root is outside project_scope", nil)
-		}
-		return requested, nil
+	if hasLifecycle(cluster) || clusterTransport(cluster)["kind"] == "none" {
+		return lexicalProject(requested, scope)
 	}
+	return physicalProject(ctx, s.runner(cluster), requested, scope)
+}
+
+func physicalProject(ctx context.Context, runner transport.Transport, requested, scope string) (string, error) {
 	output, err := runFileScript(ctx, runner, false, requested,
 		resolvePathScript+`[ -d "$1" ] && resolve "$1" "$2"`, requested, scope)
 	if err != nil {
@@ -495,7 +510,7 @@ func (s *Service) readLog(ctx context.Context, cluster map[string]any, location,
 		return nil, err
 	}
 	defer release()
-	runner := transport.Create(clusterTransport(cluster))
+	runner := s.runner(cluster)
 	if project != "" {
 		resolved, err := resolveFilePath(ctx, runner, location, project)
 		if err != nil {

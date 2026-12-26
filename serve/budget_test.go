@@ -273,7 +273,7 @@ func TestInterruptedStartIsFoundAgain(t *testing.T) {
 	if err := f.service.Registry.Enqueue(t.Context(), row); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := f.service.Registry.ClaimQueued(t.Context(), func([]registry.QueueEntry) string { return row.ID }); err != nil || !ok {
+	if _, ok, err := f.service.Registry.TakeTurn(t.Context(), func([]registry.QueueEntry, []registry.Machine) registry.Turn { return registry.Turn{Start: row.ID} }); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
 	if _, ok := item.find(t.Context(), row, record); !ok {
@@ -320,8 +320,8 @@ func TestQueueOrder(t *testing.T) {
 		"an oversized one is not stuck":   {[]registry.QueueEntry{row("molq-a", "waiting", 2, 1), row("molq-b", "waiting", 1, 1)}, "molq-a"},
 		"a starting job holds its places": {[]registry.QueueEntry{row("x", "starting", 1, 1), row("molq-a", "waiting", 1, 1)}, ""},
 	} {
-		if got := nextQueued(item.rows, budget); got != item.want {
-			t.Errorf("%s: next = %q, want %q", name, got, item.want)
+		if got := nextTurn(item.rows, nil, budget, time.Now(), nil); got.Start != item.want || got.Machine != nil {
+			t.Errorf("%s: next = %q, want %q", name, got.Start, item.want)
 		}
 	}
 }

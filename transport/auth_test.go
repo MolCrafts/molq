@@ -18,7 +18,7 @@ func TestSSHCommandUsesConfiguredControlPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	args, err := SSHCommand("Arrhenius")
+	args, err := (SSH{Alias: "Arrhenius"}).Command()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,6 +28,40 @@ func TestSSHCommandUsesConfiguredControlPath(t *testing.T) {
 	}
 	if !strings.Contains(joined, "BatchMode=yes") {
 		t.Fatalf("args = %v", args)
+	}
+}
+
+func TestSSHByAddressKeepsHostKeysPerOpening(t *testing.T) {
+	requirePOSIX(t)
+	t.Setenv("TMPDIR", t.TempDir())
+	command := func(opening string) string {
+		target := Create(map[string]any{"kind": "ssh", "opening": opening, "connection": map[string]any{
+			"host": "10.0.0.1", "port": float64(31326), "user": "root", "identity_file": "/keys/molq"}}).(SSH)
+		if target.Destination() != "10.0.0.1" {
+			t.Fatalf("destination = %q", target.Destination())
+		}
+		args, err := target.Command()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(args, " ")
+	}
+	first := command("a")
+	for _, want := range []string{"-p 31326", "-l root", "-i /keys/molq", "BatchMode=yes", "StrictHostKeyChecking=accept-new", "ControlPath="} {
+		if !strings.Contains(first, want) {
+			t.Errorf("%q lacks %q", first, want)
+		}
+	}
+	if first != command("a") || first == command("b") {
+		t.Fatal("the connection must be shared within one opening and only there")
+	}
+}
+
+func TestUnknownTransportIsNeverThisHost(t *testing.T) {
+	for _, definition := range []map[string]any{nil, {"kind": "lifecycle"}} {
+		if _, err := Create(definition).Run(context.Background(), []string{"true"}, time.Second, nil, false); err == nil {
+			t.Fatalf("%v ran on this host", definition)
+		}
 	}
 }
 

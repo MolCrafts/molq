@@ -234,8 +234,24 @@ defs = {
             "cpus": positive,
             "memory_bytes": {"type": "string", "pattern": "^[1-9][0-9]{0,17}$"},
             "bind": {"type": "boolean"},
+            "gpus": positive,
         },
         ["cpus"],
+    ),
+    # Who opens and closes the machine of a Cluster. Its address comes from
+    # opening it, so it takes the place of a Transport.
+    "Lifecycle": obj(
+        {
+            "command": {
+                "type": "array",
+                "items": string,
+                "minItems": 1,
+                "maxItems": 64,
+            },
+            "config": {"type": "object"},
+            "idle_seconds": {"type": "integer", "minimum": 0, "maximum": 604800},
+        },
+        ["command"],
     ),
     "ClusterDefinition": obj(
         {
@@ -247,6 +263,7 @@ defs = {
             "pbs_dialect": {"enum": ["openpbs"]},
             "external": ref("ExternalScheduler"),
             "capacity": ref("Capacity"),
+            "lifecycle": ref("Lifecycle"),
         },
         ["name", "scheduler"],
     ),
@@ -315,6 +332,11 @@ defs["ClusterDefinition"]["allOf"] = [
     {
         "if": {"required": ["capacity"]},
         "then": {"properties": {"scheduler": {"const": "shell"}}},
+    },
+    # An open machine counts against the budgets with its whole capacity.
+    {
+        "if": {"required": ["lifecycle"]},
+        "then": {"required": ["capacity"], "not": {"required": ["transport"]}},
     },
 ]
 defs["SchedulingDefaults"] = obj(
@@ -481,6 +503,14 @@ defs.update(
                 **defs["ClusterDefinition"]["properties"],
                 "id": string,
                 "revision": positive,
+                "machine": obj(
+                    {
+                        "state": {"enum": ["opening", "open", "closing", "closed"]},
+                        "since": string,
+                        "error": ref("ErrorData"),
+                    },
+                    ["state"],
+                ),
             },
             ["name", "scheduler", "id", "revision"],
         ),
@@ -520,6 +550,7 @@ params = {
         {"cluster": string, "expected_revision": positive},
         ["cluster", "expected_revision"],
     ),
+    "clusters.close": obj({"cluster": string}, ["cluster"]),
     "jobs.validate": obj(
         {"cluster": string, "spec": ref("JobSpec"), "presets": preset_names},
         ["cluster", "spec"],
@@ -765,6 +796,7 @@ mutations = [
     "clusters.register",
     "clusters.update",
     "clusters.remove",
+    "clusters.close",
     "config.set",
     "config.reload",
     "presets.set",
@@ -799,13 +831,39 @@ defs["Connection"] = obj(
         "user": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$"},
         "port": {"type": "integer", "minimum": 1, "maximum": 65535},
         "proxy_jump": _ssh_word,
+        "identity_file": _ssh_word,
     },
     ["host"],
 )
 defs["Connection"]["description"] = (
     "SSH destination of a running allocation: ssh [-l user] [-p port] "
-    "[-J proxy_jump] host."
+    "[-J proxy_jump] [-i identity_file] host."
 )
+# What a lifecycle command prints: the answer to one call, or why it failed.
+defs["LifecycleReply"] = {
+    "oneOf": [
+        obj(
+            {
+                "result": {
+                    **obj(
+                        {
+                            "state": {"enum": ["opening", "open", "closed"]},
+                            "connection": ref("Connection"),
+                            "reason": {"type": "string", "maxLength": 4096},
+                        }
+                    ),
+                    "if": {
+                        "required": ["state"],
+                        "properties": {"state": {"const": "open"}},
+                    },
+                    "then": {"required": ["connection"]},
+                }
+            },
+            ["result"],
+        ),
+        obj({"error": ref("ErrorData")}, ["error"]),
+    ]
+}
 
 # External Scheduler plugin protocol: serve process <-> one child process.
 scheduler_plugin = plugin_methods(defs, obj, ref, string, identifier, file_path)

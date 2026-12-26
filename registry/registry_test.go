@@ -101,7 +101,7 @@ func TestCorruptClusterDefinitionReturnsStructuredError(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer reg.Close()
-			if _, err := reg.db.Exec("INSERT INTO clusters VALUES ('broken','broken',?,1)", definition); err != nil {
+			if _, err := reg.db.Exec("INSERT INTO clusters(id, name, definition, revision) VALUES ('broken','broken',?,1)", definition); err != nil {
 				t.Fatal(err)
 			}
 			_, err = reg.Get("broken")
@@ -120,6 +120,54 @@ func TestCorruptClusterDefinitionReturnsStructuredError(t *testing.T) {
 	}
 }
 
+func TestSchema4GainsTheMachine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.db")
+	reg, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cluster, err := reg.Mutate(map[string]any{"name": "box", "lifecycle": map[string]any{}}, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.db.Exec("ALTER TABLE clusters DROP COLUMN machine; UPDATE schema_meta SET value='4' WHERE key='schema_version'"); err != nil {
+		t.Fatal(err)
+	}
+	reg.Close()
+	if reg, err = Open(path); err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	id := cluster["id"].(string)
+	first, err := reg.Machine(t.Context(), id)
+	if err != nil || first.State != "" || first.Definition == nil {
+		t.Fatalf("machine = %+v, %v", first, err)
+	}
+	second := first
+	first.State = "opening"
+	if ok, err := reg.StoreMachine(t.Context(), &first); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	second.State = "opening"
+	if ok, err := reg.StoreMachine(t.Context(), &second); err != nil || ok {
+		t.Fatal("two callers opened one machine", ok, err)
+	}
+	revision := 1
+	for _, definition := range []map[string]any{nil, {"name": "other", "lifecycle": map[string]any{}}} {
+		_, err := reg.Mutate(definition, "box", &revision)
+		if failure, ok := err.(*protocol.Error); !ok || failure.Kind != "CONFLICT" {
+			t.Fatalf("a cluster with a machine was changed: %v", err)
+		}
+	}
+	first.State = ""
+	if ok, err := reg.StoreMachine(t.Context(), &first); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if _, err := reg.Mutate(nil, "box", &revision); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSchema3GainsTheJobQueue(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "registry.db")
 	reg, err := Open(path)
@@ -127,7 +175,7 @@ func TestSchema3GainsTheJobQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := reg.ID
-	if _, err := reg.db.Exec("DROP TABLE job_queue; UPDATE schema_meta SET value='3' WHERE key='schema_version'"); err != nil {
+	if _, err := reg.db.Exec("DROP TABLE job_queue; ALTER TABLE clusters DROP COLUMN machine; UPDATE schema_meta SET value='3' WHERE key='schema_version'"); err != nil {
 		t.Fatal(err)
 	}
 	reg.Close()
