@@ -55,7 +55,8 @@ def test_open_status_and_close(box):
     assert machine.status(ID) == {"state": "opening"}
     item["State"] = "LLM_DEVBOX_STATE_RUNNING"
     (box.tools / "starting").touch()
-    assert machine.status(ID) == {"state": "opening"}
+    assert machine.status(ID)["state"] == "open"  # molq waits until it answers.
+    assert not (box.tools / "installed").exists()
     (box.tools / "starting").unlink()
     key = Path.home() / ".ssh" / "molq-lavas"
     connection = {

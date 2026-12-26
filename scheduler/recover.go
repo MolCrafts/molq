@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -102,7 +103,7 @@ func (s *Slurm) RecoverSubmission(ctx context.Context, lookup SubmissionLookup) 
 		}
 		members := make([]Job, 0, len(found))
 		for _, index := range lookup.Indices {
-			if member, ok := found[parent+"_"+itoa(index)]; ok {
+			if member, ok := found[parent+"_"+strconv.Itoa(index)]; ok {
 				members = append(members, member)
 			}
 		}

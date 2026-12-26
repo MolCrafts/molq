@@ -31,7 +31,7 @@ func (s SSH) Command() ([]string, error) {
 	if s.Alias != "" && userControlsMultiplexing(s.Alias) {
 		return args, nil
 	}
-	dir := filepath.Join(os.TempDir(), fmt.Sprintf("molq-ssh-%d", os.Getuid()))
+	dir := controlDirectory()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
@@ -43,8 +43,7 @@ func (s SSH) Command() ([]string, error) {
 	if name == "" {
 		name = fmt.Sprintf("%#v", s.Address)
 	}
-	digest := sha256.Sum256([]byte(name))
-	socket := filepath.Join(dir, fmt.Sprintf("%x", digest[:12]))
+	socket := filepath.Join(dir, socketName(name))
 	if at := s.Address; s.Alias == "" {
 		// The first host key of an opening is accepted and then held.
 		args = append(args, "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile="+socket+".hosts",
@@ -62,6 +61,22 @@ func (s SSH) Command() ([]string, error) {
 		}
 	}
 	return append(args, "-o", "ControlMaster=auto", "-o", "ControlPersist=600", "-o", "ControlPath="+socket), nil
+}
+
+func socketName(destination string) string {
+	digest := sha256.Sum256([]byte(destination))
+	return fmt.Sprintf("%x", digest[:12])
+}
+
+// Forget removes the known host key of a machine that is gone.
+func Forget(definition map[string]any) {
+	if target, ok := Create(definition).(SSH); ok && target.Alias == "" {
+		_ = os.Remove(filepath.Join(controlDirectory(), socketName(fmt.Sprintf("%#v", target.Address))+".hosts"))
+	}
+}
+
+func controlDirectory() string {
+	return filepath.Join(os.TempDir(), fmt.Sprintf("molq-ssh-%d", os.Getuid()))
 }
 
 // userControlsMultiplexing reports whether OpenSSH already has a ControlPath

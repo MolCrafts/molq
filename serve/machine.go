@@ -19,6 +19,8 @@ const (
 	defaultIdle = 30 * time.Minute
 	// How long a machine may be missing after it was asked for.
 	machineSettle = 30 * time.Second
+	// How long a machine that runs may refuse connections.
+	reachLimit = 10 * time.Minute
 	// One turn asks the lifecycle at most twice.
 	machineLease = 2*lifecycle.Limit + 30*time.Second
 )
@@ -32,8 +34,8 @@ func hasLifecycle(cluster map[string]any) bool { return cluster["lifecycle"] != 
 // the jobs on it take nothing more.
 func machineDemand(cluster map[string]any) demand {
 	capacity := mapValue(cluster["capacity"])
-	gpus, _ := asInt(capacity["gpus"])
-	cpus, _ := asInt(capacity["cpus"])
+	gpus, _ := protocol.Int(capacity["gpus"])
+	cpus, _ := protocol.Int(capacity["cpus"])
 	return demand{gpus: gpus, cpus: cpus}
 }
 
@@ -53,7 +55,11 @@ func (s *Service) binding(ctx context.Context, cluster map[string]any) (map[stri
 			"cluster": cluster["name"], "machine": machineState(machine), "dispatched": false,
 		})
 	}
-	return map[string]any{"kind": "ssh", "connection": machine.Address, "opening": fmt.Sprintf("%s-%d", id, machine.Since)}, nil
+	return machineBinding(machine), nil
+}
+
+func machineBinding(machine registry.Machine) map[string]any {
+	return map[string]any{"kind": "ssh", "connection": machine.Address, "opening": fmt.Sprintf("%s-%d", machine.ClusterID, machine.Requested)}
 }
 
 // runner is the Transport of a Cluster. It stays valid while machines come and go.
@@ -107,11 +113,12 @@ const closing = "closing"
 
 // moved changes the state of a machine; "" is closed.
 func moved(machine *registry.Machine, state string) *registry.Machine {
-	machine.State, machine.Since, machine.Requested, machine.Checked = state, time.Now().Unix(), 0, 0
-	if state != lifecycle.Open {
-		machine.Address = nil
-	} else {
+	machine.State, machine.Since, machine.Reported, machine.Checked = state, time.Now().Unix(), 0, 0
+	switch state {
+	case lifecycle.Open:
 		machine.Checked = machine.Since
+	case lifecycle.Opening:
+		machine.Requested, machine.Address = 0, nil
 	}
 	return machine
 }
@@ -206,6 +213,7 @@ func (q *budgetQueue) tend(ctx context.Context) {
 			continue
 		}
 		q.calls.Go(func() {
+			defer recovered("a lifecycle call", nil)
 			before := machine.State
 			q.service.turnMachine(ctx, &machine)
 			machine.BusyUntil = 0
@@ -241,7 +249,7 @@ func (s *Service) turnMachine(ctx context.Context, machine *registry.Machine) {
 	}
 	if err != nil {
 		machine.Failure = asData(err)
-		if machine.State == lifecycle.Opening && !transient(err) {
+		if machine.State == lifecycle.Opening && !protocol.Transient(err) {
 			s.failWaiting(ctx, machine.ClusterID, err)
 			moved(machine, closing) // Whatever was made of it must not stay.
 		}
@@ -251,13 +259,30 @@ func (s *Service) turnMachine(ctx context.Context, machine *registry.Machine) {
 	switch {
 	case machine.State == closing:
 		if status.State == lifecycle.Closed {
+			if machine.Address != nil {
+				transport.Forget(machineBinding(*machine))
+			}
 			moved(machine, "")
 		}
 	case status.State == lifecycle.Open:
-		if machine.State != lifecycle.Open || !reflect.DeepEqual(machine.Address, status.Connection) {
-			moved(machine, lifecycle.Open)
-			machine.Address = status.Connection
+		if machine.State == lifecycle.Open && reflect.DeepEqual(machine.Address, status.Connection) {
+			return
 		}
+		machine.Address = status.Connection
+		if machine.State == lifecycle.Opening {
+			if machine.Reported == 0 {
+				machine.Reported = time.Now().Unix()
+			}
+			if err := usable(ctx, transport.Create(machineBinding(*machine))); err != nil {
+				machine.Failure = asData(err)
+				if !protocol.Transient(err) || time.Since(time.Unix(machine.Reported, 0)) > reachLimit {
+					s.failWaiting(ctx, machine.ClusterID, err)
+					moved(machine, closing)
+				}
+				return
+			}
+		}
+		moved(machine, lifecycle.Open)
 	case status.State == lifecycle.Closed && machine.State == lifecycle.Open:
 		moved(machine, closing) // It is lost, and releaseCluster ends its jobs.
 	case status.State == lifecycle.Closed && time.Since(time.Unix(machine.Requested, 0)) > machineSettle:
@@ -266,17 +291,18 @@ func (s *Service) turnMachine(ctx context.Context, machine *registry.Machine) {
 	}
 }
 
-// transient reports that the same call may succeed later.
-func transient(err error) bool {
-	failure, ok := err.(*protocol.Error)
-	if !ok {
-		return true
+// usable checks that a machine which just opened answers and has what a job
+// needs. Its image comes from the user, so the answer names what is missing.
+func usable(ctx context.Context, machine transport.Transport) error {
+	result, err := machine.Run(ctx, []string{"sh", "-c", `for tool do command -v "$tool" >/dev/null || printf '%s ' "$tool"; done`,
+		"sh", "bash", "ps", "flock", "taskset", "lscpu"}, 30*time.Second, nil, false)
+	if err != nil {
+		return err
 	}
-	switch failure.Kind {
-	case "TRANSPORT_UNAVAILABLE", "SCHEDULER_UNAVAILABLE", "STATE_BUSY", "CONNECTION_TIMEOUT", "OUTCOME_UNKNOWN":
-		return true
+	if missing := strings.Fields(result.Text()); result.ReturnCode != 0 || len(missing) > 0 {
+		return protocol.Fail("INVALID_INPUT", "The image of the machine lacks programs that jobs need", map[string]any{"missing": missing})
 	}
-	return false
+	return nil
 }
 
 func (s *Service) failWaiting(ctx context.Context, cluster string, reason error) {

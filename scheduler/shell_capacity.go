@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"math/big"
+	"strconv"
 	"strings"
 
 	"github.com/MolCrafts/molq/protocol"
@@ -168,7 +169,7 @@ molq_limit() {
 // capacity returns the CPUs and memory a Shell target shares, or false.
 func (s *Shell) capacity() (cpus int, memory *big.Int, ok bool) {
 	declared := mapAny(s.cluster["capacity"])
-	if cpus, ok = AsInt(declared["cpus"]); !ok {
+	if cpus, ok = protocol.Int(declared["cpus"]); !ok {
 		return 0, nil, false
 	}
 	return cpus, bytesOf(declared["memory_bytes"]), true
@@ -186,7 +187,7 @@ func bytesOf(value any) *big.Int {
 // gpuCapacity is the number of GPUs the target declares; zero means that molq
 // leaves them alone.
 func (s *Shell) gpuCapacity() int {
-	gpus, _ := AsInt(mapAny(s.cluster["capacity"])["gpus"])
+	gpus, _ := protocol.Int(mapAny(s.cluster["capacity"])["gpus"])
 	return gpus
 }
 
@@ -200,7 +201,7 @@ func requestedGPUs(spec map[string]any) (int, error) {
 		if item["kind"] != "gpu" || nonempty(item["model"]) {
 			return 0, unsupported("A Shell capacity gives whole GPUs, without a model or a share")
 		}
-		quantity, _ := AsInt(item["quantity"])
+		quantity, _ := protocol.Int(item["quantity"])
 		total += quantity
 	}
 	return total, nil
@@ -210,13 +211,13 @@ func requestedGPUs(spec map[string]any) (int, error) {
 func request(spec map[string]any) (cpus int, memory *big.Int, seconds int) {
 	resources := mapAny(spec["resources"])
 	cpus, tasks := 1, 1
-	if value, ok := AsInt(resources["cpus_per_task"]); ok {
+	if value, ok := protocol.Int(resources["cpus_per_task"]); ok {
 		cpus = value
 	}
-	if value, ok := AsInt(resources["tasks"]); ok {
+	if value, ok := protocol.Int(resources["tasks"]); ok {
 		tasks = value
 	}
-	seconds, _ = AsInt(resources["time_limit_seconds"])
+	seconds, _ = protocol.Int(resources["time_limit_seconds"])
 	return cpus * tasks, bytesOf(resources["memory_bytes"]), seconds
 }
 
@@ -231,7 +232,7 @@ func (s *Shell) validateCapacity(spec map[string]any) error {
 				return unsupported("The Shell capacity declares no GPUs")
 			}
 		case "nodes":
-			if nodes, _ := AsInt(value); nodes != 1 {
+			if nodes, _ := protocol.Int(value); nodes != 1 {
 				return unsupported("A Shell target is one node")
 			}
 		default:
@@ -278,9 +279,9 @@ func (s *Shell) allocationLines(spec map[string]any) string {
 	if mapAny(s.cluster["capacity"])["bind"] == false {
 		bind = "0"
 	}
-	lines := []string{"molq_allocate " + strings.Join([]string{itoa(cpus), memory.String(), itoa(limit), memoryLimit.String(), `"` + s.state + `"`, bind, itoa(gpus), itoa(s.gpuCapacity())}, " ")}
+	lines := []string{"molq_allocate " + strings.Join([]string{strconv.Itoa(cpus), memory.String(), strconv.Itoa(limit), memoryLimit.String(), `"` + s.state + `"`, bind, strconv.Itoa(gpus), strconv.Itoa(s.gpuCapacity())}, " ")}
 	if seconds > 0 {
-		lines = append(lines, "molq_limit "+itoa(seconds)+" & molq_limit_pid=$!; disown")
+		lines = append(lines, "molq_limit "+strconv.Itoa(seconds)+" & molq_limit_pid=$!; disown")
 	}
 	return strings.Join(lines, "\n") + "\n"
 }

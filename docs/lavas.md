@@ -39,10 +39,11 @@ says how molq decides that. The devbox is exactly as large as `capacity`.
 | Call | What it does |
 |---|---|
 | `open` | Checks that the API key belongs to `owner`. Creates a devbox labelled `molq-cluster=<cluster ID>`, unless a live one has that label |
-| `status` | `opening` until Lavas reports `RUNNING` and its SSH server answers, then `open`. `closed` when no live devbox has the label; an unknown Lavas state is never taken for closed |
+| `status` | `opening` until Lavas reports `RUNNING`, then `open`; molq itself waits until the devbox answers. `closed` when no live devbox has the label; an unknown Lavas state is never taken for closed |
 | `close` | Checks the owner, cancels the devbox and deletes it |
 
-The image needs `bash`, `flock` and `taskset`, and `rsync` for transfers. If the
+The image needs an SSH server, `bash`, `ps`, `flock`, `taskset` and `lscpu`, and
+`rsync` for transfers. If the
 shared storage is mounted (`storage_types`), a project has the same path there
 as here and nothing has to be copied.
 

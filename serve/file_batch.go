@@ -41,7 +41,7 @@ for group in parents hidden normal; do
 done`
 
 func listFiles(ctx context.Context, runner transport.Transport, target string, params map[string]any) (any, error) {
-	limit, ok := asInt(params["limit"])
+	limit, ok := protocol.Int(params["limit"])
 	if !ok {
 		limit = 256
 	}
@@ -114,7 +114,7 @@ func (s *Service) readMany(ctx context.Context, params map[string]any) (any, err
 		return nil, err
 	}
 	defer release()
-	cap, ok := asInt(params["max_bytes"])
+	cap, ok := protocol.Int(params["max_bytes"])
 	if !ok {
 		cap = 262144
 	}

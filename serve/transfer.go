@@ -83,7 +83,7 @@ func (s *Service) transfer(ctx context.Context, params map[string]any) (any, err
 		}
 	}
 	deadline := transferTimeout
-	if seconds, ok := asInt(params["timeout_seconds"]); ok {
+	if seconds, ok := protocol.Int(params["timeout_seconds"]); ok {
 		deadline = time.Duration(seconds) * time.Second
 	}
 	result, err := runner.Run(ctx, args, deadline, nil, false)

@@ -42,7 +42,7 @@ func (l budgets) check(need demand) error {
 func demandOf(spec map[string]any) demand {
 	resources := mapValue(spec["resources"])
 	count := func(value any, fallback int) int {
-		if number, ok := asInt(value); ok && number > 0 {
+		if number, ok := protocol.Int(value); ok && number > 0 {
 			return number
 		}
 		return fallback
@@ -138,7 +138,7 @@ func nextTurn(rows []registry.QueueEntry, machines []registry.Machine, budget bu
 			continue
 		}
 		idle := defaultIdle
-		if seconds, ok := asInt(mapValue(item.Definition["lifecycle"])["idle_seconds"]); ok {
+		if seconds, ok := protocol.Int(mapValue(item.Definition["lifecycle"])["idle_seconds"]); ok {
 			idle = time.Duration(seconds) * time.Second
 		}
 		used := time.Unix(item.Since, 0)

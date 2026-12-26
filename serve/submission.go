@@ -101,7 +101,7 @@ func (s *Service) submitOnce(ctx context.Context, key string, params, spec, clus
 func arrayIndices(spec map[string]any) []int {
 	var indices []int
 	for _, raw := range anySlice(mapValue(mapValue(spec["scheduling"])["array"])["indices"]) {
-		index, _ := asInt(raw)
+		index, _ := protocol.Int(raw)
 		indices = append(indices, index)
 	}
 	sort.Ints(indices)

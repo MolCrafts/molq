@@ -2,6 +2,9 @@
 package serve
 
 import (
+	"fmt"
+	"os"
+	"runtime/debug"
 	"sync"
 
 	"github.com/MolCrafts/molq/config"
@@ -119,7 +122,8 @@ func (s *Service) Call(method string, params map[string]any) (any, error) {
 	return s.callDeduped(method, params)
 }
 
-func (s *Service) invoke(method string, params map[string]any) (any, error) {
+func (s *Service) invoke(method string, params map[string]any) (result any, err error) {
+	defer recovered("call "+method, func(failure error) { result, err = nil, failure })
 	contract := protocol.Current()
 	if method == "molq.hello" {
 		return hello{
@@ -144,4 +148,17 @@ type hello struct {
 	InstanceID string   `json:"runtime_instance_id"`
 	Methods    []string `json:"methods"`
 	Limits     limits   `json:"limits"`
+}
+
+// recovered keeps a programming error in one call or one background turn from
+// ending serve, which every Cluster depends on. Use it with defer.
+func recovered(where string, report func(error)) {
+	cause := recover()
+	if cause == nil {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "molq serve: panic in %s: %v\n%s", where, cause, debug.Stack())
+	if report != nil {
+		report(protocol.FailOutcome("INTERNAL_ERROR", "Serve operation failed; consult serve diagnostics", "unknown", nil))
+	}
 }

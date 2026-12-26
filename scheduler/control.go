@@ -23,7 +23,7 @@ mkdir -p -- "$jobs" && [ ! -L "$jobs" ] || exit 1
 mkdir -- "$root" || exit 1
 for index do mkdir -- "$root/$index" || exit 1; done`, "sh", directory}
 	for _, index := range indices {
-		args = append(args, itoa(index))
+		args = append(args, strconv.Itoa(index))
 	}
 	result, err := c.transport.Run(ctx, args, 30*time.Second, nil, false)
 	if err != nil {

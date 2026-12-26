@@ -75,7 +75,7 @@ func (r *Registry) Mutate(definition map[string]any, key string, expectedRevisio
 			return nil, err
 		}
 		identity, _ = old["id"].(string)
-		revision, _ := asInt(old["revision"])
+		revision, _ := protocol.Int(old["revision"])
 		if expectedRevision == nil || revision != *expectedRevision {
 			return nil, protocol.Fail("CONFLICT", "Cluster revision changed", map[string]any{"current_revision": revision})
 		}
@@ -166,17 +166,4 @@ func jsonEqual(left, right any) bool {
 	a, _ := json.Marshal(left)
 	b, _ := json.Marshal(right)
 	return string(a) == string(b)
-}
-
-func asInt(value any) (int, bool) {
-	switch item := value.(type) {
-	case int:
-		return item, true
-	case int64:
-		return int(item), true
-	case float64:
-		return int(item), true
-	default:
-		return 0, false
-	}
 }

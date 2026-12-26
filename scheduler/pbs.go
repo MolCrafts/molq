@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -48,7 +49,7 @@ func (p *PBS) Validate(spec map[string]any) error {
 		return unsupported("OpenPBS requires evenly distributed tasks across requested nodes")
 	}
 	if len(units) > 1 {
-		if _, ok := AsInt(resources["tasks"]); !ok {
+		if _, ok := protocol.Int(resources["tasks"]); !ok {
 			return protocol.Fail("RESOURCE_REQUEST_INVALID", "Multi-unit batch execution requires explicit tasks", nil)
 		}
 	}
@@ -81,26 +82,26 @@ func (p *PBS) Render(spec map[string]any, directory string) (string, error) {
 	}
 	resources, scheduling := mapAny(spec["resources"]), mapAny(spec["scheduling"])
 	nodes, tasks, cpus := defaultInt(resources["nodes"], 1), defaultInt(resources["tasks"], 1), defaultInt(resources["cpus_per_task"], 1)
-	chunk := "select=" + itoa(nodes) + ":ncpus=" + itoa(tasks/nodes*cpus) + ":mpiprocs=" + itoa(tasks/nodes) + ":ompthreads=" + itoa(cpus)
+	chunk := "select=" + strconv.Itoa(nodes) + ":ncpus=" + strconv.Itoa(tasks/nodes*cpus) + ":mpiprocs=" + strconv.Itoa(tasks/nodes) + ":ompthreads=" + strconv.Itoa(cpus)
 	if memory, err := memoryMiB(resources); err != nil {
 		return "", err
 	} else if memory != "" {
 		chunk += ":mem=" + memory + "mb"
 	}
 	for _, item := range anySlice(resources["accelerators"]) {
-		chunk += ":ngpus=" + itoa(defaultInt(mapAny(item)["quantity"], 0))
+		chunk += ":ngpus=" + strconv.Itoa(defaultInt(mapAny(item)["quantity"], 0))
 	}
 	directives := []string{"-l " + chunk, "-o " + quote(path.Join(directory, "stdout")), "-e " + quote(path.Join(directory, "stderr"))}
-	if seconds, ok := AsInt(resources["time_limit_seconds"]); ok {
-		directives = append(directives, "-l walltime="+itoa(seconds/3600)+":"+two(seconds%3600/60)+":"+two(seconds%60))
+	if seconds, ok := protocol.Int(resources["time_limit_seconds"]); ok {
+		directives = append(directives, "-l walltime="+strconv.Itoa(seconds/3600)+":"+two(seconds%3600/60)+":"+two(seconds%60))
 	}
 	for _, pair := range []struct{ field, flag string }{{"name", "N"}, {"partition", "q"}, {"account", "A"}} {
 		if value, ok := scheduling[pair.field].(string); ok && value != "" {
 			directives = append(directives, "-"+pair.flag+" "+value)
 		}
 	}
-	if priority, ok := AsInt(scheduling["priority"]); ok {
-		directives = append(directives, "-p "+itoa(priority))
+	if priority, ok := protocol.Int(scheduling["priority"]); ok {
+		directives = append(directives, "-p "+strconv.Itoa(priority))
 	}
 	if edges := anySlice(scheduling["dependencies"]); len(edges) > 0 {
 		parts := make([]string, len(edges))
@@ -125,7 +126,7 @@ func (p *PBS) Submit(ctx context.Context, spec map[string]any, directory string)
 	if err != nil {
 		return Job{}, err
 	}
-	text, err := p.nativeWithLabel(ctx, []string{"sh", "-c", stageScript + `qsub "$script"`, "sh", itoa(len(script))}, "qsub", true, []byte(script), true)
+	text, err := p.nativeWithLabel(ctx, []string{"sh", "-c", stageScript + `qsub "$script"`, "sh", strconv.Itoa(len(script))}, "qsub", true, []byte(script), true)
 	if err != nil {
 		return Job{}, err
 	}
@@ -196,7 +197,7 @@ func parsePBS(text, source string) (map[string]Job, error) {
 	for identity, row := range data.Jobs {
 		raw := stringField(row["job_state"])
 		var code *int
-		if value, ok := AsInt(row["Exit_status"]); ok {
+		if value, ok := protocol.Int(row["Exit_status"]); ok {
 			code = &value
 		}
 		state := map[string]string{"Q": "queued", "H": "queued", "W": "queued", "T": "queued", "R": "running", "E": "running", "S": "running", "B": "running"}[raw]
@@ -243,14 +244,14 @@ func parsePBS(text, source string) (map[string]Job, error) {
 }
 
 func defaultInt(value any, fallback int) int {
-	if number, ok := AsInt(value); ok {
+	if number, ok := protocol.Int(value); ok {
 		return number
 	}
 	return fallback
 }
 
 func unixStamp(value any) *string {
-	number, ok := AsInt(value)
+	number, ok := protocol.Int(value)
 	if !ok || number == 0 {
 		return nil
 	}

@@ -35,7 +35,10 @@ def opening() -> dict[str, Any]:
 
 
 def opened(connection: Connection) -> dict[str, Any]:
-    """The machine is ready, and ``ssh`` reaches it there without a question."""
+    """The machine runs, and ``ssh`` needs no answer to a question there.
+
+    Its SSH server may still be starting: molq waits until it answers.
+    """
     return {"state": "open", "connection": connection}
 
 
@@ -53,8 +56,9 @@ class Lifecycle(ABC):
     Every method may be called again at any time, also by another process, and
     has 90 seconds. Raise MolqError when a call fails. With
     ``SCHEDULER_UNAVAILABLE``, ``TRANSPORT_UNAVAILABLE``, ``CONNECTION_TIMEOUT``,
-    ``STATE_BUSY`` or ``OUTCOME_UNKNOWN`` molq tries again later; any other kind
-    ends the jobs that wait for the machine.
+    ``STATE_BUSY`` or ``OUTCOME_UNKNOWN`` molq tries again later, as it does after a
+    ``ConnectionError`` or ``TimeoutError``; any other error ends the jobs that
+    wait for the machine.
     """
 
     def __init__(self, config: Mapping[str, Any]) -> None:
@@ -102,8 +106,9 @@ def main(factory: Callable[[Mapping[str, Any]], Lifecycle]) -> NoReturn:
         reply = {"error": error.to_wire()}
     except Exception as error:
         traceback.print_exc()
+        passing = isinstance(error, ConnectionError | TimeoutError)
         failure = MolqError(
-            "SCHEDULER_UNAVAILABLE",
+            "SCHEDULER_UNAVAILABLE" if passing else "INTERNAL_ERROR",
             "The lifecycle program failed",
             detail=f"{type(error).__name__}: {error}"[:500],
         )

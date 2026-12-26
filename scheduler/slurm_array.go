@@ -24,13 +24,13 @@ func arrayIndices(spec map[string]any) ([]int, error) {
 	}
 	var indices []int
 	for _, value := range anySlice(array["indices"]) {
-		index, ok := AsInt(value)
+		index, ok := protocol.Int(value)
 		if !ok || index < 0 {
 			return nil, protocol.Fail("INVALID_INPUT", "Invalid array index", nil)
 		}
 		indices = append(indices, index)
 	}
-	if max, ok := AsInt(array["max_concurrent"]); ok && max > len(indices) {
+	if max, ok := protocol.Int(array["max_concurrent"]); ok && max > len(indices) {
 		return nil, protocol.Fail("INVALID_INPUT", "Array concurrency exceeds its element count", nil)
 	}
 	sort.Ints(indices)
@@ -40,11 +40,11 @@ func arrayIndices(spec map[string]any) ([]int, error) {
 func arrayOption(spec map[string]any, indices []int) string {
 	values := make([]string, len(indices))
 	for i, index := range indices {
-		values[i] = itoa(index)
+		values[i] = strconv.Itoa(index)
 	}
 	value := strings.Join(values, ",")
-	if max, ok := AsInt(mapAny(mapAny(spec["scheduling"])["array"])["max_concurrent"]); ok {
-		value += "%" + itoa(max)
+	if max, ok := protocol.Int(mapAny(mapAny(spec["scheduling"])["array"])["max_concurrent"]); ok {
+		value += "%" + strconv.Itoa(max)
 	}
 	return value
 }
@@ -61,13 +61,13 @@ func slurmIdentity(row map[string]any, source, identity string) (string, string,
 	if *parent < 0 || index == nil || *index < 0 {
 		return "", "", protocol.Fail("SCHEDULER_UNAVAILABLE", "Slurm did not resolve array element identity", nil)
 	}
-	return itoa(*parent) + "_" + itoa(*index), itoa(*index), nil
+	return strconv.Itoa(*parent) + "_" + strconv.Itoa(*index), strconv.Itoa(*index), nil
 }
 
 func (s *Slurm) acceptedArray(ctx context.Context, parent string, indices []int) (Job, error) {
 	ids := make([]string, len(indices))
 	for i, index := range indices {
-		ids[i] = parent + "_" + itoa(index)
+		ids[i] = parent + "_" + strconv.Itoa(index)
 	}
 	for range 4 {
 		jobs, err := s.QueryMany(ctx, ids, "")
@@ -108,15 +108,15 @@ func (s *Slurm) launchIsolated(unit map[string]any, payload string, memory int64
 	launch, placement := mapAny(unit["launch"]), mapAny(unit["placement"])
 	ranks, cpus := 1, 1
 	if launch["kind"] == "mpi" {
-		ranks, _ = AsInt(launch["ranks"])
-		if threads, ok := AsInt(launch["threads"]); ok {
+		ranks, _ = protocol.Int(launch["ranks"])
+		if threads, ok := protocol.Int(launch["threads"]); ok {
 			cpus = threads
 		}
-	} else if threads, ok := AsInt(placement["cpus_per_task"]); ok {
+	} else if threads, ok := protocol.Int(placement["cpus_per_task"]); ok {
 		cpus = threads
 	}
-	return "srun --exclusive --exact --nodes=1 --cpu-bind=threads --gres=none --ntasks=" + itoa(ranks) +
-		" --cpus-per-task=" + itoa(cpus) + " --mem-per-cpu=" + strconv.FormatInt(memory, 10) + "M " + payload, nil
+	return "srun --exclusive --exact --nodes=1 --cpu-bind=threads --gres=none --ntasks=" + strconv.Itoa(ranks) +
+		" --cpus-per-task=" + strconv.Itoa(cpus) + " --mem-per-cpu=" + strconv.FormatInt(memory, 10) + "M " + payload, nil
 }
 
 // Slurm 25.05 JSON can retain grouped pending tasks even with --array.
@@ -179,7 +179,7 @@ func slurmStepMemory(resources map[string]any) (int64, error) {
 		return 0, err
 	}
 	memory, _ := strconv.ParseInt(text, 10, 64)
-	tasks, _ := AsInt(resources["tasks"])
+	tasks, _ := protocol.Int(resources["tasks"])
 	cpus := defaultInt(resources["cpus_per_task"], 1)
 	if tasks <= 0 || cpus <= 0 || memory/int64(tasks)/int64(cpus) < 1 {
 		return 0, unsupported("Parallel Slurm steps require explicit memory of at least 1 MiB per allocated CPU")

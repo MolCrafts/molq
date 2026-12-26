@@ -1,5 +1,9 @@
 package scheduler
 
+import "strconv"
+
+import "github.com/MolCrafts/molq/protocol"
+
 // The GPU watchdog runs inside the allocation script, beside the plan, and
 // ends with it. It is not a molq service: serve never polls it. It writes two
 // files to the run directory, read through logs.read streams of the same name:
@@ -140,6 +144,6 @@ func watchdogRun(execution map[string]any, root string) []string {
 }
 
 func intText(value any) string {
-	number, _ := AsInt(value)
-	return itoa(number)
+	number, _ := protocol.Int(value)
+	return strconv.Itoa(number)
 }

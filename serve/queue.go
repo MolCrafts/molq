@@ -13,10 +13,8 @@ import (
 	"github.com/MolCrafts/molq/scheduler"
 )
 
-// queueInterval is how often serve asks about the unfinished jobs it counts,
-// also when no job waits: some Schedulers (Lavas) start a job, and release its
-// machine at the end, only when they are asked about it. It is a variable for
-// tests.
+// queueInterval is how often serve asks about the unfinished jobs it counts. It
+// is a variable for tests.
 var queueInterval = 15 * time.Second
 
 const (
@@ -87,6 +85,7 @@ func (s *Service) budget() budgets {
 }
 
 func (q *budgetQueue) advance(ctx context.Context) {
+	defer recovered("the job queue", nil)
 	s := q.service
 	rows, err := s.Registry.OpenQueue(ctx)
 	if err != nil {
@@ -148,14 +147,11 @@ func (s *Service) startQueued(ctx context.Context, row registry.QueueEntry, budg
 	if err == nil || (ok && failure.Outcome != "not_applied") {
 		return true // Started, or searched for by releasePlaces.
 	}
-	if ok {
-		switch failure.Kind {
-		case "TRANSPORT_UNAVAILABLE", "SCHEDULER_UNAVAILABLE", "STATE_BUSY":
-			// Nothing was submitted: keep the place in the queue.
-			record.Failure = asData(err)
-			_, _ = s.moveQueued(ctx, row, registry.QueueWaiting, record)
-			return false
-		}
+	if protocol.Transient(err) {
+		// Nothing was submitted: keep the place in the queue.
+		record.Failure = asData(err)
+		_, _ = s.moveQueued(ctx, row, registry.QueueWaiting, record)
+		return false
 	}
 	record.finish("failed", asData(err))
 	_, _ = s.moveQueued(ctx, row, registry.QueueEnded, record)

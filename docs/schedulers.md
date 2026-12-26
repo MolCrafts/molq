@@ -120,6 +120,10 @@ for the first job, runs all jobs on it, and closes it when it has been idle:
   capacity while it is open; its jobs do not count again. If another
   destination waits for that budget, an idle machine is closed at once.
 - `idle_seconds` is 1800 by default.
+- When the program reports the machine as open, molq logs in and checks that it
+  has `bash`, `ps`, `flock`, `taskset` and `lscpu`. Jobs that wait for a machine
+  without them fail with the names, and so do they if it cannot be reached
+  within ten minutes.
 - Jobs are `queued` until the machine is open. Files and logs on it can be read
   while it is open; keep results on shared storage or fetch them before.
 - If the machine ends by itself, its running jobs fail with `node_failure`, and

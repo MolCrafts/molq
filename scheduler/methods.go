@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"strconv"
 	"time"
 
 	"github.com/MolCrafts/molq/protocol"
@@ -119,8 +120,8 @@ func (c *core) launch(unit map[string]any, payload string) (string, error) {
 	if launcher == "mpiexec" {
 		flag = "-n"
 	}
-	ranks, _ := AsInt(intent["ranks"])
-	return launcher + " " + flag + " " + itoa(ranks) + " " + payload, nil
+	ranks, _ := protocol.Int(intent["ranks"])
+	return launcher + " " + flag + " " + strconv.Itoa(ranks) + " " + payload, nil
 }
 
 func (c *core) validate(spec map[string]any) error {

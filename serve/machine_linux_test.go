@@ -370,3 +370,43 @@ func TestTurnsOfMachines(t *testing.T) {
 		}
 	}
 }
+
+func TestAMachineIsUsedOnlyWhenJobsCanRunThere(t *testing.T) {
+	f := newMachineFixture(t, `{}`, "box")
+	// It runs, and its SSH server is still starting.
+	f.write("unreachable", "")
+	job := f.job("box", "true")
+	f.until("the refusal is shown", func() bool {
+		return stringField(mapValue(mapValue(f.snapshot(job)["native_diagnostic"])["error"])["kind"]) == "TRANSPORT_UNAVAILABLE"
+	})
+	if state := f.state("box"); state != "opening" {
+		t.Fatalf("machine = %s", state)
+	}
+	if err := os.Remove(filepath.Join(f.root, "unreachable")); err != nil {
+		t.Fatal(err)
+	}
+	f.awaitJob(job, "succeeded")
+
+	// An image without the programs a job needs is reported, not waited for.
+	other := newMachineFixture(t, `{}`, "bare")
+	other.write("bin/ssh", "#!/bin/sh\necho 'ps lscpu '\n")
+	failed := other.awaitJob(other.job("bare", "true"), "failed")
+	reason := mapValue(mapValue(failed["native_diagnostic"])["error"])
+	if missing := fmt.Sprint(mapValue(reason["context"])["missing"]); missing != "[ps lscpu]" {
+		t.Fatalf("reason = %#v", reason)
+	}
+	other.until("cleaned up", func() bool { return other.state("bare") == "closed" })
+}
+
+func TestAPanicEndsOneCall(t *testing.T) {
+	f := newMachineFixture(t, `{}`, "box")
+	f.refuses("INVALID_INPUT", "connections.authenticate", map[string]any{"cluster": "box", "code": "123456"})
+	registered := f.service.Registry
+	f.service.Registry = nil
+	_, err := f.service.Call("clusters.list", map[string]any{})
+	f.service.Registry = registered
+	if failure, ok := err.(*protocol.Error); !ok || failure.Kind != "INTERNAL_ERROR" {
+		t.Fatalf("err = %v", err)
+	}
+	f.call("clusters.list", map[string]any{})
+}

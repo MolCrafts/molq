@@ -388,7 +388,7 @@ jobs.list 支持 canonical states、exact name 和可选项目过滤。Shell 的
 
 Transport（文件与命令）、Scheduler（作业）、Lifecycle（开机与关机）是三个正交的概念，任何一个都不知道另外两个。Cluster 要么有 `transport`，要么有 `lifecycle`：后者的机器地址在打开后才知道，molq 用同一个 SSH Transport 访问它。`lifecycle` 需要 `capacity`，因此只用于 Shell。
 
-`lifecycle.command` 是使用者提供的程序，molq 以 `open|status|close` 作参数运行它，stdin 为 `{id, capacity?, config}`，stdout 为一个 `LifecycleReply`；每次调用限时 90 秒，可以重复。程序只回答“怎么开、怎么关、现在怎样”（`opening`、`open` 加 `Connection`、`closed`）；**何时**开关、作业、额度、传输都由 molq 决定，Runtime 不含任何平台代码。无法得到回答不等于已关闭。
+`lifecycle.command` 是使用者提供的程序，molq 以 `open|status|close` 作参数运行它，stdin 为 `{id, capacity?, config}`，stdout 为一个 `LifecycleReply`；每次调用限时 90 秒，可以重复。程序只回答“怎么开、怎么关、现在怎样”（`opening`、`open` 加 `Connection`、`closed`）；**何时**开关、作业、额度、传输都由 molq 决定，Runtime 不含任何平台代码。无法得到回答不等于已关闭。程序报告 `open` 后，molq 先登录并检查作业需要的程序：缺少程序，或十分钟内连不上，等待的作业失败并说明原因。
 
 机器状态只存在 `clusters.machine`：`closed → opening → open → closing`。排队、开机、关机在同一个事务里决定。打开的机器以整个 `capacity` 计入额度，它的作业不再另计；空闲 `idle_seconds`（默认 1800）后关闭，别的 Cluster 等它的额度时立即关闭。作业在机器打开前为 `queued`，`native_id` 始终为 `molq-<run_id>`；机器自行消失时，运行中的作业以 `node_failure` 结束，等待的作业打开新机器。最终状态留在队列条目里，机器关闭后仍可查询。`clusters.close` 立即关闭空闲机器；没有对应的 open。机器未关闭时不能修改或删除该 Cluster。开关机只由常驻的 `molq serve` 进行。
 

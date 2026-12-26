@@ -18,8 +18,12 @@ type Machine struct {
 
 	State string `json:"state"` // opening, open or closing
 	Since int64  `json:"since"`
-	// Requested is when the lifecycle accepted the request to open it.
+	// Requested is when the lifecycle accepted the request to open it. It tells
+	// one opening of the machine from the next.
 	Requested int64 `json:"requested,omitempty"`
+	// Reported is when the lifecycle first called it open, while molq cannot
+	// use it yet.
+	Reported int64 `json:"reported,omitempty"`
 	// Checked is when the lifecycle last answered.
 	Checked int64 `json:"checked,omitempty"`
 	// BusyUntil keeps every other caller away while one talks to the lifecycle.

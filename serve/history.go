@@ -116,7 +116,7 @@ func historyResult(jobs []scheduler.Job, refOf func(scheduler.Job) (map[string]a
 		return left < right
 	})
 	limit := 100
-	if value, ok := asInt(params["limit"]); ok {
+	if value, ok := protocol.Int(params["limit"]); ok {
 		limit = value
 	}
 	if len(ordered) > limit {

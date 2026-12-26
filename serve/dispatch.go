@@ -57,7 +57,7 @@ func (s *Service) dispatch(method string, params map[string]any) (any, error) {
 	s.ensure()
 	deadline := 120 * time.Second
 	if method == "files.transfer" {
-		if seconds, ok := asInt(params["timeout_seconds"]); ok {
+		if seconds, ok := protocol.Int(params["timeout_seconds"]); ok {
 			deadline = time.Duration(seconds+5) * time.Second
 		}
 	}
@@ -128,9 +128,12 @@ func (s *Service) dispatch(method string, params map[string]any) (any, error) {
 	case "logs.read":
 		return s.logs(ctx, params)
 	case "connections.authenticate":
-		_, runner, err := s.fileBinding(stringField(params["cluster"]))
+		binding, runner, err := s.fileBinding(stringField(params["cluster"]))
 		if err != nil {
 			return nil, err
+		}
+		if hasLifecycle(binding) {
+			return nil, protocol.Fail("INVALID_INPUT", "molq logs in to this machine itself; there is nothing to answer", nil)
 		}
 		ssh, ok := runner.(transport.SSH)
 		if !ok {
@@ -169,7 +172,7 @@ func (s *Service) mutateCluster(method string, params map[string]any) (any, erro
 	}
 	var revision *int
 	if method != "clusters.register" {
-		value, ok := asInt(params["expected_revision"])
+		value, ok := protocol.Int(params["expected_revision"])
 		if !ok {
 			return nil, protocol.Fail("INVALID_INPUT", "Cluster update requires expected_revision", nil)
 		}
@@ -226,7 +229,7 @@ func (s *Service) submit(ctx context.Context, method string, params map[string]a
 	if err != nil {
 		return nil, err
 	}
-	revision, _ := asInt(cluster["revision"])
+	revision, _ := protocol.Int(cluster["revision"])
 	if method == "jobs.validate" {
 		spec, applied, err := s.plan(cluster, item, params)
 		if err != nil {
@@ -289,7 +292,7 @@ func (s *Service) submit(ctx context.Context, method string, params map[string]a
 	if err != nil {
 		return nil, err
 	}
-	if currentRevision, _ := asInt(current["revision"]); currentRevision != revision {
+	if currentRevision, _ := protocol.Int(current["revision"]); currentRevision != revision {
 		return nil, protocol.Fail("CONFLICT", "Cluster changed before native submission", nil)
 	}
 	if key != "" {
@@ -470,8 +473,8 @@ func (s *Service) logs(ctx context.Context, params map[string]any) (any, error) 
 		}
 		location = path.Join(*job.Workdir, stream)
 	}
-	offset, _ := asInt(params["offset"])
-	limit, ok := asInt(params["limit"])
+	offset, _ := protocol.Int(params["offset"])
+	limit, ok := protocol.Int(params["limit"])
 	if !ok {
 		limit = 262144
 	}

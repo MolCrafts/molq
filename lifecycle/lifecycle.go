@@ -33,16 +33,9 @@ type Status struct {
 	Reason string `json:"reason"`
 }
 
-// Lifecycle opens, observes and closes the one machine of a Cluster. id is the
-// Cluster ID. Every call may be repeated: Open on a machine that exists and
-// Close on one that is gone do nothing. An error never means closed.
-type Lifecycle interface {
-	Open(ctx context.Context, id string, capacity map[string]any) error
-	Status(ctx context.Context, id string) (Status, error)
-	Close(ctx context.Context, id string) error
-}
-
-// Command runs a program of the site once per call: "<command> open|status|close",
+// Command opens, observes and closes the machine named id. Every call may be
+// repeated: Open on a machine that exists and Close on one that is gone do
+// nothing. An error never means closed. It runs a program of the site once per call: "<command> open|status|close",
 // with the request as JSON on stdin and {"result": ...} or {"error": ...} on stdout.
 type Command struct {
 	argv   []string

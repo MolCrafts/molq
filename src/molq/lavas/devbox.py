@@ -113,9 +113,9 @@ class Devbox(Lifecycle):
             "user": address.username or "root",
             "identity_file": str(self._key()),
         }
-        if _login(connection) or self._install_key(box, connection):
-            return opened(connection)
-        return opening()  # Its SSH server is still starting.
+        if not _login(connection):
+            self._install_key(box, connection)
+        return opened(connection)  # molq checks that it answers.
 
     def close(self, id: str) -> None:
         self._check_owner()
@@ -207,7 +207,7 @@ class Devbox(Lifecycle):
                 made.rename(key)
         return key
 
-    def _install_key(self, box: dict[str, Any], connection: Connection) -> bool:
+    def _install_key(self, box: dict[str, Any], connection: Connection) -> None:
         secret = box.get("Secret")
         if not secret:
             box = self._call("GET", {"Action": "GetLLMDevBox", "id": box["Id"]})
@@ -234,7 +234,7 @@ class Devbox(Lifecycle):
                 *("-o", "PreferredAuthentications=password"),
                 *("-o", "NumberOfPasswordPrompts=1"),
             ]
-            return _ssh(connection, options, script, public, environment)
+            _ssh(connection, options, script, public, environment)
 
 
 def _state(box: Mapping[str, Any]) -> str:
