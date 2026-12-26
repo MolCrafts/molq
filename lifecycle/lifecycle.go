@@ -27,7 +27,7 @@ const (
 // Status is one observation of a machine.
 type Status struct {
 	State string `json:"state"`
-	// Connection is the SSH destination of an open machine.
+	// Connection is what the Transport needs to reach an open machine.
 	Connection map[string]any `json:"connection"`
 	// Reason says why a machine ended, when it did not end on request.
 	Reason string `json:"reason"`
@@ -44,16 +44,8 @@ type Command struct {
 
 // Create reads the lifecycle of a Cluster definition.
 func Create(definition map[string]any) Command {
-	command := Command{config: definition["config"]}
-	if command.config == nil {
-		command.config = map[string]any{}
-	}
-	items, _ := definition["command"].([]any)
-	for _, item := range items {
-		word, _ := item.(string)
-		command.argv = append(command.argv, word)
-	}
-	return command
+	argv, config := protocol.Program(definition)
+	return Command{argv: argv, config: config}
 }
 
 // Open asks for a machine of the given size. An empty image means the one of the

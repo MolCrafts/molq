@@ -1,7 +1,7 @@
 # Lavas
 
-`molq.lavas` does two things: it opens and closes a Lavas devbox as the machine
-of a cluster, and it builds images with Lavas ImageBuild. Submitting, waiting,
+`molq.lavas` holds two [programs](programs.md): one opens and closes Lavas
+devboxes as the machines of a cluster, the other builds images with ImageBuild. Submitting, waiting,
 cancelling, logs and files are molq's own, as on any other machine it reaches
 over SSH. It talks raw HTTP and does not need the `lavas` SDK.
 
@@ -38,7 +38,7 @@ says how molq decides that. The devbox is exactly as large as `capacity`.
 
 | Call | What it does |
 |---|---|
-| `open` | Checks that the API key belongs to `owner`. Creates a devbox labelled `molq-cluster=<cluster ID>`, unless a live one has that label |
+| `open` | Checks that the API key belongs to `owner`. Creates a devbox labelled `molq-cluster=<machine ID>`, unless a live one has that label |
 | `status` | `opening` until Lavas reports `RUNNING`, then `open`; molq itself waits until the devbox answers. `closed` when no live devbox has the label; an unknown Lavas state is never taken for closed |
 | `close` | Checks the owner, cancels the devbox and deletes it |
 
@@ -47,6 +47,19 @@ The image needs an SSH server, `bash`, `ps`, `flock`, `taskset` and `lscpu`, and
 shared storage is mounted (`storage_types`), a project has the same path there
 as here and nothing has to be copied.
 
+### A job with its own image
+
+A job that names a [`container.image`](jobs.md#an-image-of-its-own) gets a devbox
+of its own with that image. It must be on the configured Harbor. Lavas pulls
+`repo:tag` and takes no digest, so an image with a digest is opened only by a tag
+that names exactly this digest now: the tag you give, or one that Harbor lists
+for it. A private project does not show its digests; there, name the
+`pipeline-...` tag with the digest, as `molq image build` returns it. Such a tag is
+made from the content of the image and does not move.
+
+To keep a job away from the shared storage, use a cluster with
+`"storage_types": []`: its devboxes have only what `mounts` brings.
+
 Lavas gives each devbox a login password. It is used once, to add the public key
 of `identity_file` to `~/.ssh/authorized_keys` of the devbox; it is never
 stored, printed or put on a command line. A key registered with your Lavas
@@ -54,7 +67,7 @@ account works without that step: name it as `identity_file`.
 
 ## Configuration
 
-`lifecycle.config`:
+`lifecycle.config`, and `image.config` with the same keys:
 
 | Key | Meaning |
 |---|---|
@@ -74,7 +87,7 @@ account works without that step: name it as `identity_file`.
 | `harbor.aliases` | Other names of it, default `["harbor.will.wq"]` |
 | `harbor.api` | Harbor API base URL, default `https://<host>` |
 | `harbor.mirror_project` | willmat's mirror project; required with `image_build.mirrors` |
-| `image_build` | Preparer settings; absent, the cluster builds no images |
+| `image_build` | Only read by the image program, which needs it |
 | `image_build.repository_prefix` | Required, e.g. `personal-<user>/molq`: a project the Lavas account may push to |
 | `image_build.receipts` | Receipt root, default `$XDG_STATE_HOME/molq-lavas/image-builds` (`~/.local/state/...`) |
 | `image_build.resource_groups` | Build machine resource groups, default `[resource_group]` |
@@ -85,43 +98,39 @@ account works without that step: name it as `identity_file`.
 | `image_build.digest_from_build_log` | The target project is private; see [Private target project](#private-target-project). Default false |
 | `image_build.resolve_timeout_seconds` | Longest wait for a resolve probe, default 900 |
 
-## Image preparation (`lavas` preparer)
+## Images
 
-The preparer follows willmat-pipeline `images/build.py` (with
-`images/lavas_api.py`, `images/mirrors.py` and `scheduler/deployment.py`). It
-is client-side Python and never enters serve.
+The image program follows willmat-pipeline `images/build.py` (with
+`images/lavas_api.py`, `images/mirrors.py` and `scheduler/deployment.py`). Name it
+in the cluster definition:
 
-```python
-import os
-from molq.image import ImageRequest, plan_image, prepare_image
+```json
+"image": {
+  "command": ["/opt/venv/bin/python", "-m", "molq.lavas.image"],
+  "config": {
+    "api_key_env": "LAVAS_API_KEY", "owner": "me",
+    "resource_group": "g5090-base", "user_group": "my-group",
+    "image_build": {"repository_prefix": "personal-me/molq"}
+  }
+}
+```
 
-os.environ["LAVAS_CLUSTER_FILE"] = "/path/to/lavas-cluster.json"
-request = ImageRequest(
-    profile={"context": "/abs/path/to/context", "family": "smoke"},
-    target="lavas",
-)
-plan = plan_image(request, "lavas")      # reads Harbor only; builds nothing
-image = prepare_image(request, "lavas")  # repo@sha256:<digest> pushed to Harbor
+```sh
+molq image plan gpu-box --profile '{"context": "/abs/context", "family": "smoke"}'
+molq image build gpu-box --profile @profile.json
 ```
 
 ### Request
 
-| `ImageRequest` field | Meaning |
+| Field | Meaning |
 |---|---|
 | `profile.context` | Absolute build-context directory with a `Dockerfile` (required) |
 | `profile.family` | Image family, `[a-z0-9][a-z0-9-]{0,48}` (required). No other profile keys are accepted |
-| `platform` | Must be `linux/amd64` |
-| `target` | Optional; when set it must equal the cluster definition's `name` |
-| `lock` | Optional `details` of an earlier `PreparedImage`. With the same target and context digest, and Harbor still mapping the target tag to the locked digest, it is returned without contacting Lavas. Another target/context is `INVALID_INPUT`; a moved tag is `IMAGE_TARGET_CHANGED` |
-
-The preparer reads the cluster definition named by `$LAVAS_CLUSTER_FILE` (or
-passed as `LavasImagePreparer(cluster_file)`); its `lifecycle.config` must have
-an `image_build` section. A devbox names the built image by its tag,
-`details["target"]`.
+| `lock` | Optional `details` of an earlier image. With the same target and context digest, and Harbor still mapping the target tag to the locked digest, it is returned without contacting Lavas. Another target or context is `INVALID_INPUT`; a moved tag is `IMAGE_TARGET_CHANGED` |
 
 ### Rules (willmat `images/build.py`)
 
-| willmat | molq `lavas` preparer |
+| willmat | `molq.lavas.image` |
 |---|---|
 | `prepare`: ordinary unlinked files only; no `private`, `.git`, `.env`, `auth.json`, `credentials.json`; `Dockerfile` required | Same (`INVALID_INPUT`) |
 | `prepare`: every external `FROM` matches `.+@sha256:<64 hex>` (stage aliases allowed) | Same; refused with `all external FROM images must be digest pinned` |
@@ -142,7 +151,7 @@ an `image_build` section. A devbox names the built image by its tag,
 resources, and reports the target's current Harbor digest and any receipt; it
 sends nothing to Lavas and writes nothing.
 
-`prepare` returns `PreparedImage(reference="<harbor>/<prefix>-<family>@sha256:<digest>")`
+`build` returns `<harbor>/<prefix>-<family>:pipeline-<context>@sha256:<digest>`
 with `details`: `image`, `target`, `tag` (`pipeline-*`), `build_id`, `name`,
 `build_key`, `context_sha256`, `rendered_dockerfile_sha256`, `base_images`
 (`requested`, `transport`, `digest`, and mirror provenance), `state`,
@@ -164,7 +173,7 @@ a trustworthy answer; the next call reconciles by name),
 A Lavas account may only push to projects it owns; on this deployment that is
 `personal-<user>`, which can be private (anonymous Harbor reads answer 401).
 With `image_build.digest_from_build_log: true` (wisehub's `[harbor]
-digest_from_build_log` convention) the preparer then deviates from willmat,
+digest_from_build_log` convention) the program then deviates from willmat,
 which reads the target from Harbor:
 
 | willmat (target read from Harbor) | molq with a private target |
@@ -180,7 +189,7 @@ anonymously. Without `digest_from_build_log`, a 401/403 on the target is
 
 ### Resolving a tag (`resolve`)
 
-`resolve_image(reference, "lavas", target)` returns the digest a Harbor tag
+`molq image resolve CLUSTER REFERENCE` returns the digest a Harbor tag
 names now, building and pushing nothing. A reference already pinned by digest
 is returned unchanged. A public tag is read from Harbor anonymously. When
 Harbor answers 401/403 (a private project) and `digest_from_build_log` is set,
@@ -189,21 +198,6 @@ as above (an ImageBuild `FROM <tag>` / `RUN exit 1`, cancelled at once; the
 owner is verified first). `details.source` says which: `harbor`,
 `lavas resolve probe (Harbor read denied)` or `already pinned`. A missing tag
 is `INVALID_INPUT`; a probe naming no single digest is `IMAGE_DIGEST_UNVERIFIED`.
-
-### Command line (`molq-image`)
-
-The image hook is client-side Python; `molq-image` exposes it to callers in
-other languages, each call printing one JSON object (`{"result": ...}` or
-`{"error": <ErrorData>}`) and exiting 0 or 1:
-
-```bash
-LAVAS_CLUSTER_FILE=/path/to/cluster.json LAVAS_API_KEY=... \
-  molq-image prepare --preparer lavas --target lavas \
-    --profile '{"context": "/abs/context", "family": "smoke"}'
-molq-image resolve --preparer lavas --reference harbor.will/personal-me/molq-x:pipeline-0123456789abcdef
-molq-image plan --preparer lavas --profile @profile.json
-molq-image list
-```
 
 ### ImageBuild wire shapes
 

@@ -596,6 +596,36 @@
       "required": [],
       "additionalProperties": false
     },
+    "Program": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "config": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "additionalProperties": false
+    },
+    "SchedulerName": {
+      "enum": [
+        "shell",
+        "slurm",
+        "pbs",
+        "lsf"
+      ]
+    },
     "TransportDefinition": {
       "oneOf": [
         {
@@ -626,6 +656,9 @@
             "alias"
           ],
           "additionalProperties": false
+        },
+        {
+          "$ref": "#/$defs/Program"
         }
       ]
     },
@@ -690,11 +723,13 @@
           "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
         },
         "scheduler": {
-          "enum": [
-            "shell",
-            "slurm",
-            "pbs",
-            "lsf"
+          "oneOf": [
+            {
+              "$ref": "#/$defs/SchedulerName"
+            },
+            {
+              "$ref": "#/$defs/Program"
+            }
           ]
         },
         "transport": {
@@ -720,6 +755,9 @@
         },
         "lifecycle": {
           "$ref": "#/$defs/Lifecycle"
+        },
+        "image": {
+          "$ref": "#/$defs/Program"
         }
       },
       "required": [
@@ -752,10 +790,12 @@
             "required": [
               "capacity"
             ],
-            "not": {
-              "required": [
-                "transport"
-              ]
+            "properties": {
+              "transport": {
+                "required": [
+                  "command"
+                ]
+              }
             }
           }
         }
@@ -1221,11 +1261,13 @@
           "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
         },
         "scheduler": {
-          "enum": [
-            "shell",
-            "slurm",
-            "pbs",
-            "lsf"
+          "oneOf": [
+            {
+              "$ref": "#/$defs/SchedulerName"
+            },
+            {
+              "$ref": "#/$defs/Program"
+            }
           ]
         },
         "transport": {
@@ -1251,6 +1293,9 @@
         },
         "lifecycle": {
           "$ref": "#/$defs/Lifecycle"
+        },
+        "image": {
+          "$ref": "#/$defs/Program"
         },
         "id": {
           "type": "string",
@@ -1346,7 +1391,7 @@
                   ]
                 },
                 "connection": {
-                  "$ref": "#/$defs/Connection"
+                  "type": "object"
                 },
                 "reason": {
                   "type": "string",
@@ -1390,6 +1435,176 @@
           "additionalProperties": false
         }
       ]
+    },
+    "ImageReply": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "result": {
+              "type": "object",
+              "properties": {
+                "reference": {
+                  "type": "string",
+                  "maxLength": 512,
+                  "pattern": "^[^\\s@]+/[^\\s@]+@sha256:[0-9a-f]{64}$"
+                },
+                "details": {
+                  "type": "object"
+                }
+              },
+              "required": [],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/ErrorData"
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "SchedulerMessage": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "run": {
+              "type": "object",
+              "properties": {
+                "argv": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "maxLength": 131072
+                  },
+                  "minItems": 1,
+                  "maxItems": 4096
+                },
+                "input": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "argv"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "run"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "result": {
+              "type": "object",
+              "properties": {
+                "jobs": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/ProgramJob"
+                  }
+                }
+              },
+              "required": [],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/ErrorData"
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ProgramJob": {
+      "type": "object",
+      "properties": {
+        "native_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.;-]{0,255}$"
+        },
+        "incarnation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "state": {
+          "enum": [
+            "queued",
+            "running",
+            "succeeded",
+            "failed",
+            "cancelled",
+            "timed_out",
+            "unknown"
+          ]
+        },
+        "raw_state": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "exit_code": {
+          "type": "integer"
+        },
+        "failure_reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "workdir": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "submitted_at": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        },
+        "started_at": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        },
+        "ended_at": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "native_id",
+        "state"
+      ],
+      "additionalProperties": false
     }
   },
   "methods": {

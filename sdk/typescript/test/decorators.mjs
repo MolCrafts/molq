@@ -1,9 +1,13 @@
-import test from 'node:test';
+import test, {after} from 'node:test';
+import {mkdtempSync, rmSync} from 'node:fs';
 import assert from 'node:assert/strict';
 import {mkdtemp, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {submit, JobSpec, Job, Molq, MolqError, bindDestination} from '@molcrafts/molq';
+// The real home has the configuration and the service of this machine.
+process.env.HOME = mkdtempSync(join(tmpdir(), 'molq-home-'));
+after(() => rmSync(process.env.HOME, {recursive: true, force: true}));
 
 test('Node destination decorator submits yielded JobSpecs and preserves return', async () => {
   const temp = await mkdtemp(join(tmpdir(), 'molq-ts-decorator-'));
@@ -137,7 +141,7 @@ test('wait validates finite durations as structured client errors',async()=>{
 });
 
 test('destination schema errors are local before RPC or registration',async()=>{
-  for (const [kind,options] of [['invalid',{}],['local',{supports_gpu:true}],['local',{transport:null}],['local',{transport:[]}],['local',{name:'override'}]]) {
+  for (const [kind,options] of [['local',{supports_gpu:true}],['local',{transport:null}],['local',{transport:[]}],['local',{name:'override'}]]) {
     let closed=0;
     const mq=new Molq({call:async()=>assert.fail('dispatched'),close:async()=>{closed++;}});
     await assert.rejects(bindDestination(mq,'dev',kind,options),error=>error.kind==='INVALID_INPUT');

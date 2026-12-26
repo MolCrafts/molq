@@ -13,6 +13,18 @@ instead of a `transport`: a program with three calls, `open`, `status` and
 runs every job on it over SSH, and closes it after `idle_seconds` without one.
 `cluster list` shows its state and `cluster close` closes it.
 
+Programs of the site. `transport`, `scheduler` and `image` of a cluster can be
+`{command, config}` like `lifecycle`: a transport is used like `ssh`, a scheduler
+overrides five methods (`molq.scheduler`), an image builder three (`molq.image`).
+`molq image plan|build|resolve CLUSTER` runs the last one and replaces
+`molq-image`, the entry points `molq.image_preparers`, `LAVAS_CLUSTER_FILE` and
+the Python functions `prepare_image`, `plan_image` and `resolve_image`.
+
+Images of single jobs. `execution.container` has `image` and `mounts` and works on
+every cluster with a `lifecycle`. The job gets a machine of its own; molq copies
+the mounts there and the results back to the same path. `lifecycle` programs get
+the image as a third argument of `open`.
+
 One database, tidied up. The registry has five tables, `settings`, `clusters`,
 `machines`, `jobs` and `job_output`, and molq writes nothing else on its host.
 Settings, presets and project defaults moved there from the configuration file,
@@ -25,7 +37,7 @@ days. Older molq versions cannot open the upgraded registry. Removed:
 Lavas opens one devbox per cluster this way (`python -m molq.lavas.devbox`)
 instead of a sandbox per job. Removed with that: external Schedulers
 (`scheduler: "external"`, `molq.scheduler_plugin`, `molq-scheduler-lavas`),
-`transport: none`, `execution.container`, `jobs.connect` with `job ssh`, the
+`transport: none`, `jobs.connect` with `job ssh`, the
 Lavas input packs and the separate CPU ledger. Remove such clusters before you
 upgrade.
 

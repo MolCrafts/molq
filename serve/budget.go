@@ -212,6 +212,8 @@ type jobRecord struct {
 	Failure map[string]any `json:"failure,omitempty"`
 	// Final is how the job and its members ended.
 	Final map[string]scheduler.Job `json:"final,omitempty"`
+	// Adrift marks a submission that is over with an unknown outcome.
+	Adrift bool `json:"adrift,omitempty"`
 	// Lost marks a job that is neither running nor known to have ended.
 	Lost bool `json:"lost,omitempty"`
 	// Left marks a job with files that stay where it ran until its row goes.

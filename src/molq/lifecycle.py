@@ -4,7 +4,7 @@ A cluster definition names a program as ``lifecycle.command``. molq runs it as
 ``<command> open|status|close`` with a JSON request on stdin and reads one JSON
 answer from stdout. It decides when to call; the program only knows how. Files,
 commands and jobs are none of its business: molq reaches an open machine over
-SSH.
+SSH, or with the transport program of the cluster.
 
 Example:
     >>> class MyMachines(Lifecycle):  # doctest: +SKIP
@@ -18,11 +18,11 @@ from __future__ import annotations
 
 import json
 import sys
-import traceback
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from typing import Any, NoReturn
 
+from molq._program import answer
 from molq.errors import MolqError
 from molq.protocol.types import Capacity, Connection
 
@@ -34,8 +34,11 @@ def opening() -> dict[str, Any]:
     return {"state": "opening"}
 
 
-def opened(connection: Connection) -> dict[str, Any]:
+def opened(connection: Connection | Mapping[str, Any]) -> dict[str, Any]:
     """The machine runs, and ``ssh`` needs no answer to a question there.
+
+    A cluster with a transport program of its own gets ``connection`` there, as
+    it is; otherwise it is an SSH destination.
 
     Its SSH server may still be starting: molq waits until it answers.
     """
@@ -105,19 +108,4 @@ def _answer(
 
 def main(factory: Callable[[Mapping[str, Any]], Lifecycle]) -> NoReturn:
     """Answer the one call named on the command line and exit."""
-    stdout, sys.stdout = sys.stdout, sys.stderr  # stdout carries the answer only
-    try:
-        reply: dict[str, Any] = {"result": _answer(factory, sys.argv[1:])}
-    except MolqError as error:
-        reply = {"error": error.to_wire()}
-    except Exception as error:
-        traceback.print_exc()
-        passing = isinstance(error, ConnectionError | TimeoutError)
-        failure = MolqError(
-            "SCHEDULER_UNAVAILABLE" if passing else "INTERNAL_ERROR",
-            "The lifecycle program failed",
-            detail=f"{type(error).__name__}: {error}"[:500],
-        )
-        reply = {"error": failure.to_wire()}
-    print(json.dumps(reply), file=stdout, flush=True)
-    raise SystemExit(0)
+    answer(lambda: _answer(factory, sys.argv[1:]))

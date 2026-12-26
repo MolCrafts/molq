@@ -234,12 +234,14 @@ molq is distributed under the [BSD 3-Clause License](LICENSE).
 - Service
   - Transports: local, and SSH through the system OpenSSH, reusing an existing
     `ControlPath` master
+  - Programs of the site in place of the transport, the scheduler, the machine
+    lifecycle and the image builder
   - RPC: JSON-RPC 2.0 over stdio, HTTP and WebSocket, with bearer-token
     authentication on the network endpoints
   - Storage: one SQLite registry of settings, clusters, machines, jobs and the
     output of finished jobs, deleted after 30 days
 - Clients
-  - Command line: `cluster`, `job`, `transfer`, `serve`, `watch`, `rpc`,
+  - Command line: `cluster`, `job`, `image`, `transfer`, `serve`, `watch`, `rpc`,
     `discover`, `ping`, `health`, `doctor`
   - Python: `submit` and `Molq`, and the asynchronous `asubmit` and
     `AsyncMolq`

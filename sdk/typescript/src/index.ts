@@ -1,6 +1,6 @@
 /** Equal OOP projections of molq's public RPC contract. */
 import { HttpWire, Wire, MolqError } from "./wire.js";
-import type { JobSpec as RequestSpec, JobRef, ClusterDefinition, ObservationResult, JobsListParams, JobsHistoryParams, Preset, Defaults } from "./types.js";
+import type { JobSpec as RequestSpec, JobRef, ClusterDefinition, SchedulerName, ObservationResult, JobsListParams, JobsHistoryParams, Preset, Defaults } from "./types.js";
 export * from "./types.js";
 export { HttpWire, MolqError };
 export type { Wire };
@@ -16,7 +16,7 @@ export const JobSpec = {
     },
 };
 /** Browser/shared-service destination binding. Node's entry also supports stdio. */
-export async function submit(name: string, kindOrOptions?: ClusterDefinition["scheduler"] | "local" | SubmitOptions, options: SubmitOptions = {}): Promise<Destination> {
+export async function submit(name: string, kindOrOptions?: SchedulerName | "local" | SubmitOptions, options: SubmitOptions = {}): Promise<Destination> {
     const kind = typeof kindOrOptions === "string" ? kindOrOptions : undefined;
     if (typeof kindOrOptions === "object")
         options = kindOrOptions;

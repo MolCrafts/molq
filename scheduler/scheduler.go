@@ -28,6 +28,9 @@ const ProjectJobs = ".molq/jobs"
 
 // Create selects the destination's scheduler. Unknown names are unsupported.
 func Create(cluster map[string]any, target transport.Transport) (Scheduler, error) {
+	if _, ok := cluster["scheduler"].(map[string]any); ok {
+		return NewProgram(target, cluster), nil
+	}
 	switch cluster["scheduler"] {
 	case "shell":
 		return NewShell(target, cluster), nil

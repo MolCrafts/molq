@@ -41,8 +41,8 @@ molq transfer -a hpc:runs/run_01/out.xyz .
 `CLUSTER:relative` is relative to that login's home. A local path is resolved
 against the shell's working directory, and it names the serve host's
 filesystem; with a remote `--endpoint`, that is the serve machine. One rsync
-run copies between a local path and one SSH cluster, or within one host.
-Two distinct SSH clusters require explicit local staging, as with rsync.
+run copies between a local path and one remote cluster, or within one host.
+Two distinct remote clusters require explicit local staging, as with rsync.
 `-e`/`--rsh`, `--rsync-path`, `-M`/`--remote-option` and daemon options belong
 to the cluster transport and are rejected. The result carries rsync's stdout
 under `output`, bounded to 1 MiB. `--transfer-deadline SECONDS` sets MolQ's

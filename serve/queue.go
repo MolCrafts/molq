@@ -185,7 +185,7 @@ func (s *Service) releasePlaces(ctx context.Context) {
 	var ids []string
 	for _, row := range rows {
 		if row.State == registry.Waiting || row.State == registry.Finished ||
-			(row.State == registry.Starting && time.Since(row.ChangedAt) < queueStartLimit) {
+			(row.State == registry.Starting && time.Since(row.ChangedAt) < queueStartLimit && !adrift(row)) {
 			continue
 		}
 		if groups[row.Machine] == nil {
@@ -194,6 +194,11 @@ func (s *Service) releasePlaces(ctx context.Context) {
 		groups[row.Machine] = append(groups[row.Machine], row)
 	}
 	runBatches(len(ids), func(i int) { s.releaseMachine(ctx, ids[i], groups[ids[i]]) })
+}
+
+func adrift(row registry.Job) bool {
+	record, err := readJobRecord(row)
+	return err == nil && record.Adrift
 }
 
 // releaseMachine asks about the jobs of one Cluster, or of one machine.
@@ -302,6 +307,9 @@ func (r *jobRecord) observe(jobs map[string]scheduler.Job) (live, missing bool) 
 		case known && scheduler.Terminal(job.State):
 			if r.Final == nil {
 				r.Final = map[string]scheduler.Job{}
+			}
+			if len(r.Lookup.Indices) == 0 {
+				job = job.In(r.Lookup.Directory)
 			}
 			r.Final[public] = publicJob(job, public, native.Incarnation)
 		case known && (job.State != "unknown" || job.Source != "shell_receipt"):

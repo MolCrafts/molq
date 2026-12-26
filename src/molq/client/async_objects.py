@@ -87,12 +87,12 @@ async def asubmit(
         raise MolqError("INVALID_INPUT", "Destination fields require cluster_type")
     if {"name", "scheduler"} & definition.keys():
         raise MolqError("INVALID_INPUT", "Use cluster_name and cluster_type")
-    fields = contract()["$defs"]["ClusterDefinition"]["properties"]
-    if definition.keys() - fields.keys():
+    known = contract()["$defs"]
+    if definition.keys() - known["ClusterDefinition"]["properties"].keys():
         raise MolqError("INVALID_INPUT", "Unknown destination fields")
     if cluster_type is not None and cluster_type not in (
         "local",
-        *fields["scheduler"]["enum"],
+        *known["SchedulerName"]["enum"],
     ):
         raise MolqError("INVALID_INPUT", "Unknown destination scheduler")
     if "transport" in definition and (not isinstance(definition["transport"], dict)):

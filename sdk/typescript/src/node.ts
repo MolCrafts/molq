@@ -1,7 +1,7 @@
 /** Native Node stdio transport calls Runtime, never another client. */
 import { spawn, ChildProcessWithoutNullStreams } from "node:child_process";
 import { Wire, MolqError, unwrap, isMutation, invalidInput, encodeRequest, decodeFrame } from "./wire.js";
-import { Molq, HttpWire, bindDestination, type SubmitOptions, type Destination, type ClusterDefinition } from "./index.js";
+import { Molq, HttpWire, bindDestination, type SubmitOptions, type Destination, type SchedulerName } from "./index.js";
 export * from "./index.js";
 export type NodeSubmitOptions = SubmitOptions & {
     registry?: string;
@@ -9,7 +9,7 @@ export type NodeSubmitOptions = SubmitOptions & {
     command?: string[];
 };
 /** Bind a callable destination; ordinary Node use starts temporary stdio lazily. */
-export async function submit(name: string, kindOrOptions?: ClusterDefinition["scheduler"] | "local" | NodeSubmitOptions, options: NodeSubmitOptions = {}): Promise<Destination> {
+export async function submit(name: string, kindOrOptions?: SchedulerName | "local" | NodeSubmitOptions, options: NodeSubmitOptions = {}): Promise<Destination> {
     const kind = typeof kindOrOptions === "string" ? kindOrOptions : undefined;
     if (typeof kindOrOptions === "object")
         options = kindOrOptions;

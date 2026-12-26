@@ -385,10 +385,21 @@ jobs.list 支持 canonical states、exact name 和可选项目过滤。Shell 的
 
 ## 机器的开与关（Lifecycle）
 
-Transport（文件与命令）、Scheduler（作业）、Lifecycle（开机与关机）是三个正交的概念，任何一个都不知道另外两个。Cluster 要么有 `transport`，要么有 `lifecycle`：后者的机器地址在打开后才知道，molq 用同一个 SSH Transport 访问它。`lifecycle` 需要 `capacity`，因此只用于 Shell。
+Transport（文件与命令）、Scheduler（作业）、Lifecycle（开机与关机）是三个正交的概念，任何一个都不知道另外两个。有 `lifecycle` 的 Cluster，机器地址在打开后才知道，molq 用同一个 SSH Transport 访问它；ssh 到不了时可以另写一个 `transport` 程序，它得到 lifecycle 报告的 `connection` 原文。`lifecycle` 需要 `capacity`，因此只用于 Shell。
 
-`lifecycle.command` 是使用者提供的程序，molq 以 `open|status|close` 作参数运行它，stdin 为 `{id, capacity?, config}`，stdout 为一个 `LifecycleReply`；每次调用限时 90 秒，可以重复。程序只回答“怎么开、怎么关、现在怎样”（`opening`、`open` 加 `Connection`、`closed`）；**何时**开关、作业、额度、传输都由 molq 决定，Runtime 不含任何平台代码。无法得到回答不等于已关闭。程序报告 `open` 后，molq 先登录并检查作业需要的程序：缺少程序，或十分钟内连不上，等待的作业失败并说明原因。
+`lifecycle.command` 是使用者提供的程序，molq 以 `open|status|close` 作参数运行它，stdin 为 `{id, capacity?, image?, config}`，stdout 为一个 `LifecycleReply`；每次调用限时 90 秒，可以重复。程序只回答“怎么开、怎么关、现在怎样”（`opening`、`open` 加 `Connection`、`closed`）；**何时**开关、作业、额度、传输都由 molq 决定，Runtime 不含任何平台代码。无法得到回答不等于已关闭。程序报告 `open` 后，molq 先登录并检查作业需要的程序：缺少程序，或十分钟内连不上，等待的作业失败并说明原因。
 
-机器状态只存在 `clusters.machine`：`closed → opening → open → closing`。排队、开机、关机在同一个事务里决定。打开的机器以整个 `capacity` 计入额度，它的作业不再另计；空闲 `idle_seconds`（默认 1800）后关闭，别的 Cluster 等它的额度时立即关闭。作业在机器打开前为 `queued`，`native_id` 始终为 `molq-<run_id>`；机器自行消失时，运行中的作业以 `node_failure` 结束，等待的作业打开新机器。最终状态留在队列条目里，机器关闭后仍可查询。`clusters.close` 立即关闭空闲机器；没有对应的 open。机器未关闭时不能修改或删除该 Cluster。开关机只由常驻的 `molq serve` 进行。
+机器状态只存在表 `machines`：`closed → opening → open → closing`。排队、开机、关机在同一个事务里决定。打开的机器以整个 `capacity` 计入额度，它的作业不再另计；空闲 `idle_seconds`（默认 1800）后关闭，别的 Cluster 等它的额度时立即关闭。作业在机器打开前为 `queued`，`native_id` 始终为 `molq-<run_id>`；机器自行消失时，运行中的作业以 `node_failure` 结束，等待的作业打开新机器。最终状态留在队列条目里，机器关闭后仍可查询。`clusters.close` 立即关闭空闲机器；没有对应的 open。机器未关闭时不能修改或删除该 Cluster。开关机只由常驻的 `molq serve` 进行。
 
-镜像准备（`molq.image`）只存在于 Python 客户端，不进入 serve 与 RPC。
+`execution.container {image, mounts}` 让一个作业自带镜像，只有带 `lifecycle` 的 Cluster 接受。它得到一台只属于自己的机器，`id` 就是作业的 `molq-<run_id>`，大小为作业要的资源（未写则为整个 `capacity`）。`image` 原样交给 lifecycle 程序；`mounts` 由 molq 在机器打开时从 serve 主机复制过去，可重复执行。作业结束后，运行目录复制回 serve 主机的同一路径，复制完成前作业仍为 `running`，然后立即关机。镜像打不开只影响这一个作业。
+
+## 站点自己的程序
+
+`transport`、`scheduler`、`lifecycle`、`image` 都可以是 `{command, config}`。molq 不经 shell 启动 `command`，原样传递 `config`。
+
+- transport：`<command> <settings JSON> target <words...>`，语义与 `ssh` 相同，255 表示未连上；rsync 用它作 `--rsh`。
+- scheduler：`<command> validate|submit|recover|query|cancel`，按行交换 JSON（`SchedulerMessage`）；程序可在途中请求在目标上执行命令，由该 Cluster 的 Transport 执行。脚本由 molq 写好。提交途中断掉，或命令结果不明，一律为 `OUTCOME_UNKNOWN`，之后只用 `recover` 查找，不重复提交。它的作业只以 molq 的 ID 出现，因此列表只含 molq 提交的作业；不支持 array 与 requeue。
+- lifecycle：见上。
+- image：`<command> plan|build|resolve`，由 `molq image` 在使用者的电脑上运行，不经过 serve，不限时；回答为 `ImageReply`，镜像必须带 digest。
+
+替换 `command` 不改变目的地；transport 或 scheduler 的 `config` 改变则需要新的 Cluster。

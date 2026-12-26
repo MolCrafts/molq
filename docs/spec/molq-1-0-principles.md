@@ -135,7 +135,7 @@
     不得因为 runtime 停止而关闭一个由用户或其他程序建立的 ControlMaster。
 
 32. **Transport 与 Scheduler 必须正交。**
-    SSH Transport 不理解 Slurm 语义；SlurmScheduler 不实现 SSH。Scheduler 只通过 Transport 执行操作。机器的开与关（Lifecycle）是第三个正交的概念：平台程序只实现怎么开、怎么关，何时开关由 molq 决定。
+    SSH Transport 不理解 Slurm 语义；SlurmScheduler 不实现 SSH。Scheduler 只通过 Transport 执行操作。机器的开与关（Lifecycle）是第三个正交的概念：平台程序只实现怎么开、怎么关，何时开关由 molq 决定；做镜像（Image）是第四个。四者都可以换成站点自己的程序，写法都是 Cluster 定义里的 `{command, config}`；作业描述、队列、额度、脚本、输出与清理始终属于 molq。
 
 ---
 

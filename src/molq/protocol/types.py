@@ -201,6 +201,16 @@ class Defaults(TypedDict):
     cwd: NotRequired[str]
 
 
+class Program(TypedDict):
+    """Canonical wire shape."""
+
+    command: list[str]
+    config: NotRequired[dict[str, Any]]
+
+
+SchedulerName = Literal["shell", "slurm", "pbs", "lsf"]
+
+
 class TransportDefinition0(TypedDict):
     """Canonical wire shape."""
 
@@ -214,7 +224,7 @@ class TransportDefinition1(TypedDict):
     alias: str
 
 
-TransportDefinition = TransportDefinition0 | TransportDefinition1
+TransportDefinition = TransportDefinition0 | TransportDefinition1 | Program
 
 
 class Capacity(TypedDict):
@@ -238,13 +248,14 @@ class ClusterDefinition(TypedDict):
     """Canonical wire shape."""
 
     name: str
-    scheduler: Literal["shell", "slurm", "pbs", "lsf"]
+    scheduler: SchedulerName | Program
     transport: NotRequired[TransportDefinition]
     defaults: NotRequired[Defaults]
     launcher: NotRequired[Literal["srun", "mpirun", "mpiexec"]]
     pbs_dialect: NotRequired[Literal["openpbs"]]
     capacity: NotRequired[Capacity]
     lifecycle: NotRequired[Lifecycle]
+    image: NotRequired[Program]
 
 
 class SchedulingDefaults(TypedDict):
@@ -397,13 +408,14 @@ class ClusterRecord(TypedDict):
     """Canonical wire shape."""
 
     name: str
-    scheduler: Literal["shell", "slurm", "pbs", "lsf"]
+    scheduler: SchedulerName | Program
     transport: NotRequired[TransportDefinition]
     defaults: NotRequired[Defaults]
     launcher: NotRequired[Literal["srun", "mpirun", "mpiexec"]]
     pbs_dialect: NotRequired[Literal["openpbs"]]
     capacity: NotRequired[Capacity]
     lifecycle: NotRequired[Lifecycle]
+    image: NotRequired[Program]
     id: str
     revision: int
     machine: NotRequired[ClusterRecordmachine]
@@ -423,7 +435,7 @@ class LifecycleReply0result(TypedDict):
     """Canonical wire shape."""
 
     state: NotRequired[Literal["opening", "open", "closed"]]
-    connection: NotRequired[Connection]
+    connection: NotRequired[dict[str, Any]]
     reason: NotRequired[str]
 
 
@@ -440,6 +452,79 @@ class LifecycleReply1(TypedDict):
 
 
 LifecycleReply = LifecycleReply0 | LifecycleReply1
+
+
+class ImageReply0result(TypedDict):
+    """Canonical wire shape."""
+
+    reference: NotRequired[str]
+    details: NotRequired[dict[str, Any]]
+
+
+class ImageReply0(TypedDict):
+    """Canonical wire shape."""
+
+    result: ImageReply0result
+
+
+class ImageReply1(TypedDict):
+    """Canonical wire shape."""
+
+    error: ErrorData
+
+
+ImageReply = ImageReply0 | ImageReply1
+
+
+class SchedulerMessage0run(TypedDict):
+    """Canonical wire shape."""
+
+    argv: list[str]
+    input: NotRequired[str]
+
+
+class SchedulerMessage0(TypedDict):
+    """Canonical wire shape."""
+
+    run: SchedulerMessage0run
+
+
+class SchedulerMessage1result(TypedDict):
+    """Canonical wire shape."""
+
+    jobs: NotRequired[list[ProgramJob]]
+
+
+class SchedulerMessage1(TypedDict):
+    """Canonical wire shape."""
+
+    result: SchedulerMessage1result
+
+
+class SchedulerMessage2(TypedDict):
+    """Canonical wire shape."""
+
+    error: ErrorData
+
+
+SchedulerMessage = SchedulerMessage0 | SchedulerMessage1 | SchedulerMessage2
+
+
+class ProgramJob(TypedDict):
+    """Canonical wire shape."""
+
+    native_id: str
+    incarnation: NotRequired[str]
+    state: Literal[
+        "queued", "running", "succeeded", "failed", "cancelled", "timed_out", "unknown"
+    ]
+    raw_state: NotRequired[str]
+    exit_code: NotRequired[int]
+    failure_reason: NotRequired[str]
+    workdir: NotRequired[str]
+    submitted_at: NotRequired[str]
+    started_at: NotRequired[str]
+    ended_at: NotRequired[str]
 
 
 class MolqHelloParams(TypedDict):

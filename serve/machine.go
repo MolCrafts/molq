@@ -64,8 +64,15 @@ func (s *Service) machineAt(ctx context.Context, cluster, id string) (map[string
 	return machineBinding(machine), nil
 }
 
+// machineBinding reaches an open machine: over SSH, or with the program that the
+// Cluster names, which then alone reads the connection.
 func machineBinding(machine registry.Machine) map[string]any {
-	return map[string]any{"kind": "ssh", "connection": machine.Address, "opening": fmt.Sprintf("%s-%d", machine.ID, machine.Requested)}
+	binding := cloneMap(mapValue(machine.Definition["transport"]))
+	if len(binding) == 0 {
+		binding["kind"] = "ssh"
+	}
+	binding["connection"], binding["opening"] = machine.Address, fmt.Sprintf("%s-%d", machine.ID, machine.Requested)
+	return binding
 }
 
 // runner is the Transport of a Cluster. It stays valid while machines come and go.
@@ -269,6 +276,12 @@ func (s *Service) turnMachine(ctx context.Context, machine *registry.Machine) {
 			moved(machine, closing) // Whatever was made of it must not stay.
 		}
 		return
+	}
+	if status.State == lifecycle.Open && machineBinding(*machine)["kind"] == "ssh" {
+		if err := protocol.Current().ValidateDocument(status.Connection, "#/$defs/Connection"); err != nil {
+			machine.Failure = asData(protocol.Fail("TRANSPORT_UNAVAILABLE", "The lifecycle reported no SSH destination", map[string]any{"detail": err.Error()}))
+			return
+		}
 	}
 	machine.Failure, machine.Checked = nil, time.Now().Unix()
 	switch {

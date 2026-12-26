@@ -75,6 +75,18 @@ for site-specific scheduling and container requirements.
 [quickstart](getting-started.md#command-line) shows how to extract it.
 Wait timeouts and intervals are in seconds.
 
+## Images
+
+```sh
+molq image plan gpu-box --profile @profile.json
+molq image build gpu-box --profile @profile.json
+molq image resolve gpu-box registry.site/me/task:3
+```
+
+These run the [image program](programs.md#image) of the cluster on this computer.
+`job submit --image REFERENCE` runs an argv command in
+[an image of its own](jobs.md#an-image-of-its-own).
+
 ## Queue and history
 
 ```sh

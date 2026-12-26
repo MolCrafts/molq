@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any
 
 from molq.errors import MolqError
-from molq.lavas.config import LavasConfig
 from molq.lavas.harbor import Harbor
 
 _PIN = re.compile(r".+@sha256:[0-9a-f]{64}")
@@ -41,26 +40,6 @@ def base_changed(message: str, **context: Any) -> MolqError:
 
 def detail(error: Exception) -> str:
     return f"{type(error).__name__}: {error}"[:500]
-
-
-def load_cluster(path: str) -> tuple[str | None, LavasConfig]:
-    """Read a molq cluster definition (or a bare Lavas config) file."""
-    try:
-        document = json.loads(Path(path).read_text())
-    except (OSError, ValueError) as error:
-        raise MolqError(
-            "IMAGE_PREPARER_UNAVAILABLE",
-            "Lavas cluster definition is unreadable",
-            path=path,
-            detail=detail(error),
-        ) from None
-    if not isinstance(document, dict):
-        raise refused("Lavas cluster definition must be a JSON object", path=path)
-    name = None
-    if isinstance(document.get("lifecycle"), dict):
-        name = document.get("name")
-        document = document["lifecycle"].get("config") or {}
-    return name, LavasConfig.parse(document)
 
 
 # -- build context (willmat ``prepare``) -----------------------------------------

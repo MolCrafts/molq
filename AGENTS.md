@@ -42,6 +42,12 @@ backward compatibility.
   `open`, `status` and `close` (`molq/lifecycle.py`, `lifecycle/`) and nothing
   else; when to open or close, queueing, budgets, files and jobs are molq's
   (`serve/machine.go`). A machine's state lives only in the table `machines`.
+- **Every one of them, and the image builder, can be a program of the site**:
+  `{command, config}` in the cluster definition (`docs/programs.md`). A program
+  knows how to do one thing on its platform. Schemas, scripts, queueing, budgets,
+  files, recovery and cleanup are molq's; platform names never appear in Go.
+- **A job with its own image gets its own machine** (`serve/image.go`): molq
+  copies its mounts there and its results back; the lifecycle gets the image name.
 - **No capability inventory, probing, feature negotiation or fallback.**
   Validation proves schema validity and exact representation only; real
   scheduling resources and permissions remain native decisions.

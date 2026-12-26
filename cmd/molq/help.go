@@ -107,6 +107,14 @@ var commandHelp = map[string]string{
   With a lifecycle, molq opens the cluster's machine when a job is submitted,
   runs every job on it and closes it when it has been idle. list and get show
   its state. close closes it now; it refuses while jobs are unfinished.`,
+	"image": `molq image plan CLUSTER --profile JSON [--lock JSON]
+  molq image build CLUSTER --profile JSON [--lock JSON]
+  molq image resolve CLUSTER REFERENCE
+
+  Make an image that jobs can name as execution.container.image. The program in
+  the cluster's "image" does it, on this computer; it defines what a profile is.
+  plan builds nothing. resolve gives the digest that a tag names now. The answer
+  has the reference and details; pass details as --lock to get the same image.`,
 	"job": `molq job submit CLUSTER --project-root PATH [--preset NAME]... -- ARGV
   molq job submit CLUSTER --project-root PATH [--preset NAME]... --spec JSON [--request-key KEY]
   molq job preview CLUSTER --project-root PATH [--preset NAME]... [--spec JSON | -- ARGV]

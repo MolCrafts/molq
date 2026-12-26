@@ -1,6 +1,12 @@
 package protocol
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
+
+// Text is what a program printed, with bytes that are no text replaced.
+func Text(data []byte) string { return strings.ToValidUTF8(string(data), "\uFFFD") }
 
 // Int reads a whole JSON number, however it was decoded.
 func Int(value any) (int, bool) {
@@ -20,6 +26,21 @@ func Int(value any) (int, bool) {
 	default:
 		return 0, false
 	}
+}
+
+// Program reads {"command": [...], "config": {...}}, the way every definition
+// names a program of the site. The command is empty when there is none.
+func Program(definition any) (argv []string, config any) {
+	fields, _ := definition.(map[string]any)
+	items, _ := fields["command"].([]any)
+	for _, item := range items {
+		word, _ := item.(string)
+		argv = append(argv, word)
+	}
+	if config = fields["config"]; config == nil {
+		config = map[string]any{}
+	}
+	return argv, config
 }
 
 // Transient reports that the same call may succeed later: the target or its

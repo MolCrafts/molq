@@ -93,7 +93,7 @@ func (r *Registry) Mutate(definition map[string]any, key string, expectedRevisio
 			}
 		} else {
 			for _, field := range []string{"scheduler", "transport"} {
-				if !jsonEqual(old[field], definition[field]) {
+				if !jsonEqual(destination(old[field]), destination(definition[field])) {
 					return nil, protocol.Fail("INVALID_INPUT", "Changed compute destination requires a new Cluster ID", map[string]any{"field": field})
 				}
 			}
@@ -166,4 +166,13 @@ func jsonEqual(left, right any) bool {
 	a, _ := json.Marshal(left)
 	b, _ := json.Marshal(right)
 	return string(a) == string(b)
+}
+
+// destination is the part of a binding that says where jobs go. A program may
+// move to another path, and still reach the same place.
+func destination(binding any) any {
+	if fields, ok := binding.(map[string]any); ok && fields["command"] != nil {
+		return map[string]any{"config": fields["config"]}
+	}
+	return binding
 }

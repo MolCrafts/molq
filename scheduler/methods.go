@@ -44,31 +44,7 @@ func (c *core) native(ctx context.Context, argv []string, mutation bool, input [
 func (c *core) nativeWithLabel(ctx context.Context, argv []string, command string, mutation bool, input []byte, hasInput bool) (string, error) {
 	result, err := c.transport.Run(ctx, argv, 30*time.Second, input, hasInput)
 	if err != nil {
-		item, ok := err.(*protocol.Error)
-		if !ok {
-			return "", err
-		}
-		if !mutation && item.Kind == "PARTIAL_FAILURE" {
-			return "", err
-		}
-		dispatched := item.Context["dispatched"] != false
-		// Authentication never ran the scheduler command. A dropped connection
-		// after dispatch still leaves a mutation outcome unknown.
-		if mutation && dispatched && item.Kind != "AUTH_REQUIRED" && item.Kind != "PERMISSION_DENIED" {
-			extra := map[string]any{"command": command}
-			if diagnostic, ok := item.Context["diagnostic"]; ok {
-				extra["diagnostic"] = diagnostic
-			}
-			return "", protocol.FailOutcome("OUTCOME_UNKNOWN", "Native mutation outcome is unknown", "unknown", extra)
-		}
-		if explainedTransport(item.Kind) {
-			return "", withCommand(item, command)
-		}
-		extra := map[string]any{"command": command, "cause": item.Kind, "detail": item.Message}
-		if diagnostic, ok := item.Context["diagnostic"]; ok {
-			extra["diagnostic"] = diagnostic
-		}
-		return "", protocol.Fail("SCHEDULER_UNAVAILABLE", "Native scheduler operation unavailable", extra)
+		return "", unanswered(err, command, mutation)
 	}
 	if result.ReturnCode != 0 {
 		kind := "SCHEDULER_UNAVAILABLE"
@@ -88,6 +64,36 @@ func (c *core) nativeWithLabel(ctx context.Context, argv []string, command strin
 		})
 	}
 	return result.Text(), nil
+}
+
+// unanswered explains a command that brought no result: it never ran, or nobody
+// knows what became of it.
+func unanswered(err error, command string, mutation bool) error {
+	item, ok := err.(*protocol.Error)
+	if !ok {
+		return err
+	}
+	if !mutation && item.Kind == "PARTIAL_FAILURE" {
+		return err
+	}
+	dispatched := item.Context["dispatched"] != false
+	// Authentication never ran the scheduler command. A dropped connection
+	// after dispatch still leaves a mutation outcome unknown.
+	if mutation && dispatched && item.Kind != "AUTH_REQUIRED" && item.Kind != "PERMISSION_DENIED" {
+		extra := map[string]any{"command": command}
+		if diagnostic, ok := item.Context["diagnostic"]; ok {
+			extra["diagnostic"] = diagnostic
+		}
+		return protocol.FailOutcome("OUTCOME_UNKNOWN", "Native mutation outcome is unknown", "unknown", extra)
+	}
+	if explainedTransport(item.Kind) {
+		return withCommand(item, command)
+	}
+	extra := map[string]any{"command": command, "cause": item.Kind, "detail": item.Message}
+	if diagnostic, ok := item.Context["diagnostic"]; ok {
+		extra["diagnostic"] = diagnostic
+	}
+	return protocol.Fail("SCHEDULER_UNAVAILABLE", "Native scheduler operation unavailable", extra)
 }
 
 func (c *core) Requeue(context.Context, Job) error {

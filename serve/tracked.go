@@ -30,6 +30,10 @@ type tracked struct {
 	machine *demand
 }
 
+// program reports that a program of the site is the Scheduler. molq then knows
+// its jobs under IDs of its own only.
+func (b *tracked) program() bool { return mapValue(b.definition["scheduler"])["command"] != nil }
+
 func memberID(id string, index int) string { return id + "_" + strconv.Itoa(index) }
 
 func memberDirectory(directory string, index int) string {
@@ -94,7 +98,7 @@ func (b *tracked) submit(ctx context.Context, params, spec map[string]any, direc
 		row.State = registry.Starting
 	}
 	row.GPUs, row.CPUs = need.gpus, need.cpus
-	if row.State == registry.Waiting {
+	if row.State == registry.Waiting || b.program() {
 		if record.Result, err = b.answer(groupJob(row.ID, b.waiting(ctx, row, record), record), record); err != nil {
 			return nil, err
 		}
@@ -135,7 +139,7 @@ func (b *tracked) submit(ctx context.Context, params, spec map[string]any, direc
 		}
 		row = claimed
 	}
-	result, err := b.hand(ctx, row, record, false)
+	result, err := b.hand(ctx, row, record, b.program())
 	if failure, ok := err.(*protocol.Error); ok && failure.Outcome == "not_applied" {
 		b.refused(ctx, row, record, err)
 		if row.RequestKey == "" {
@@ -177,11 +181,10 @@ func (b *tracked) hand(ctx context.Context, row registry.Job, record jobRecord, 
 	}
 	job, err := b.at(row, record).Submit(ctx, spec, row.Directory)
 	if err != nil {
-		if failure, ok := err.(*protocol.Error); ok {
-			if id := stringField(failure.Context["native_id"]); id != "" && failure.Outcome != "not_applied" {
-				record.Lookup.NativeID = id
-				_, _ = b.service.moveJob(ctx, row, registry.Starting, record)
-			}
+		if failure, ok := err.(*protocol.Error); ok && failure.Outcome != "not_applied" {
+			record.Lookup.NativeID, record.Adrift = stringField(failure.Context["native_id"]), true
+			_, _ = b.service.moveJob(ctx, row, registry.Starting, record)
+			b.service.queue.nudge()
 		}
 		return nil, err
 	}
@@ -326,12 +329,13 @@ func (b *tracked) query(ctx context.Context, ids []string, ask jobQuery) (map[st
 		item    scheduler.Scheduler
 		natives []string
 		renamed map[string]string
+		places  map[string]string // directories of jobs that do not say themselves
 		row     registry.Job
 	}
 	places := map[string]*place{}
 	at := func(row registry.Job, record jobRecord) *place {
 		if places[row.Machine] == nil {
-			places[row.Machine] = &place{item: b.at(row, record), renamed: map[string]string{}, row: row}
+			places[row.Machine] = &place{item: b.at(row, record), renamed: map[string]string{}, places: map[string]string{}, row: row}
 		}
 		return places[row.Machine]
 	}
@@ -356,6 +360,9 @@ func (b *tracked) query(ctx context.Context, ids []string, ask jobQuery) (map[st
 			there := at(row, record)
 			there.natives = append(there.natives, native.ID)
 			there.renamed[native.ID] = id
+			if len(record.Lookup.Indices) == 0 {
+				there.places[id] = row.Directory
+			}
 			own[id] = scheduler.Job{Incarnation: native.Incarnation}
 			continue
 		}
@@ -377,7 +384,7 @@ func (b *tracked) query(ctx context.Context, ids []string, ask jobQuery) (map[st
 			delete(known, native)
 			delete(own, id)
 			if ok {
-				own[id] = shown(there.row, publicJob(job, id, expected))
+				own[id] = shown(there.row, publicJob(job.In(there.places[id]), id, expected))
 			}
 		}
 		for id, job := range known {
@@ -401,7 +408,7 @@ func publicJob(job scheduler.Job, id, incarnation string) scheduler.Job {
 }
 
 func (b *tracked) List(ctx context.Context, projectRoot string) ([]scheduler.Job, error) {
-	if b.machine != nil {
+	if b.machine != nil || b.program() {
 		return b.listQueue(ctx, projectRoot)
 	}
 	jobs, err := b.Scheduler.List(ctx, projectRoot)
@@ -412,8 +419,8 @@ func (b *tracked) List(ctx context.Context, projectRoot string) ([]scheduler.Job
 	return b.merge(ctx, jobs, time.Now().Add(-time.Hour), func(job scheduler.Job) bool { return !scheduler.Terminal(job.State) })
 }
 
-// listQueue lists the unfinished jobs of a machine. They all came through the
-// queue, so it answers also while the machine is closed.
+// listQueue lists the unfinished jobs that molq submitted, where there are no
+// others. It answers also while a machine is closed.
 func (b *tracked) listQueue(ctx context.Context, projectRoot string) ([]scheduler.Job, error) {
 	rows, err := b.service.Registry.ClusterJobs(ctx, b.cluster, time.Now())
 	if err != nil {
@@ -451,7 +458,7 @@ func text(value *string) string {
 
 func (b *tracked) HistoryRange(ctx context.Context, since, until time.Time) ([]scheduler.Job, error) {
 	var jobs []scheduler.Job
-	if b.machine == nil {
+	if b.machine == nil && !b.program() {
 		var err error
 		if jobs, err = b.Scheduler.HistoryRange(ctx, since, until); err != nil {
 			return nil, err

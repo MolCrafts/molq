@@ -3,24 +3,9 @@
 import json
 from pathlib import Path
 
+from contract_parts import file_path, identifier, obj, positive, program, ref, string
+from contract_programs import add_programs
 
-def obj(properties, required=()):
-    return {
-        "type": "object",
-        "properties": properties,
-        "required": list(required),
-        "additionalProperties": False,
-    }
-
-
-def ref(name):
-    return {"$ref": f"#/$defs/{name}"}
-
-
-string = {"type": "string", "minLength": 1, "maxLength": 4096}
-identifier = {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"}
-positive = {"type": "integer", "minimum": 1, "maximum": 1000000}
-file_path = {"type": "string", "maxLength": 4096}
 strings = {"type": "array", "items": string, "minItems": 1, "maxItems": 4096}
 env = {
     "type": "object",
@@ -223,10 +208,13 @@ defs = {
             "cwd": string,
         }
     ),
+    "Program": program,
+    "SchedulerName": {"enum": ["shell", "slurm", "pbs", "lsf"]},
     "TransportDefinition": {
         "oneOf": [
             obj({"kind": {"const": "local"}}, ["kind"]),
             obj({"kind": {"const": "ssh"}, "alias": identifier}, ["kind", "alias"]),
+            ref("Program"),
         ]
     },
     # What a Shell target's jobs share on its one machine.
@@ -239,17 +227,10 @@ defs = {
         },
         ["cpus"],
     ),
-    # Who opens and closes the machine of a Cluster. Its address comes from
-    # opening it, so it takes the place of a Transport.
+    # Who opens and closes the machine of a Cluster, which has no fixed address.
     "Lifecycle": obj(
         {
-            "command": {
-                "type": "array",
-                "items": string,
-                "minItems": 1,
-                "maxItems": 64,
-            },
-            "config": {"type": "object"},
+            **program["properties"],
             "idle_seconds": {"type": "integer", "minimum": 0, "maximum": 604800},
         },
         ["command"],
@@ -257,13 +238,15 @@ defs = {
     "ClusterDefinition": obj(
         {
             "name": identifier,
-            "scheduler": {"enum": ["shell", "slurm", "pbs", "lsf"]},
+            "scheduler": {"oneOf": [ref("SchedulerName"), ref("Program")]},
             "transport": ref("TransportDefinition"),
             "defaults": ref("Defaults"),
             "launcher": {"enum": ["srun", "mpirun", "mpiexec"]},
             "pbs_dialect": {"enum": ["openpbs"]},
             "capacity": ref("Capacity"),
             "lifecycle": ref("Lifecycle"),
+            # How the site makes images; clients run it, serve does not.
+            "image": ref("Program"),
         },
         ["name", "scheduler"],
     ),
@@ -277,7 +260,11 @@ defs["ClusterDefinition"]["allOf"] = [
     # An open machine counts against the budgets with its whole capacity.
     {
         "if": {"required": ["lifecycle"]},
-        "then": {"required": ["capacity"], "not": {"required": ["transport"]}},
+        "then": {
+            "required": ["capacity"],
+            # Its address comes from opening it: a Transport here is a program.
+            "properties": {"transport": {"required": ["command"]}},
+        },
     },
 ]
 defs["SchedulingDefaults"] = obj(
@@ -743,47 +730,7 @@ unknown = set(mutations) - set(params)
 if unknown:
     raise SystemExit(f"Mutations name unknown methods: {sorted(unknown)}")
 
-# Where ssh reaches an open machine; no field may start with "-".
-_ssh_word = {"type": "string", "maxLength": 1024, "pattern": "^[^-\\s][^\\s]*$"}
-defs["Connection"] = obj(
-    {
-        "host": _ssh_word,
-        "user": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$"},
-        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
-        "proxy_jump": _ssh_word,
-        "identity_file": _ssh_word,
-    },
-    ["host"],
-)
-defs["Connection"]["description"] = (
-    "SSH destination of an open machine: ssh [-l user] [-p port] "
-    "[-J proxy_jump] [-i identity_file] host."
-)
-# What a lifecycle command prints: the answer to one call, or why it failed.
-defs["LifecycleReply"] = {
-    "oneOf": [
-        obj(
-            {
-                "result": {
-                    **obj(
-                        {
-                            "state": {"enum": ["opening", "open", "closed"]},
-                            "connection": ref("Connection"),
-                            "reason": {"type": "string", "maxLength": 4096},
-                        }
-                    ),
-                    "if": {
-                        "required": ["state"],
-                        "properties": {"state": {"const": "open"}},
-                    },
-                    "then": {"required": ["connection"]},
-                }
-            },
-            ["result"],
-        ),
-        obj({"error": ref("ErrorData")}, ["error"]),
-    ]
-}
+add_programs(defs)
 
 contract = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",

@@ -102,6 +102,38 @@ Each unit appears once in the plan. A single unit needs no explicit plan.
 reports the first failure in plan order. Multiple units in a batch job require
 an explicit task budget; parallel branches must fit that budget.
 
+## An image of its own
+
+On a cluster whose machines molq [opens](schedulers.md#open-and-close-the-machine),
+a job can name the image it needs. It then gets a machine for itself, which is
+closed when the job has ended:
+
+```python
+from molq import Container, Execution, ExecutionUnit, JobSpec, Mount
+
+spec = JobSpec(
+    Execution(
+        units=(ExecutionUnit.argv("main", ["python", "/work/run.py"]),),
+        container=Container(
+            image="registry.site/me/task:3@sha256:...",
+            mounts=(Mount("/home/me/work", "/work"),),
+        ),
+    ),
+)
+```
+
+- `mounts` are files and directories where `molq serve` runs. They are copied to
+  the machine before the job starts; changes to them there are lost.
+- What the job writes into its run directory is copied back to the same path
+  where `molq serve` runs. Until then the job counts as `running`. Links that lead
+  out of the directory are left out.
+- Without `resources` the job gets a machine of the cluster's full `capacity`,
+  otherwise one of the size it asks for. It counts against the budgets.
+- The image needs an SSH server, `bash`, `ps`, `flock`, `taskset`, `lscpu` and
+  `rsync`. An image that cannot be opened or lacks one of them fails its own job
+  and no other.
+- Other clusters refuse such a job. `molq job submit --image` sets the image.
+
 ## MPI
 
 Declare ranks and threads, and configure the cluster's launcher:

@@ -1,6 +1,6 @@
 /** Destination decorators over the public RPC client. */
 import { Cluster, type Job, type JobCollection, Molq, MolqError } from "./index.js";
-import type { ClusterDefinition, JobSpec } from "./types.js";
+import type { ClusterDefinition, JobSpec, SchedulerName } from "./types.js";
 export type SubmitOptions = Partial<Omit<ClusterDefinition, "name" | "scheduler">> & {
     endpoint?: string;
     token?: string;
@@ -17,15 +17,13 @@ function invalid(message: string): MolqError {
     return new MolqError({ kind: "INVALID_INPUT", message, outcome: "not_applied", context: {} });
 }
 /** Bind or select a destination; registration is explicit and never resent. */
-export async function bindDestination(mq: Molq, name: string, kind?: ClusterDefinition["scheduler"] | "local", options: SubmitOptions = {}): Promise<Destination> {
+export async function bindDestination(mq: Molq, name: string, kind?: SchedulerName | "local", options: SubmitOptions = {}): Promise<Destination> {
     let cluster = mq.cluster(name, options.projectRoot);
     const { endpoint, token, timeout, registryId, projectRoot, ...definition } = options;
     try {
         const allowed = new Set(["transport", "defaults", "launcher", "pbs_dialect"]);
         if (Object.keys(definition).some(key => !allowed.has(key)))
             throw invalid("Unknown destination fields");
-        if (kind && !["local", "shell", "slurm", "pbs", "lsf"].includes(kind))
-            throw invalid("Unknown destination scheduler");
         if (Object.hasOwn(definition, "transport") && (!definition.transport || typeof definition.transport !== "object" || Array.isArray(definition.transport)))
             throw invalid("Destination transport must be an object");
         if (!kind && Object.keys(definition).length)

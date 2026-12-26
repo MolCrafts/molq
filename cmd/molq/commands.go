@@ -89,6 +89,8 @@ func dispatchCommand(client *caller, command string, flags map[string][]string, 
 		return clusterCommand(client, positionals, flags)
 	case "job":
 		return jobCommand(client, positionals, flags)
+	case "image":
+		return imageCommand(client, positionals, flags)
 	case "transfer":
 		return transferCommand(client, positionals, transferSeconds)
 	case "preset":
@@ -96,7 +98,7 @@ func dispatchCommand(client *caller, command string, flags map[string][]string, 
 	case "project":
 		return projectCommand(client, positionals, flags)
 	default:
-		return nil, protocol.Fail("INVALID_INPUT", "usage: molq cluster|job|preset|project|transfer|discover|serve|rpc|watch|ping|health|doctor", nil)
+		return nil, protocol.Fail("INVALID_INPUT", "usage: molq cluster|job|preset|project|image|transfer|discover|serve|rpc|watch|ping|health|doctor", nil)
 	}
 }
 
@@ -233,6 +235,7 @@ func jobSubmission(verb string, positionals []string, flags map[string][]string)
 	scheduling := map[string]any{}
 	resources := map[string]any{}
 	var watchdog any
+	image := ""
 	for flag, values := range flags {
 		if flag == "--preset" {
 			continue
@@ -247,6 +250,8 @@ func jobSubmission(verb string, positionals []string, flags map[string][]string)
 			scheduling[strings.TrimPrefix(flag, "--")] = value
 		case "--memory-bytes":
 			resources["memory_bytes"] = value
+		case "--image":
+			image = value
 		case "--gpu-watchdog":
 			gpu, err := readJSON(value)
 			if err != nil {
@@ -269,8 +274,8 @@ func jobSubmission(verb string, positionals []string, flags map[string][]string)
 	}
 	var spec any
 	if specText != "" {
-		if len(positionals) != 1 || len(scheduling)+len(resources) != 0 || watchdog != nil {
-			return nil, protocol.Fail("INVALID_INPUT", "Provide scheduling, resources and watchdog in --spec", nil)
+		if len(positionals) != 1 || len(scheduling)+len(resources) != 0 || watchdog != nil || image != "" {
+			return nil, protocol.Fail("INVALID_INPUT", "Provide scheduling, resources, image and watchdog in --spec", nil)
 		}
 		value, err := readJSON(specText)
 		if err != nil {
@@ -283,6 +288,9 @@ func jobSubmission(verb string, positionals []string, flags map[string][]string)
 		}}
 		if watchdog != nil {
 			execution["watchdog"] = watchdog
+		}
+		if image != "" {
+			execution["container"] = map[string]any{"image": image}
 		}
 		body := map[string]any{"execution": execution}
 		if len(scheduling) > 0 {

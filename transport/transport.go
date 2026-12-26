@@ -66,6 +66,9 @@ type None struct{}
 // Create selects the configured transport.
 func Create(definition map[string]any) Transport {
 	word := func(source map[string]any, key string) string { text, _ := source[key].(string); return text }
+	if argv, config := protocol.Program(definition); len(argv) > 0 {
+		return Program{argv: argv, config: config, connection: definition["connection"]}
+	}
 	switch definition["kind"] {
 	case "ssh":
 		if at, ok := definition["connection"].(map[string]any); ok {
@@ -157,6 +160,14 @@ func (s SSH) Run(ctx context.Context, argv []string, timeout time.Duration, inpu
 }
 
 func (s SSH) Read(ctx context.Context, path string, offset, limit int) ([]byte, error) {
+	return readRemote(ctx, s, path, offset, limit)
+}
+
+func (s SSH) Write(ctx context.Context, path string, data []byte, offset *int) error {
+	return writeRemote(ctx, s, path, data, offset)
+}
+
+func readRemote(ctx context.Context, s Transport, path string, offset, limit int) ([]byte, error) {
 	if offset < 0 || limit < 0 || limit > fileChunkLimit {
 		return nil, protocol.Fail("INVALID_INPUT", "Invalid target file range", nil)
 	}
@@ -180,7 +191,7 @@ func (s SSH) Read(ctx context.Context, path string, offset, limit int) ([]byte, 
 	return result.Stdout[start:end], nil
 }
 
-func (s SSH) Write(ctx context.Context, path string, data []byte, offset *int) error {
+func writeRemote(ctx context.Context, s Transport, path string, data []byte, offset *int) error {
 	parent := posixpath.Dir(path)
 	var nonce [8]byte
 	_, _ = rand.Read(nonce[:])

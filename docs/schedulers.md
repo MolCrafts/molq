@@ -105,7 +105,7 @@ use that one.
 ## Open and close the machine
 
 Some machines exist only while you use them, such as a cloud instance. Give the
-destination a `lifecycle` instead of a `transport`, and molq opens the machine
+destination a `lifecycle` instead of a fixed address, and molq opens the machine
 for the first job, runs all jobs on it, and closes it when it has been idle:
 
 ```json
@@ -135,15 +135,15 @@ for the first job, runs all jobs on it, and closes it when it has been idle:
   machine stays open until it runs again.
 
 `command` is a program that molq runs as `<command> open`, `status` or `close`,
-without a shell. It reads `{"id", "capacity", "config"}` from stdin (`capacity`
-only for `open`) and prints one answer. In Python, override three methods:
+without a shell. It reads `{"id", "config"}` from stdin, with `capacity` and
+perhaps `image` for `open`, and prints one answer. In Python, override three methods:
 
 ```python
 from molq.lifecycle import Lifecycle, closed, main, opened, opening
 
 
 class MyMachines(Lifecycle):
-    def open(self, id, capacity):  # ask for the machine; do not wait for it
+    def open(self, id, capacity, image):  # ask for the machine; do not wait for it
         ...
 
     def status(self, id):  # opening(), opened({"host": ...}) or closed("why")
@@ -157,10 +157,14 @@ if __name__ == "__main__":
     main(MyMachines)
 ```
 
-`id` names the cluster and never changes, so use it to find the machine again.
+`id` names the machine, so use it to find it again. The machine of the cluster
+keeps its ID for good; a job with [an image of its own](jobs.md#an-image-of-its-own)
+gets another one, and `image` is then what the job named, otherwise `None`.
 Each call may be repeated and has 90 seconds. The program decides nothing about
 jobs, budgets or files. `opened` takes `host` and optionally `user`, `port`,
-`proxy_jump` and `identity_file`; ssh must reach it without a question.
+`proxy_jump` and `identity_file`; ssh must reach it without a question. If ssh
+cannot, name a [transport program](programs.md#transport) beside the lifecycle:
+it gets whatever `opened` was given.
 [Lavas](lavas.md) devboxes work this way.
 
 ## Update a destination
@@ -170,5 +174,5 @@ Read the definition and its `revision`, then pass a complete replacement to
 `--definition` and `--revision`.
 
 Rename preserves the cluster ID. Changing its scheduler or transport requires a
-new cluster. Removing a definition leaves native jobs running; keep the definition if
+new cluster, except for the path of a [program](programs.md). Removing a definition leaves native jobs running; keep the definition if
 you need to query those jobs later.
