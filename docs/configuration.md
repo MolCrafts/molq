@@ -6,8 +6,9 @@ or YAML file with `--config`. Configuration files are used individually, not mer
 ## Temporary service
 
 With no endpoint, the CLI starts a temporary stdio service. Python does the same
-with `Molq()`. Cluster definitions persist in the default registry at
-`~/.molcrafts/molq/registry.db`.
+with `Molq()`. Everything else molq keeps is in one database, the registry, by
+default `~/.molcrafts/molq/registry.db`: settings, clusters, open machines, jobs
+and the output of finished jobs. See [what is kept, and for how long](#what-is-kept-and-for-how-long).
 
 Choose separate files for a project:
 
@@ -69,27 +70,21 @@ print(json.dumps(mq.clusters.list(), ensure_ascii=False))
 mq.close()
 ```
 
-For HTTP connections, the registry and settings file belong to the service.
+For HTTP connections, the registry belongs to the service.
 `Molq(config=...)` selects a temporary service's file; it does not select an HTTP
 endpoint from the file's `client` section. The CLI does read that section.
 
 ## Settings
 
-```json
-{
-  "settings": {"cache_max_entries": 4096, "cache_max_age": 5}
-}
-```
-
 ```sh
 molq rpc config.get --params '{"key":"cache_max_age"}'
 molq rpc config.set --params '{"key":"cache_max_age","value":5}'
-molq rpc config.reload
 ```
 
-`config.reload` applies external edits and resets observation cursors. Invalid
-edits leave the previous settings active. `default_cluster` is a saved preference;
-RPC operations still require an explicit scope.
+The settings are `default_cluster`, `cache_max_age`, `cache_max_entries`,
+`gpu_budget` and `cpu_budget`. They are kept in the registry; a configuration
+file with `settings`, `presets` or `projects` is refused. `default_cluster` is a
+saved preference; RPC operations still require an explicit scope.
 
 ## Budgets
 
@@ -102,8 +97,7 @@ molq rpc config.set --params '{"key":"gpu_budget","value":1}'
 ```
 
 With `gpu_budget` 1, GPU jobs run one after another, whichever cluster they are
-for. Without a setting there is no limit. To remove one, delete it from the
-file; molq reads budgets again for every submission.
+for. Without a setting there is no limit; the value `null` removes one.
 
 - A waiting job is `queued` with `raw_state` `MOLQ_WAITING`. Its `ref` stays the
   same after the scheduler has the job, and list, status, wait and cancel work
@@ -115,10 +109,10 @@ file; molq reads budgets again for every submission.
 - A waiting job holds back only later jobs that need what it waits for: a job
   without GPUs does not wait for one.
 - Its place is free when the scheduler reports the job finished, or has not
-  known it for five minutes. Jobs submitted while no budget was set, by another
-  program or registry, or restarted with `job requeue`, are not counted.
+  known it for five minutes. Jobs submitted while no budget was set, or by
+  another program or registry, are not counted.
 - Waiting jobs start only while a `molq serve` process runs. Every 15 seconds it
-  asks the schedulers about the unfinished jobs it counts, so a finished job
+  asks the schedulers about the unfinished jobs, so a finished job
   frees its place without anybody asking for its status. It also opens and
   closes [machines](schedulers.md#open-and-close-the-machine). Without one they wait in the registry. The registry keeps the
   request, with its environment variables, until the job starts.
@@ -126,14 +120,14 @@ file; molq reads budgets again for every submission.
 ## Preferences
 
 Preferences record how you, or an agent working for you, use a destination.
-They live in the configuration file beside settings and go through the
+They live in the registry beside the settings and go through the
 service like any other request. molq applies them only as described here and
 never chooses a partition, account or preset on its own.
 
 A **preset** is a named request fragment: resources, scheduling, env and cwd,
 as in cluster defaults. Add a `note` to explain the choice and `cluster` to
 limit the preset to one destination, since partition names are site-specific.
-`preset set` stores that destination's ID; a hand-edited file may use its name.
+`preset set` stores that destination's ID.
 Submissions name presets explicitly.
 
 ```sh
@@ -201,31 +195,32 @@ Python and TypeScript expose the same operations as `mq.presets` and
 `presets.get`, `presets.set`, `presets.remove`, `projects.list`,
 `projects.set`, `projects.remove` and `jobs.queue_wait`.
 
-## Layout upgrade and legacy maintenance
+## What is kept, and for how long
 
-Stop every old serve and stdio process using the registry. Back up
-`registry.db` and `submissions/<registry-id>/` and remove
-`job_retention_days` from the configuration. On open, the new runtime imports
-legacy submission evidence into the existing SQLite database. Imported keys
-remain reserved and return `CONFLICT` on new submissions. Run
-`maintenance.prune_submissions` to remove only files verified against the
-SQLite copy. The result reports removed and retained filenames.
+The registry is one SQLite file with five tables: `settings`, `clusters`,
+`machines`, `jobs` and `job_output`. Clients never open it.
 
-Old archives are preserved during upgrade. Inspect a cluster's archive, then
-choose specific verified duplicates to delete:
+Every submission is a row in `jobs` before its scheduler hears of it. While a job
+runs, its state comes from the scheduler. When it has ended, the running
+`molq serve` process
 
-```sh
-molq rpc maintenance.inspect --params '{"cluster":"hpc"}'
-molq rpc maintenance.prune --params '{"cluster":"hpc","entries":["0123456789abcdef0123456789abcdef"]}'
-molq rpc maintenance.prune_submissions
-```
+1. stores how it ended, and its `stdout`, `stderr`, `gpu` and `watchdog` files;
+2. deletes these files and molq's own receipts from
+   `<project_root>/.molq/jobs/<run_id>`, and the directories that are then empty.
 
-Inspection checks the local manifest and returns an optional `after` value
-for the next page. For a removed cluster, inspect by its original cluster ID. Pruning checks the manifest again and verifies the remote copy. It deletes only
-serve-host archive files whose complete matching copy is still present on the
-target. Interrupted copies, mixed archives, and the only known copies of
-logs or Shell receipts stay available for manual export. The new runtime does
-not look up old Shell runs through these archives.
+Files the job itself wrote there stay. So does an output file of more than
+768 KiB; status and `job logs` answer the same way in all cases. On a batch
+scheduler this happens a minute after the job has ended, because its files may
+need that long to be complete on a shared file system.
+
+30 days after the end, the row and the output are deleted, with any output file
+that was too large to store. A `request_key` can be used again from then on. A
+job that its scheduler stopped reporting without an end keeps its files for the
+same 30 days.
+
+On its first start, this version upgrades the registry of the version before it.
+Stop every old serve and stdio process first and let the jobs finish. Clusters
+and unfinished jobs stay; the receipts of finished submissions are deleted.
 
 SSH connection options belong in OpenSSH configuration. molq does not read
 `MOLQ_*` environment variables. (The `lavas` image preparer shipped in

@@ -27,7 +27,7 @@ func runServe(args []string) error {
 	if err := flags.Parse(args); err != nil {
 		return protocol.Fail("INVALID_INPUT", err.Error(), nil)
 	}
-	file, resolved, err := resolveConfig(*configPath)
+	file, _, err := resolveConfig(*configPath)
 	if err != nil {
 		return err
 	}
@@ -43,9 +43,6 @@ func runServe(args []string) error {
 		return err
 	}
 	defer service.Close()
-	if err := service.UseConfig(resolved); err != nil {
-		return err
-	}
 	if *stdio {
 		return rpc.Stdio(service, os.Stdin, os.Stdout)
 	}

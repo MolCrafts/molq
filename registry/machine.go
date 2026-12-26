@@ -7,10 +7,11 @@ import (
 	"time"
 )
 
-// Machine is the one computer behind a Cluster with a lifecycle. An empty State
-// means that it is closed; the Cluster itself stays registered. Only the queue
-// changes it, so an open machine and the jobs that need it are decided together.
+// Machine is a computer that the lifecycle of a Cluster opens. An empty State
+// means that it is closed; only the others have a row. Only the queue changes
+// it, so an open machine and the jobs that need it are decided together.
 type Machine struct {
+	ID         string         `json:"-"`
 	ClusterID  string         `json:"-"`
 	Definition map[string]any `json:"-"`
 	// LastEnd is when the last job of the Cluster ended, or zero.
@@ -34,11 +35,10 @@ type Machine struct {
 	stored sql.NullString // the text this value was read from
 }
 
-const machineColumns = `SELECT id, definition, machine,
-	(SELECT COALESCE(MAX(changed_at), 0) FROM job_queue WHERE cluster_id=clusters.id AND state='ended') FROM clusters`
-
 func machineRows(ctx context.Context, db queryer, where string, args ...any) ([]Machine, error) {
-	rows, err := db.QueryContext(ctx, machineColumns+" WHERE "+where, args...)
+	rows, err := db.QueryContext(ctx, `SELECT c.id, c.id, c.definition, m.record,
+		(SELECT COALESCE(MAX(changed_at), 0) FROM jobs WHERE cluster_id=c.id AND state='ended')
+		FROM clusters c LEFT JOIN machines m ON m.id=c.id WHERE `+where, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -49,7 +49,7 @@ func machineRows(ctx context.Context, db queryer, where string, args ...any) ([]
 		var definition string
 		var stored sql.NullString
 		var ended int64
-		if err := rows.Scan(&item.ClusterID, &definition, &stored, &ended); err != nil {
+		if err := rows.Scan(&item.ID, &item.ClusterID, &definition, &stored, &ended); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(definition), &item.Definition); err != nil || item.Definition["lifecycle"] == nil {
@@ -76,9 +76,9 @@ func (r *Registry) Machines(ctx context.Context) ([]Machine, error) {
 
 // Machine returns the machine of one Cluster, closed if it has none.
 func (r *Registry) Machine(ctx context.Context, cluster string) (Machine, error) {
-	items, err := machineRows(ctx, r.db, "id=?", cluster)
+	items, err := machineRows(ctx, r.db, "c.id=?", cluster)
 	if err != nil || len(items) == 0 {
-		return Machine{ClusterID: cluster}, err
+		return Machine{ID: cluster, ClusterID: cluster}, err
 	}
 	return items[0], nil
 }
@@ -101,7 +101,18 @@ func storeMachine(ctx context.Context, db execer, item *Machine) (bool, error) {
 		}
 		next.String = string(body)
 	}
-	result, err := db.ExecContext(ctx, "UPDATE clusters SET machine=? WHERE id=? AND machine IS ?", next, item.ClusterID, item.stored)
+	var result sql.Result
+	var err error
+	switch {
+	case !item.stored.Valid && !next.Valid:
+		return true, nil
+	case !item.stored.Valid:
+		result, err = db.ExecContext(ctx, "INSERT INTO machines SELECT ?, id, ? FROM clusters WHERE id=? ON CONFLICT(id) DO NOTHING", item.ID, next, item.ClusterID)
+	case !next.Valid:
+		result, err = db.ExecContext(ctx, "DELETE FROM machines WHERE id=? AND record=?", item.ID, item.stored)
+	default:
+		result, err = db.ExecContext(ctx, "UPDATE machines SET record=? WHERE id=? AND record=?", next, item.ID, item.stored)
+	}
 	if err != nil {
 		return false, err
 	}

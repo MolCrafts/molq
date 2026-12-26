@@ -184,6 +184,6 @@ both preserved.
 ## Project logs and outputs
 
 Pass the existing target project directory as `project_root` when submitting.
-Default logs and Shell receipts follow that project. Use an
+The job runs beneath it and leaves its own files there. Use an
 [artifact manifest](api.md#select-named-outputs-with-a-manifest) to download
 named user outputs. See [files and logs](remote-files.md) for log access.

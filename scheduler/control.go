@@ -20,7 +20,8 @@ jobs=${root%/*}; state=${jobs%/*}; project=${state%/*}
 [ -d "$project" ] && [ ! -L "$project" ] || exit 1
 mkdir -p -- "$state" && [ ! -L "$state" ] || exit 1
 mkdir -p -- "$jobs" && [ ! -L "$jobs" ] || exit 1
-mkdir -- "$root" || exit 1
+# Tidying up after another job may have removed the empty parents just now.
+mkdir -- "$root" 2>/dev/null || { mkdir -p -- "$jobs" && mkdir -- "$root"; } || exit 1
 for index do mkdir -- "$root/$index" || exit 1; done`, "sh", directory}
 	for _, index := range indices {
 		args = append(args, strconv.Itoa(index))

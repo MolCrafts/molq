@@ -79,11 +79,11 @@ func (r *Registry) Mutate(definition map[string]any, key string, expectedRevisio
 		if expectedRevision == nil || revision != *expectedRevision {
 			return nil, protocol.Fail("CONFLICT", "Cluster revision changed", map[string]any{"current_revision": revision})
 		}
-		var machine sql.NullString
-		if err := tx.QueryRow("SELECT machine FROM clusters WHERE id=?", identity).Scan(&machine); err != nil {
+		machines := 0
+		if err := tx.QueryRow("SELECT COUNT(*) FROM machines WHERE cluster_id=?", identity).Scan(&machines); err != nil {
 			return nil, protocol.Fail("STATE_BUSY", "Registry busy; retry this configuration operation", nil)
 		}
-		if machine.Valid {
+		if machines > 0 {
 			// Without its definition nobody could close the machine again.
 			return nil, protocol.Fail("CONFLICT", "The machine of this Cluster is not closed; close it first", map[string]any{"cluster": key})
 		}

@@ -3,8 +3,6 @@ package serve
 import (
 	"path/filepath"
 	"testing"
-
-	"github.com/MolCrafts/molq/scheduler"
 )
 
 func TestClusterMutationReplacesOnlyThatClustersScheduler(t *testing.T) {
@@ -20,7 +18,7 @@ func TestClusterMutationReplacesOnlyThatClustersScheduler(t *testing.T) {
 			t.Fatal(err)
 		}
 		ids[name] = registered.(map[string]any)["id"].(string)
-		service.schedulers[ids[name]] = &blockingScheduler{job: scheduler.Job{NativeID: name}}
+		service.schedulers[ids[name]] = &tracked{cluster: name}
 	}
 	for method, params := range map[string]map[string]any{
 		"clusters.update": {"cluster": "updated", "expected_revision": 1, "definition": map[string]any{

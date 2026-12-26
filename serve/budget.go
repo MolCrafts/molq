@@ -76,7 +76,7 @@ func demandOf(spec map[string]any) demand {
 // for, and nothing else: a CPU-only job may pass one waiting for a GPU. An open
 // machine holds its whole capacity, and the jobs on it hold nothing. Clusters in
 // unreachable failed a moment ago and wait for the next round.
-func nextTurn(rows []registry.QueueEntry, machines []registry.Machine, budget budgets, now time.Time, unreachable map[string]bool) registry.Turn {
+func nextTurn(rows []registry.Job, machines []registry.Machine, budget budgets, now time.Time, unreachable map[string]bool) registry.Turn {
 	var used demand
 	open, pending, busy := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	machine := map[string]*registry.Machine{}
@@ -90,18 +90,20 @@ func nextTurn(rows []registry.QueueEntry, machines []registry.Machine, budget bu
 		}
 	}
 	for _, row := range rows {
-		if row.State == registry.QueueWaiting {
+		if row.State == registry.Waiting {
 			open[row.ID], pending[row.ClusterID] = true, true
 			continue
 		}
-		used.gpus += row.GPUs
-		used.cpus += row.CPUs
-		open[row.ID] = row.State == registry.QueueStarting
-		busy[row.ClusterID] = true
+		busy[row.ClusterID] = true // Also with a finished job, whose output is still there.
+		if row.State != registry.Finished {
+			used.gpus += row.GPUs
+			used.cpus += row.CPUs
+		}
+		open[row.ID] = row.State == registry.Starting
 	}
 	var short struct{ gpus, cpus bool }
 	for _, row := range rows {
-		if row.State != registry.QueueWaiting || dependsOnOpen(row, open) {
+		if row.State != registry.Waiting || dependsOnOpen(row, open) {
 			continue
 		}
 		need, target := demand{gpus: row.GPUs, cpus: row.CPUs}, machine[row.ClusterID]
@@ -152,8 +154,8 @@ func nextTurn(rows []registry.QueueEntry, machines []registry.Machine, budget bu
 	return registry.Turn{}
 }
 
-func dependsOnOpen(row registry.QueueEntry, open map[string]bool) bool {
-	record, err := readQueueRecord(row)
+func dependsOnOpen(row registry.Job, open map[string]bool) bool {
+	record, err := readJobRecord(row)
 	if err != nil {
 		return false
 	}
@@ -182,31 +184,42 @@ type nativeIdentity struct {
 	Incarnation string `json:"incarnation"`
 }
 
-// queueRecord is the part of a queue entry only serve reads.
-type queueRecord struct {
+// jobRecord is the part of a job only serve reads.
+type jobRecord struct {
 	// Spec is kept until the Scheduler has the job.
 	Spec   map[string]any             `json:"spec,omitempty"`
 	Lookup scheduler.SubmissionLookup `json:"lookup"`
+	// Fingerprint tells a repeated submission from another one with its key.
+	Fingerprint string `json:"fingerprint,omitempty"`
+	Revision    int    `json:"revision,omitempty"`
+	// Result is what the submission returned.
+	Result map[string]any `json:"result,omitempty"`
 	// Natives maps the native_id callers hold to the Scheduler's own one.
 	Natives map[string]nativeIdentity `json:"natives,omitempty"`
 	// Outcome, EndedAt and Failure describe a job the Scheduler never had.
 	Outcome string         `json:"outcome,omitempty"`
 	EndedAt string         `json:"ended_at,omitempty"`
 	Failure map[string]any `json:"failure,omitempty"`
-	// Final is how the jobs of a machine ended. The machine closes and takes
-	// their receipts along, so the queue keeps the answer.
+	// Final is how the job and its members ended.
 	Final map[string]scheduler.Job `json:"final,omitempty"`
-	// Lost marks a job without a process and without a receipt.
+	// Lost marks a job that is neither running nor known to have ended.
 	Lost bool `json:"lost,omitempty"`
+	// Left marks a job with files that stay where it ran until its row goes.
+	Left bool `json:"left,omitempty"`
 }
 
-func readQueueRecord(row registry.QueueEntry) (queueRecord, error) {
-	var record queueRecord
+// settled reports that a submission has its answer.
+func (r jobRecord) settled() bool {
+	return r.Result != nil || (r.Failure != nil && r.Failure["outcome"] != "unknown")
+}
+
+func readJobRecord(row registry.Job) (jobRecord, error) {
+	var record jobRecord
 	err := json.Unmarshal(row.Record, &record)
 	return record, err
 }
 
-func (r queueRecord) dependencies() []string {
+func (r jobRecord) dependencies() []string {
 	var out []string
 	for _, edge := range anySlice(mapValue(r.Spec["scheduling"])["dependencies"]) {
 		if id := queueID(stringField(mapValue(mapValue(edge)["ref"])["native_id"])); id != "" {
@@ -218,7 +231,7 @@ func (r queueRecord) dependencies() []string {
 
 // accept records the Scheduler's identities. renamed keeps the IDs handed out
 // while the job waited; otherwise callers see the native ones.
-func (r *queueRecord) accept(id string, job scheduler.Job, renamed bool) {
+func (r *jobRecord) accept(id string, job scheduler.Job, renamed bool) {
 	r.Natives = map[string]nativeIdentity{}
 	members := job.Members
 	if len(members) == 0 {
@@ -241,11 +254,11 @@ func (r *queueRecord) accept(id string, job scheduler.Job, renamed bool) {
 }
 
 // finish ends a job the Scheduler never had.
-func (r *queueRecord) finish(outcome string, failure map[string]any) {
+func (r *jobRecord) finish(outcome string, failure map[string]any) {
 	r.Spec, r.Outcome, r.EndedAt, r.Failure = nil, outcome, nowRFC3339(), failure
 }
 
-func (r queueRecord) ids(id string) []string {
+func (r jobRecord) ids(id string) []string {
 	if len(r.Lookup.Indices) == 0 {
 		return []string{id}
 	}
@@ -257,7 +270,7 @@ func (r queueRecord) ids(id string) []string {
 }
 
 // jobs describes the entry while the Scheduler does not know it.
-func (r queueRecord) jobs(row registry.QueueEntry, budget budgets) []scheduler.Job {
+func (r jobRecord) jobs(row registry.Job, budget budgets) []scheduler.Job {
 	submitted, name := r.Lookup.Since.UTC().Format(time.RFC3339Nano), r.Lookup.Name
 	diagnostic := map[string]any{"gpus": row.GPUs, "cpus": row.CPUs}
 	if budget.gpus > 0 {
@@ -270,7 +283,7 @@ func (r queueRecord) jobs(row registry.QueueEntry, budget budgets) []scheduler.J
 		diagnostic["error"] = r.Failure
 	}
 	state, raw, source, reason := "queued", "MOLQ_"+strings.ToUpper(row.State), "queue", ""
-	if row.State == registry.QueueEnded {
+	if row.State == registry.Ended {
 		state, raw, source, reason = r.Outcome, "MOLQ_NOT_STARTED", "accounting", r.Outcome
 	}
 	var out []scheduler.Job

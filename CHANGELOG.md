@@ -11,8 +11,16 @@ Machines that molq opens and closes. A Shell cluster can have a `lifecycle`
 instead of a `transport`: a program with three calls, `open`, `status` and
 `close` (`molq.lifecycle` in Python). molq opens the machine for the first job,
 runs every job on it over SSH, and closes it after `idle_seconds` without one.
-`cluster list` shows its state and `cluster close` closes it. The registry
-moves to schema 5, which older molq versions cannot open.
+`cluster list` shows its state and `cluster close` closes it.
+
+One database, tidied up. The registry has five tables, `settings`, `clusters`,
+`machines`, `jobs` and `job_output`, and molq writes nothing else on its host.
+Settings, presets and project defaults moved there from the configuration file,
+which now holds only `serve` and `client`; set them with `config.set`,
+`presets.set` and `projects.set`. When a job has ended, serve stores its end and
+its output and deletes its own files from the project; the record goes after 30
+days. Older molq versions cannot open the upgraded registry. Removed:
+`config.reload`, `maintenance.*` and the import of 0.8 submission files.
 
 Lavas opens one devbox per cluster this way (`python -m molq.lavas.devbox`)
 instead of a sandbox per job. Removed with that: external Schedulers

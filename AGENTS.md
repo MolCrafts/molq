@@ -41,30 +41,29 @@ backward compatibility.
   jobs, and opening or closing the machine. A platform program overrides
   `open`, `status` and `close` (`molq/lifecycle.py`, `lifecycle/`) and nothing
   else; when to open or close, queueing, budgets, files and jobs are molq's
-  (`serve/machine.go`). A machine's state lives only in `clusters.machine`.
+  (`serve/machine.go`). A machine's state lives only in the table `machines`.
 - **No capability inventory, probing, feature negotiation or fallback.**
   Validation proves schema validity and exact representation only; real
   scheduling resources and permissions remain native decisions.
 
 ### Registry, config and job files
 
-- **One SQLite registry on the serve host** for `schema_meta`, `clusters`,
-  `submission_operations` and `job_queue`. The upgrade from schema 2 imports legacy key
-  evidence once and reserves those keys. No mirrored Job state/history,
-  event, lease or retry tables. Clients never open the registry.
-- **Settings, presets and project bindings use the JSON or YAML config**, default
-  `~/.molcrafts/molq/config.json`. Do not read `MOLQ_*` environment
+- **One SQLite registry on the serve host, five tables**: `settings`,
+  `clusters`, `machines`, `jobs`, `job_output` (`registry/schema.go`). Nothing
+  else is written on the serve host. Clients never open the registry.
+- **The configuration file holds only what a process needs before it can ask
+  serve**: the listen address and the client connection. Settings, presets and
+  project defaults are in the registry. Do not read `MOLQ_*` environment
   variables.
 - **Budgets are molq's, not a Scheduler's or a plugin's.** `gpu_budget` and
   `cpu_budget` limit the unfinished jobs of all clusters together. The one
-  wrapper around every Scheduler (`serve/budgeted.go`) applies them;
-  submissions without room wait in `job_queue`, in order.
-- **Native scheduler/accounting and original Shell receipts are task
-  truth.** New submissions receive an explicit target project root and store
-  default logs and Shell receipts beneath `<project_root>/.molq/jobs`; the
-  project owner controls their lifetime. Observation and log reads never
-  copy or delete job files. Explicit legacy maintenance only removes proven
-  duplicates on the serve host and verified imported sidecars.
+  wrapper around every Scheduler (`serve/tracked.go`) applies them;
+  submissions without room wait in `jobs`, in order.
+- **While a job runs, its scheduler or its Shell receipts are the truth.**
+  Submissions name a target project root and run beneath
+  `<project_root>/.molq/jobs`. Once the end is confirmed, serve stores it with
+  the output and deletes molq's own files there by name (`serve/output.go`),
+  never the user's; the row goes 30 days later. No other state history.
 - **Cluster stores destination semantics only**: ID/name,
   Scheduler and Transport or lifecycle binding, SSH alias, defaults and necessary site
   launcher/dialect configuration. No cadence or notification policies.

@@ -3,12 +3,11 @@
 Each submission writes default stdout and stderr beneath
 `<project_root>/.molq/jobs/<run_id>/` on the target. Shell writes its original
 launch and exit receipts there too. Slurm arrays use a separate subdirectory
-for each element. Log and receipt lifetime follows the project.
+for each element. When the job has ended, molq moves the logs into its registry and removes these
+files; what the job itself wrote stays.
 
-The host can read ranges through `logs.read` or copy a full log with the
-existing rsync transfer. Use a [named artifact manifest](api.md#select-named-outputs-with-a-manifest)
-to download selected user outputs. Observing a completed job leaves all
-files on the target.
+Read ranges through `logs.read`, during the run and after it. Use a [named artifact manifest](api.md#select-named-outputs-with-a-manifest)
+to download selected user outputs. See [what is kept](configuration.md#what-is-kept-and-for-how-long).
 
 ## Read job output
 

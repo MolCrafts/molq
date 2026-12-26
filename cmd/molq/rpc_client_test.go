@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/MolCrafts/molq/rpc"
@@ -81,7 +82,7 @@ func TestInvalidClusterDefinitionReturnsInputError(t *testing.T) {
 	}
 }
 
-func TestMissingConfigCanBeCreatedThroughRPC(t *testing.T) {
+func TestSettingsAreKeptInTheRegistry(t *testing.T) {
 	binary, err := clientExecutable()
 	if err != nil {
 		t.Fatal(err)
@@ -92,15 +93,18 @@ func TestMissingConfigCanBeCreatedThroughRPC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("err=%v output=%s", err, output)
 	}
-	data, err := os.ReadFile(configPath)
-	if err != nil {
+	if _, err := os.Stat(configPath); !os.IsNotExist(err) {
+		t.Fatalf("a setting was written to the configuration file: %v", err)
+	}
+	get := []string{"rpc", "config.get", "--config", configPath, "--registry", filepath.Join(root, "registry.db"), "--params", `{"key":"cache_max_age"}`}
+	if output, err = exec.Command(binary, get...).CombinedOutput(); err != nil || !strings.Contains(string(output), `"value":10`) {
+		t.Fatalf("err=%v output=%s", err, output)
+	}
+	// Settings in the file would be ignored, so they are refused.
+	if err := os.WriteFile(configPath, []byte(`{"settings":{"gpu_budget":1}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var document map[string]any
-	if err := json.Unmarshal(data, &document); err != nil {
-		t.Fatal(err)
-	}
-	if document["settings"].(map[string]any)["cache_max_age"] != float64(10) {
-		t.Fatal(document)
+	if output, err = exec.Command(binary, get...).CombinedOutput(); err == nil || !strings.Contains(string(output), "INVALID_INPUT") {
+		t.Fatalf("err=%v output=%s", err, output)
 	}
 }

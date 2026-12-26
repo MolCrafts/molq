@@ -92,8 +92,7 @@ RFC3339 timestamps and filters completion time in `[since, until)`; the default
 window is 24 hours. `--refs` takes a JSON array and excludes range filters.
 See [monitoring](monitoring.md) for coverage and cursor semantics.
 For Shell, pass `--project-root PATH` to `job list`, `job observe`, and
-`watch`. See [legacy maintenance](configuration.md#layout-upgrade-and-legacy-maintenance)
-to inspect old archives.
+`watch`.
 
 `job queue-wait CLUSTER [--since TIME] [--until TIME]` summarizes how long your
 jobs waited, grouped by native partition, account and QoS. It reports
@@ -124,7 +123,6 @@ molq ping
 molq health
 molq doctor
 molq discover
-molq rpc config.reload
 ```
 
 `ping`, `health`, and `doctor` do not submit work. `rpc METHOD --params` accepts

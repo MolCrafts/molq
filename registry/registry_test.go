@@ -56,8 +56,8 @@ func TestOpenRejectsForeignTables(t *testing.T) {
 
 func TestOpenRejectsIncompleteRegistryWithoutRepair(t *testing.T) {
 	for _, damage := range []string{
-		"DELETE FROM schema_meta WHERE key='registry_id'",
-		"UPDATE schema_meta SET value='' WHERE key='registry_id'",
+		"DELETE FROM settings WHERE key='id'",
+		"UPDATE settings SET value='' WHERE key='id'",
 		"DROP TABLE clusters",
 	} {
 		t.Run(damage, func(t *testing.T) {
@@ -120,26 +120,13 @@ func TestCorruptClusterDefinitionReturnsStructuredError(t *testing.T) {
 	}
 }
 
-func TestSchema4GainsTheMachine(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "registry.db")
-	reg, err := Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestOnlyOneCallerOpensAMachine(t *testing.T) {
+	reg := open(t, filepath.Join(t.TempDir(), "registry.db"))
 	cluster, err := reg.Mutate(map[string]any{"name": "box", "lifecycle": map[string]any{}}, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reg.db.Exec("ALTER TABLE clusters DROP COLUMN machine; UPDATE schema_meta SET value='4' WHERE key='schema_version'"); err != nil {
-		t.Fatal(err)
-	}
-	reg.Close()
-	if reg, err = Open(path); err != nil {
-		t.Fatal(err)
-	}
-	defer reg.Close()
-	id := cluster["id"].(string)
-	first, err := reg.Machine(t.Context(), id)
+	first, err := reg.Machine(t.Context(), cluster["id"].(string))
 	if err != nil || first.State != "" || first.Definition == nil {
 		t.Fatalf("machine = %+v, %v", first, err)
 	}
@@ -159,6 +146,10 @@ func TestSchema4GainsTheMachine(t *testing.T) {
 			t.Fatalf("a cluster with a machine was changed: %v", err)
 		}
 	}
+	first.State = "open"
+	if ok, err := reg.StoreMachine(t.Context(), &first); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
 	first.State = ""
 	if ok, err := reg.StoreMachine(t.Context(), &first); err != nil || !ok {
 		t.Fatal(ok, err)
@@ -168,25 +159,85 @@ func TestSchema4GainsTheMachine(t *testing.T) {
 	}
 }
 
-func TestSchema3GainsTheJobQueue(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "registry.db")
+func open(t *testing.T, path string) *Registry {
+	t.Helper()
 	reg, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	id := reg.ID
-	if _, err := reg.db.Exec("DROP TABLE job_queue; ALTER TABLE clusters DROP COLUMN machine; UPDATE schema_meta SET value='3' WHERE key='schema_version'"); err != nil {
+	t.Cleanup(func() { reg.Close() })
+	return reg
+}
+
+// The registry in use before this version becomes the five tables: Clusters and
+// unfinished jobs stay, the receipts of old submissions go.
+func TestTheRegistryInUseIsUpgraded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	reg.Close()
+	if _, err := db.Exec(`
+		CREATE TABLE schema_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+		CREATE TABLE clusters(id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, definition TEXT NOT NULL, revision INTEGER NOT NULL);
+		CREATE TABLE submission_operations(key_digest TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL, final INTEGER NOT NULL, legacy INTEGER NOT NULL);
+		CREATE TABLE job_queue(seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, cluster_id TEXT NOT NULL, directory TEXT NOT NULL,
+			state TEXT NOT NULL, gpus INTEGER NOT NULL, cpus INTEGER NOT NULL, changed_at INTEGER NOT NULL, record TEXT NOT NULL);
+		INSERT INTO schema_meta VALUES ('schema_version','4'), ('registry_id','known');
+		INSERT INTO clusters VALUES ('c1','box','{"name":"box"}',3);
+		INSERT INTO submission_operations VALUES ('digest','{}',1,0);
+		INSERT INTO job_queue VALUES (1,'molq-old','c1','/p',  'ended',  1,1,5,'{}'),
+			(2,'molq-now','c1','/p/.molq/jobs/x','active',1,2,7,'{"lost":true}')`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
 	for range 2 {
-		reg, err = Open(path)
-		if err != nil {
-			t.Fatal(err)
+		reg := open(t, path)
+		cluster, err := reg.Get("box")
+		if err != nil || cluster["id"] != "c1" || cluster["revision"] != 3 || reg.ID != "known" {
+			t.Fatalf("cluster = %v, %v, registry %q", cluster, err, reg.ID)
 		}
-		if rows, err := reg.OpenQueue(t.Context()); err != nil || len(rows) != 0 || reg.ID != id {
-			t.Fatalf("queue = %v, %v", rows, err)
+		rows, err := reg.OpenJobs(t.Context())
+		if err != nil || len(rows) != 1 || rows[0].ID != "molq-now" || rows[0].State != Active || rows[0].CPUs != 2 || string(rows[0].Record) != `{"lost":true}` {
+			t.Fatalf("jobs = %+v, %v", rows, err)
+		}
+		tables, err := columns(reg.db)
+		if err != nil || !sameTables(tables, currentTables) {
+			t.Fatalf("tables = %v, %v", tables, err)
 		}
 		reg.Close()
+	}
+}
+
+func TestOutputGoesWithItsJob(t *testing.T) {
+	reg := open(t, filepath.Join(t.TempDir(), "registry.db"))
+	job := Job{ID: "molq-a", ClusterID: "c", State: Active, RequestKey: "k", Record: []byte("{}")}
+	for _, want := range []bool{true, false} {
+		if added, err := reg.AddJob(t.Context(), job); err != nil || added != want {
+			t.Fatalf("added = %v, %v", added, err)
+		}
+		job.ID = "molq-b" // Another job with the same key.
+	}
+	text := []byte("a\x00\xff\ntail")
+	if err := reg.StoreOutput(t.Context(), "molq-a", map[string][]byte{"stdout": text, "stderr": nil}); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []struct {
+		name          string
+		offset, limit int
+		want          []byte
+	}{{"stdout", 0, 100, text}, {"stdout", 2, 3, text[2:5]}, {"stdout", 50, 10, nil}, {"stderr", 0, 10, nil}} {
+		if data, err := reg.Output(t.Context(), "molq-a", item.name, item.offset, item.limit); err != nil || string(data) != string(item.want) {
+			t.Fatalf("%+v: %q, %v", item, data, err)
+		}
+	}
+	if err := reg.DropJobs(t.Context(), "molq-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Output(t.Context(), "molq-a", "stdout", 0, 1); !os.IsNotExist(err) {
+		t.Fatalf("output outlived its job: %v", err)
+	}
+	if added, err := reg.AddJob(t.Context(), job); err != nil || !added {
+		t.Fatalf("the key was not released: %v, %v", added, err)
 	}
 }

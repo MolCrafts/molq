@@ -16,13 +16,15 @@ import (
 	"github.com/MolCrafts/molq/scheduler"
 )
 
-// budgeted holds the submissions of any Scheduler to the budgets of this
-// machine. A submission without room waits in the registry under an ID of
-// molq's own, which stays valid after the Scheduler has the job.
-type budgeted struct {
+// tracked puts the job table in front of any Scheduler. Every submission has a
+// row before the Scheduler hears of it, waits there while the budgets of this
+// computer have no room, and leaves its end there. A job that waited keeps the
+// ID molq gave it.
+type tracked struct {
 	scheduler.Scheduler
-	service *Service
-	cluster string
+	service    *Service
+	cluster    string
+	definition map[string]any
 	// machine is the capacity of the machine that molq opens for the Cluster's
 	// jobs, or nil. Such a Cluster gets jobs only from the queue.
 	machine *demand
@@ -34,11 +36,11 @@ func memberDirectory(directory string, index int) string {
 	return path.Join(directory, strconv.Itoa(index))
 }
 
-func queueStoreError(err error) error {
-	return protocol.Fail("STATE_BUSY", "Cannot read or write the job queue", map[string]any{"detail": err.Error()})
+func storeError(err error) error {
+	return protocol.Fail("STATE_BUSY", "Cannot read or write the job table", map[string]any{"detail": err.Error()})
 }
 
-func (b *budgeted) Validate(spec map[string]any) error {
+func (b *tracked) Validate(spec map[string]any) error {
 	if err := b.Scheduler.Validate(spec); err != nil {
 		return err
 	}
@@ -46,95 +48,151 @@ func (b *budgeted) Validate(spec map[string]any) error {
 }
 
 // demand is what must fit the budgets before a job can start.
-func (b *budgeted) demand(spec map[string]any) demand {
+func (b *tracked) demand(spec map[string]any) demand {
 	if b.machine != nil {
 		return *b.machine
 	}
 	return demandOf(spec)
 }
 
-func (b *budgeted) Submit(ctx context.Context, spec map[string]any, directory string) (scheduler.Job, error) {
+// submit stores a submission and hands it to the Scheduler when there is room.
+func (b *tracked) submit(ctx context.Context, params, spec map[string]any, directory string, revision int) (any, error) {
 	budget, need := b.service.budget(), b.demand(spec)
 	if err := budget.check(need); err != nil {
-		return scheduler.Job{}, err
+		return nil, err
 	}
-	record := queueRecord{Spec: spec, Lookup: scheduler.SubmissionLookup{
+	record := jobRecord{Spec: spec, Revision: revision, Lookup: scheduler.SubmissionLookup{
 		Directory: directory, Since: time.Now().UTC(), Name: stringField(mapValue(spec["scheduling"])["name"]),
 		Indices: arrayIndices(spec),
 	}}
+	row := registry.Job{ID: queuePrefix + path.Base(directory), ClusterID: b.cluster, Directory: directory,
+		State: registry.Waiting, RequestKey: submissionDigest(stringField(params["request_key"]))}
+	if row.RequestKey != "" {
+		record.Fingerprint = fingerprint("jobs.submit", params)
+	}
 	if b.machine != nil {
 		need = demand{} // The machine holds the place.
 	} else if !budget.apply(need) && len(record.dependencies()) == 0 {
-		return b.Scheduler.Submit(ctx, spec, directory)
+		row.State = registry.Starting
+	}
+	row.GPUs, row.CPUs = need.gpus, need.cpus
+	if row.State == registry.Waiting {
+		var err error
+		if record.Result, err = b.answer(groupJob(row.ID, b.waiting(ctx, row, record), record), record); err != nil {
+			return nil, err
+		}
 	}
 	body, err := json.Marshal(record)
 	if err != nil {
-		return scheduler.Job{}, err
+		return nil, err
 	}
-	row := registry.QueueEntry{ID: queuePrefix + path.Base(directory), ClusterID: b.cluster, Directory: directory,
-		State: registry.QueueWaiting, GPUs: need.gpus, CPUs: need.cpus, Record: body}
+	row.Record = body
 	store := b.service.Registry
-	if err := store.Enqueue(ctx, row); err != nil {
-		return scheduler.Job{}, queueStoreError(err)
+	added, err := store.AddJob(ctx, row)
+	if err != nil {
+		return nil, storeError(err)
+	}
+	if !added {
+		if row, err = store.Requested(ctx, row.RequestKey); err != nil {
+			return nil, storeError(err)
+		}
+		if record, err = readJobRecord(row); err != nil {
+			return nil, storeError(err)
+		}
+		return repeated(params, record)
 	}
 	if b.machine != nil {
 		b.service.queue.nudge()
-		return groupJob(row.ID, b.waiting(ctx, row, record), record), nil
+		return record.Result, nil
 	}
-	claimed, ok, err := store.TakeTurn(ctx, func(rows []registry.QueueEntry, machines []registry.Machine) registry.Turn {
-		if next := nextTurn(rows, machines, budget, time.Now(), nil); next.Start == row.ID {
-			return next
+	if row.State == registry.Waiting {
+		claimed, ok, err := store.TakeTurn(ctx, func(rows []registry.Job, machines []registry.Machine) registry.Turn {
+			if next := nextTurn(rows, machines, budget, time.Now(), nil); next.Start == row.ID {
+				return next
+			}
+			return registry.Turn{} // An older submission goes first.
+		})
+		if err != nil || !ok {
+			// The job is stored, so a busy registry only delays the start.
+			return record.Result, nil
 		}
-		return registry.Turn{} // An older submission goes first.
-	})
-	if err != nil || !ok {
-		// The entry is stored, so a busy registry only delays the start.
-		return groupJob(row.ID, b.waiting(ctx, row, record), record), nil
+		row = claimed
 	}
-	job, err := b.hand(ctx, claimed, record, false)
+	result, err := b.hand(ctx, row, record, false)
 	if failure, ok := err.(*protocol.Error); ok && failure.Outcome == "not_applied" {
-		_ = store.DropQueued(context.WithoutCancel(ctx), row.ID)
+		b.refused(ctx, row, record, err)
+		if row.RequestKey == "" {
+			_ = store.DropJobs(context.WithoutCancel(ctx), row.ID) // The caller has the answer.
+		}
 	}
-	return job, err
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
-// hand submits one claimed entry and records what the Scheduler answered. An
-// unknown outcome leaves the entry starting; releasePlaces looks for the job.
-func (b *budgeted) hand(ctx context.Context, row registry.QueueEntry, record queueRecord, renamed bool) (scheduler.Job, error) {
+// answer is what a submission returns for a job.
+func (b *tracked) answer(job scheduler.Job, record jobRecord) (map[string]any, error) {
+	return b.service.submissionResult(map[string]any{"id": b.cluster}, job, record.Revision, record.Lookup.Directory)
+}
+
+// refused ends a job its Scheduler did not take.
+func (b *tracked) refused(ctx context.Context, row registry.Job, record jobRecord, reason error) {
+	if failure, ok := reason.(*protocol.Error); ok && failure.Kind == "SUBMISSION_REJECTED" {
+		_ = b.removeFiles(ctx, row, record, nil)
+	}
+	record.finish("failed", asData(reason))
+	_, _ = b.service.moveJob(ctx, row, registry.Ended, record)
+}
+
+// hand submits one claimed job and records what the Scheduler answered. renamed
+// keeps the ID the caller got while the job waited. An unknown outcome leaves the
+// job starting; releasePlaces looks for it.
+func (b *tracked) hand(ctx context.Context, row registry.Job, record jobRecord, renamed bool) (map[string]any, error) {
 	if b.machine != nil {
 		if err := b.checkProject(ctx, row.Directory); err != nil {
-			return scheduler.Job{}, err
+			return nil, err
 		}
 	}
 	spec, err := b.nativeSpec(ctx, record.Spec)
 	if err != nil {
-		return scheduler.Job{}, err
+		return nil, err
 	}
 	job, err := b.Scheduler.Submit(ctx, spec, row.Directory)
 	if err != nil {
 		if failure, ok := err.(*protocol.Error); ok {
 			if id := stringField(failure.Context["native_id"]); id != "" && failure.Outcome != "not_applied" {
 				record.Lookup.NativeID = id
-				_, _ = b.service.moveQueued(ctx, row, registry.QueueStarting, record)
+				_, _ = b.service.moveJob(ctx, row, registry.Starting, record)
 			}
 		}
-		return scheduler.Job{}, err
+		return nil, err
+	}
+	if err := b.accept(row, &record, job, renamed); err != nil {
+		return nil, err
+	}
+	// The Scheduler has the job even if this write fails: the row then stays
+	// starting, and releasePlaces finds the job again.
+	_, _ = b.service.moveJob(ctx, row, registry.Active, record)
+	return record.Result, nil
+}
+
+func (b *tracked) accept(row registry.Job, record *jobRecord, job scheduler.Job, renamed bool) error {
+	if !renamed {
+		result, err := b.answer(job, *record)
+		if err != nil {
+			return protocol.FailOutcome("OUTCOME_UNKNOWN", "Cannot verify the submitted job", "unknown", map[string]any{"native_id": job.NativeID, "detail": err.Error()})
+		}
+		record.Result = result
 	}
 	record.accept(row.ID, job, renamed)
-	// The Scheduler has the job even if this write fails: the entry then stays
-	// starting, and releasePlaces finds the job again.
-	_, _ = b.service.moveQueued(ctx, row, registry.QueueActive, record)
-	return job, nil
+	return nil
 }
 
 // checkProject does on the open machine what a submission could not do yet.
-func (b *budgeted) checkProject(ctx context.Context, directory string) error {
-	cluster, err := b.service.Registry.Get(b.cluster)
-	if err != nil {
-		return err
-	}
+func (b *tracked) checkProject(ctx context.Context, directory string) error {
 	project, _ := scheduler.RunLocation(directory)
-	physical, err := physicalProject(ctx, b.service.runner(cluster), project, "")
+	physical, err := physicalProject(ctx, b.runner(), project, "")
 	if err == nil && physical != project {
 		err = protocol.Fail("INVALID_INPUT", "project_root is a link on this machine; submit with the physical path", map[string]any{"project_root": project, "physical": physical})
 	}
@@ -142,9 +200,9 @@ func (b *budgeted) checkProject(ctx context.Context, directory string) error {
 }
 
 // waiting describes an entry the Scheduler does not know, and what it waits for.
-func (b *budgeted) waiting(ctx context.Context, row registry.QueueEntry, record queueRecord) []scheduler.Job {
+func (b *tracked) waiting(ctx context.Context, row registry.Job, record jobRecord) []scheduler.Job {
 	jobs := record.jobs(row, b.service.budget())
-	if b.machine == nil || row.State == registry.QueueEnded {
+	if b.machine == nil || row.Over() {
 		return jobs
 	}
 	machine, err := b.service.Registry.Machine(ctx, b.cluster)
@@ -164,23 +222,24 @@ func (b *budgeted) waiting(ctx context.Context, row registry.QueueEntry, record 
 }
 
 // find looks for a job whose submission was interrupted.
-func (b *budgeted) find(ctx context.Context, row registry.QueueEntry, record queueRecord) (queueRecord, bool) {
+func (b *tracked) find(ctx context.Context, row registry.Job, record jobRecord) (jobRecord, bool) {
 	job, err := b.Scheduler.RecoverSubmission(ctx, record.Lookup)
 	if err == nil {
-		record.accept(row.ID, job, true)
-		moved, err := b.service.moveQueued(ctx, row, registry.QueueActive, record)
-		return record, err == nil && moved
+		if err = b.accept(row, &record, job, record.Result != nil); err == nil {
+			moved, err := b.service.moveJob(ctx, row, registry.Active, record)
+			return record, err == nil && moved
+		}
 	}
 	if time.Since(record.Lookup.Since) > queueSearchLimit && time.Since(row.ChangedAt) > queueSearchLimit {
 		record.finish("failed", asData(err))
-		_, _ = b.service.moveQueued(ctx, row, registry.QueueEnded, record)
+		_, _ = b.service.moveJob(ctx, row, registry.Ended, record)
 	}
 	return record, false
 }
 
 // nativeSpec replaces queue IDs in dependencies with the Scheduler's own.
-func (b *budgeted) nativeSpec(ctx context.Context, spec map[string]any) (map[string]any, error) {
-	if len((queueRecord{Spec: spec}).dependencies()) == 0 {
+func (b *tracked) nativeSpec(ctx context.Context, spec map[string]any) (map[string]any, error) {
+	if len((jobRecord{Spec: spec}).dependencies()) == 0 {
 		return spec, nil
 	}
 	spec = mapValue(deepCopy(spec))
@@ -204,62 +263,23 @@ func (b *budgeted) nativeSpec(ctx context.Context, spec map[string]any) (map[str
 }
 
 // entry reads the queue entry behind a queue ID, or os.ErrNotExist.
-func (b *budgeted) entry(ctx context.Context, id string) (registry.QueueEntry, queueRecord, error) {
-	row, err := b.service.Registry.Queued(ctx, queueID(id))
+func (b *tracked) entry(ctx context.Context, id string) (registry.Job, jobRecord, error) {
+	row, err := b.service.Registry.Job(ctx, queueID(id))
 	if err == nil && row.ClusterID != b.cluster {
 		err = os.ErrNotExist
 	}
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return row, queueRecord{}, protocol.Fail("JOB_IDENTITY_UNVERIFIABLE", "molq no longer knows this queued job", map[string]any{"native_id": id})
+			return row, jobRecord{}, protocol.Fail("JOB_IDENTITY_UNVERIFIABLE", "molq no longer knows this job", map[string]any{"native_id": id})
 		}
-		return row, queueRecord{}, queueStoreError(err)
+		return row, jobRecord{}, storeError(err)
 	}
-	record, err := readQueueRecord(row)
+	record, err := readJobRecord(row)
 	return row, record, err
 }
 
-func (b *budgeted) RecoverSubmission(ctx context.Context, lookup scheduler.SubmissionLookup) (scheduler.Job, error) {
-	id := queuePrefix + path.Base(lookup.Directory)
-	row, record, err := b.entry(ctx, id)
-	if err != nil {
-		if failure, ok := err.(*protocol.Error); ok && failure.Kind == "STATE_BUSY" {
-			return scheduler.Job{}, err
-		}
-		return b.Scheduler.RecoverSubmission(ctx, lookup)
-	}
-	if row.State == registry.QueueStarting {
-		if found, ok := b.find(ctx, row, record); ok {
-			record = found
-		} else {
-			return scheduler.Job{}, protocol.FailOutcome("OUTCOME_UNKNOWN", "The Scheduler has no evidence of this submission yet", "unknown", nil)
-		}
-	}
-	if len(record.Natives) == 0 {
-		return groupJob(id, b.waiting(ctx, row, record), record), nil
-	}
-	ids := record.ids(id)
-	if _, renamed := record.Natives[ids[0]]; !renamed {
-		return b.Scheduler.RecoverSubmission(ctx, lookup)
-	}
-	project, _ := scheduler.RunLocation(row.Directory)
-	known, err := b.QueryMany(ctx, ids, project)
-	if err != nil {
-		return scheduler.Job{}, err
-	}
-	jobs := make([]scheduler.Job, 0, len(ids))
-	for _, member := range ids {
-		job, ok := known[member]
-		if !ok {
-			return scheduler.Job{}, protocol.FailOutcome("OUTCOME_UNKNOWN", "The Scheduler does not report this job", "unknown", map[string]any{"native_id": member})
-		}
-		jobs = append(jobs, job)
-	}
-	return groupJob(id, jobs, record), nil
-}
-
 // groupJob is the answer to a submission: one job, or an array and its members.
-func groupJob(id string, jobs []scheduler.Job, record queueRecord) scheduler.Job {
+func groupJob(id string, jobs []scheduler.Job, record jobRecord) scheduler.Job {
 	if len(record.Lookup.Indices) == 0 {
 		return jobs[0]
 	}
@@ -268,18 +288,18 @@ func groupJob(id string, jobs []scheduler.Job, record queueRecord) scheduler.Job
 
 type jobQuery func(ctx context.Context, ids []string) (map[string]scheduler.Job, error)
 
-func (b *budgeted) QueryMany(ctx context.Context, ids []string, projectRoot string) (map[string]scheduler.Job, error) {
+func (b *tracked) QueryMany(ctx context.Context, ids []string, projectRoot string) (map[string]scheduler.Job, error) {
 	return b.query(ctx, ids, func(ctx context.Context, ids []string) (map[string]scheduler.Job, error) {
 		return b.Scheduler.QueryMany(ctx, ids, projectRoot)
 	})
 }
 
-func (b *budgeted) History(ctx context.Context, ids []string) (map[string]scheduler.Job, error) {
+func (b *tracked) History(ctx context.Context, ids []string) (map[string]scheduler.Job, error) {
 	return b.query(ctx, ids, b.Scheduler.History)
 }
 
 // query answers for jobs in the queue itself and asks the Scheduler about the rest.
-func (b *budgeted) query(ctx context.Context, ids []string, ask jobQuery) (map[string]scheduler.Job, error) {
+func (b *tracked) query(ctx context.Context, ids []string, ask jobQuery) (map[string]scheduler.Job, error) {
 	own := map[string]scheduler.Job{}
 	renamed := map[string]string{}
 	var natives []string
@@ -336,14 +356,14 @@ func (b *budgeted) query(ctx context.Context, ids []string, ask jobQuery) (map[s
 // publicJob shows a native job under the ID handed out while it waited. A
 // reused native ID keeps its own incarnation, so its JobRef does not match.
 func publicJob(job scheduler.Job, id, incarnation string) scheduler.Job {
-	if job.Incarnation == incarnation {
+	if job.NativeID != id && job.Incarnation == incarnation {
 		job.Incarnation = id
 	}
 	job.NativeID = id
 	return job
 }
 
-func (b *budgeted) List(ctx context.Context, projectRoot string) ([]scheduler.Job, error) {
+func (b *tracked) List(ctx context.Context, projectRoot string) ([]scheduler.Job, error) {
 	if b.machine != nil {
 		return b.listQueue(ctx, projectRoot)
 	}
@@ -351,20 +371,21 @@ func (b *budgeted) List(ctx context.Context, projectRoot string) ([]scheduler.Jo
 	if err != nil {
 		return nil, err
 	}
-	return b.merge(ctx, jobs, func(row registry.QueueEntry, _ scheduler.Job) bool { return row.State != registry.QueueEnded })
+	// A job that ended a moment ago may still be listed, under its own ID.
+	return b.merge(ctx, jobs, time.Now().Add(-time.Hour), func(job scheduler.Job) bool { return !scheduler.Terminal(job.State) })
 }
 
 // listQueue lists the unfinished jobs of a machine. They all came through the
 // queue, so it answers also while the machine is closed.
-func (b *budgeted) listQueue(ctx context.Context, projectRoot string) ([]scheduler.Job, error) {
-	rows, err := b.service.Registry.ClusterQueue(ctx, b.cluster)
+func (b *tracked) listQueue(ctx context.Context, projectRoot string) ([]scheduler.Job, error) {
+	rows, err := b.service.Registry.ClusterJobs(ctx, b.cluster, time.Now())
 	if err != nil {
-		return nil, queueStoreError(err)
+		return nil, storeError(err)
 	}
 	projects := map[string][]string{}
 	for _, row := range rows {
 		project, _ := scheduler.RunLocation(row.Directory)
-		if row.State != registry.QueueEnded && (projectRoot == "" || projectRoot == project) {
+		if !row.Over() && (projectRoot == "" || projectRoot == project) {
 			projects[project] = append(projects[project], row.ID)
 		}
 	}
@@ -391,7 +412,7 @@ func text(value *string) string {
 	return *value
 }
 
-func (b *budgeted) HistoryRange(ctx context.Context, since, until time.Time) ([]scheduler.Job, error) {
+func (b *tracked) HistoryRange(ctx context.Context, since, until time.Time) ([]scheduler.Job, error) {
 	var jobs []scheduler.Job
 	if b.machine == nil {
 		var err error
@@ -399,27 +420,28 @@ func (b *budgeted) HistoryRange(ctx context.Context, since, until time.Time) ([]
 			return nil, err
 		}
 	}
-	return b.merge(ctx, jobs, func(row registry.QueueEntry, job scheduler.Job) bool {
+	return b.merge(ctx, jobs, since, func(job scheduler.Job) bool {
 		at, ok := stamp(job.EndedAt)
-		return row.State == registry.QueueEnded && ok && !at.Before(since) && at.Before(until)
+		return scheduler.Terminal(job.State) && ok && !at.Before(since) && at.Before(until)
 	})
 }
 
-// merge renames native jobs that waited and adds the ones only the queue knows.
-func (b *budgeted) merge(ctx context.Context, jobs []scheduler.Job, include func(registry.QueueEntry, scheduler.Job) bool) ([]scheduler.Job, error) {
-	rows, err := b.service.Registry.ClusterQueue(ctx, b.cluster)
+// merge renames native jobs that waited and adds the ones molq has on record,
+// from the jobs that did not end before since.
+func (b *tracked) merge(ctx context.Context, jobs []scheduler.Job, since time.Time, include func(scheduler.Job) bool) ([]scheduler.Job, error) {
+	rows, err := b.service.Registry.ClusterJobs(ctx, b.cluster, since)
 	if err != nil {
-		return nil, queueStoreError(err)
+		return nil, storeError(err)
 	}
 	names := map[nativeIdentity]string{}
 	var own []scheduler.Job
 	for _, row := range rows {
-		record, err := readQueueRecord(row)
+		record, err := readJobRecord(row)
 		if err != nil {
-			return nil, queueStoreError(err)
+			return nil, storeError(err)
 		}
 		for _, job := range record.Final {
-			if include(row, job) {
+			if include(job) {
 				own = append(own, job)
 			}
 		}
@@ -432,7 +454,7 @@ func (b *budgeted) merge(ctx context.Context, jobs []scheduler.Job, include func
 			continue
 		}
 		for _, job := range record.jobs(row, budgets{}) {
-			if include(row, job) {
+			if include(job) {
 				own = append(own, job)
 			}
 		}
@@ -449,9 +471,9 @@ func (b *budgeted) merge(ctx context.Context, jobs []scheduler.Job, include func
 
 // native returns the Scheduler's identity of a job, or the entry that shows
 // why it has none.
-func (b *budgeted) native(ctx context.Context, job scheduler.Job) (scheduler.Job, *registry.QueueEntry, queueRecord, error) {
+func (b *tracked) native(ctx context.Context, job scheduler.Job) (scheduler.Job, *registry.Job, jobRecord, error) {
 	if queueID(job.NativeID) == "" {
-		return job, nil, queueRecord{}, nil
+		return job, nil, jobRecord{}, nil
 	}
 	row, record, err := b.entry(ctx, job.NativeID)
 	if err != nil {
@@ -465,9 +487,9 @@ func (b *budgeted) native(ctx context.Context, job scheduler.Job) (scheduler.Job
 	return job, nil, record, nil
 }
 
-// Cancel removes a waiting submission from the queue. Cancelling one member of
+// Cancel removes a waiting submission. Cancelling one member of
 // a waiting array removes the whole array, which is still one submission.
-func (b *budgeted) Cancel(ctx context.Context, job scheduler.Job) (map[string]any, error) {
+func (b *tracked) Cancel(ctx context.Context, job scheduler.Job) (map[string]any, error) {
 	job, row, record, err := b.native(ctx, job)
 	if err != nil {
 		return nil, err
@@ -476,13 +498,13 @@ func (b *budgeted) Cancel(ctx context.Context, job scheduler.Job) (map[string]an
 		return b.Scheduler.Cancel(ctx, job)
 	}
 	switch row.State {
-	case registry.QueueEnded:
+	case registry.Finished, registry.Ended:
 		return map[string]any{"outcome": "already_terminal"}, nil
-	case registry.QueueWaiting:
+	case registry.Waiting:
 		record.finish("cancelled", nil)
-		moved, err := b.service.moveQueued(ctx, *row, registry.QueueEnded, record)
+		moved, err := b.service.moveJob(ctx, *row, registry.Ended, record)
 		if err != nil {
-			return nil, queueStoreError(err)
+			return nil, storeError(err)
 		}
 		if moved {
 			return map[string]any{"outcome": "accepted"}, nil
@@ -491,13 +513,31 @@ func (b *budgeted) Cancel(ctx context.Context, job scheduler.Job) (map[string]an
 	return nil, protocol.Fail("STATE_BUSY", "The job is being submitted right now; cancel it again in a moment", nil)
 }
 
-func (b *budgeted) Requeue(ctx context.Context, job scheduler.Job) error {
-	job, row, _, err := b.native(ctx, job)
+func (b *tracked) Requeue(ctx context.Context, job scheduler.Job) error {
+	known := job
+	job, waiting, _, err := b.native(ctx, job)
 	if err != nil {
 		return err
 	}
-	if row != nil {
+	if waiting != nil {
 		return protocol.Fail("INVALID_INPUT", "The job has not started; submit it again instead", nil)
 	}
-	return b.Scheduler.Requeue(ctx, job)
+	row, record, err := b.service.recorded(ctx, known)
+	if err != nil {
+		return b.Scheduler.Requeue(ctx, job) // Not submitted by this molq.
+	}
+	if row.Over() {
+		// The new run writes where the first one did.
+		if _, err := runFileScript(ctx, b.runner(), true, row.Directory, `for d do mkdir -p -- "$d" || exit 1; done`, record.directories(row)...); err != nil {
+			return err
+		}
+	}
+	if err := b.Scheduler.Requeue(ctx, job); err != nil {
+		return err
+	}
+	record.Final, record.Lost, record.Left = nil, false, false
+	if _, err := b.service.moveJob(ctx, row, registry.Active, record); err != nil {
+		return storeError(err)
+	}
+	return nil
 }

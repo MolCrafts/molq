@@ -33,23 +33,16 @@ type budgetFixture struct {
 // files, so a test can end one.
 func newBudgetFixture(t *testing.T, settings string) *budgetFixture {
 	t.Helper()
-	previous := queueInterval
-	queueInterval = 20 * time.Millisecond
+	interval, settle := queueInterval, settleTime
+	queueInterval, settleTime = 20*time.Millisecond, 0
 	root := t.TempDir()
-	config := filepath.Join(root, "config.json")
-	if err := os.WriteFile(config, []byte(`{"settings":`+settings+`}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	service, err := Open(filepath.Join(root, "registry.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := service.UseConfig(config); err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() {
 		service.Close()
-		queueInterval = previous
+		queueInterval, settleTime = interval, settle
 	})
 	f := &budgetFixture{T: t, service: service, state: filepath.Join(root, "jobs"), project: filepath.Join(root, "project")}
 	for _, folder := range []string{f.state, f.project} {
@@ -57,11 +50,24 @@ func newBudgetFixture(t *testing.T, settings string) *budgetFixture {
 			t.Fatal(err)
 		}
 	}
+	f.set(settings)
 	for _, name := range []string{"one", "two"} {
 		f.call("clusters.register", map[string]any{"name": name, "scheduler": "slurm"})
 	}
 	f.attach()
 	return f
+}
+
+// set stores runtime settings given as a JSON object.
+func (f *budgetFixture) set(settings string) {
+	f.Helper()
+	var values map[string]any
+	if err := json.Unmarshal([]byte(settings), &values); err != nil {
+		f.Fatal(err)
+	}
+	for key, value := range values {
+		f.call("config.set", map[string]any{"key": key, "value": value})
+	}
 }
 
 // attach gives the service the Schedulers of the fixture's Clusters.
@@ -72,7 +78,7 @@ func (f *budgetFixture) attach() {
 		if err != nil {
 			f.Fatal(err)
 		}
-		item.(*budgeted).Scheduler = fileScheduler{state: f.state, cluster: name}
+		item.Scheduler = fileScheduler{state: f.state, cluster: name}
 	}
 }
 
@@ -190,7 +196,7 @@ func TestFinishedJobIsNoticedWithoutAnybodyAsking(t *testing.T) {
 	f.submit("one", gpuJob(1), "")
 	f.end(f.running()[0])
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-		rows, err := f.service.Registry.OpenQueue(context.Background())
+		rows, err := f.service.Registry.OpenJobs(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -247,18 +253,11 @@ func TestWaitingJobSurvivesARestartAndABudgetChange(t *testing.T) {
 	}
 	f.service = service
 	t.Cleanup(func() { service.Close() })
-	config := filepath.Join(filepath.Dir(path), "config.json")
-	if err := service.UseConfig(config); err != nil {
-		t.Fatal(err)
-	}
 	f.attach()
 	if state := f.snapshot(second)["raw_state"]; state != "MOLQ_WAITING" {
 		t.Fatalf("after restart = %v", state)
 	}
-	// The file is read again without a restart or config.reload.
-	if err := os.WriteFile(config, []byte(`{"settings":{"gpu_budget":2}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	f.set(`{"gpu_budget":null}`)
 	f.await(second, "JOB_STATE_RUNNING")
 }
 
@@ -270,24 +269,25 @@ func TestInterruptedStartIsFoundAgain(t *testing.T) {
 	}
 	// The Scheduler accepted the job, but its serve process died before writing that down.
 	directory := f.project + "/.molq/jobs/" + "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	record := queueRecord{Spec: gpuJob(1)}
+	record := jobRecord{Spec: gpuJob(1)}
 	record.Lookup.Directory, record.Lookup.Since = directory, time.Now().Add(-time.Hour)
 	body, _ := json.Marshal(record)
-	row := registry.QueueEntry{ID: "molq-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", ClusterID: stringField(cluster["id"]), Directory: directory, State: registry.QueueStarting, GPUs: 1}
+	row := registry.Job{ID: "molq-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", ClusterID: stringField(cluster["id"]), Directory: directory, State: registry.Waiting, GPUs: 1}
 	if err := os.WriteFile(filepath.Join(f.state, "job-lost"), []byte("R"+directory), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	item, err := f.service.budgetedCluster(row.ClusterID)
+	_, item, err := f.service.cluster(row.ClusterID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	row.Record = body
-	if err := f.service.Registry.Enqueue(t.Context(), row); err != nil {
-		t.Fatal(err)
+	if added, err := f.service.Registry.AddJob(t.Context(), row); err != nil || !added {
+		t.Fatal(added, err)
 	}
-	if _, ok, err := f.service.Registry.TakeTurn(t.Context(), func([]registry.QueueEntry, []registry.Machine) registry.Turn { return registry.Turn{Start: row.ID} }); err != nil || !ok {
+	if _, ok, err := f.service.Registry.TakeTurn(t.Context(), func([]registry.Job, []registry.Machine) registry.Turn { return registry.Turn{Start: row.ID} }); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
+	row.State = registry.Starting
 	if _, ok := item.find(t.Context(), row, record); !ok {
 		t.Fatal("the running job was not found")
 	}
@@ -313,24 +313,24 @@ func TestDemand(t *testing.T) {
 }
 
 func TestQueueOrder(t *testing.T) {
-	row := func(id, state string, gpus, cpus int) registry.QueueEntry {
-		return registry.QueueEntry{ID: id, State: state, GPUs: gpus, CPUs: cpus, Record: []byte("{}")}
+	row := func(id, state string, gpus, cpus int) registry.Job {
+		return registry.Job{ID: id, State: state, GPUs: gpus, CPUs: cpus, Record: []byte("{}")}
 	}
-	after := func(item registry.QueueEntry, id string) registry.QueueEntry {
+	after := func(item registry.Job, id string) registry.Job {
 		item.Record = []byte(`{"spec":{"scheduling":{"dependencies":[{"ref":{"native_id":"` + id + `"}}]}}}`)
 		return item
 	}
 	budget := budgets{gpus: 1, cpus: 8}
 	for name, item := range map[string]struct {
-		rows []registry.QueueEntry
+		rows []registry.Job
 		want string
 	}{
-		"in order":                        {[]registry.QueueEntry{row("molq-a", "waiting", 1, 1), row("molq-b", "waiting", 1, 1)}, "molq-a"},
-		"CPU job passes a GPU wait":       {[]registry.QueueEntry{row("x", "active", 1, 1), row("molq-a", "waiting", 1, 1), row("molq-b", "waiting", 0, 2)}, "molq-b"},
-		"no overtaking on the short one":  {[]registry.QueueEntry{row("x", "active", 0, 6), row("molq-a", "waiting", 0, 4), row("molq-b", "waiting", 0, 1)}, ""},
-		"a dependency goes first":         {[]registry.QueueEntry{row("x", "active", 1, 1), row("molq-a", "waiting", 1, 1), after(row("molq-b", "waiting", 0, 1), "molq-a")}, ""},
-		"an oversized one is not stuck":   {[]registry.QueueEntry{row("molq-a", "waiting", 2, 1), row("molq-b", "waiting", 1, 1)}, "molq-a"},
-		"a starting job holds its places": {[]registry.QueueEntry{row("x", "starting", 1, 1), row("molq-a", "waiting", 1, 1)}, ""},
+		"in order":                        {[]registry.Job{row("molq-a", "waiting", 1, 1), row("molq-b", "waiting", 1, 1)}, "molq-a"},
+		"CPU job passes a GPU wait":       {[]registry.Job{row("x", "active", 1, 1), row("molq-a", "waiting", 1, 1), row("molq-b", "waiting", 0, 2)}, "molq-b"},
+		"no overtaking on the short one":  {[]registry.Job{row("x", "active", 0, 6), row("molq-a", "waiting", 0, 4), row("molq-b", "waiting", 0, 1)}, ""},
+		"a dependency goes first":         {[]registry.Job{row("x", "active", 1, 1), row("molq-a", "waiting", 1, 1), after(row("molq-b", "waiting", 0, 1), "molq-a")}, ""},
+		"an oversized one is not stuck":   {[]registry.Job{row("molq-a", "waiting", 2, 1), row("molq-b", "waiting", 1, 1)}, "molq-a"},
+		"a starting job holds its places": {[]registry.Job{row("x", "starting", 1, 1), row("molq-a", "waiting", 1, 1)}, ""},
 	} {
 		if got := nextTurn(item.rows, nil, budget, time.Now(), nil); got.Start != item.want || got.Machine != nil {
 			t.Errorf("%s: next = %q, want %q", name, got.Start, item.want)

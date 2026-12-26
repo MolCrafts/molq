@@ -1809,55 +1809,6 @@
       ],
       "additionalProperties": false
     },
-    "maintenance.inspect": {
-      "type": "object",
-      "properties": {
-        "cluster": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 4096
-        },
-        "after": {
-          "type": "string",
-          "maxLength": 4096
-        }
-      },
-      "required": [
-        "cluster"
-      ],
-      "additionalProperties": false
-    },
-    "maintenance.prune": {
-      "type": "object",
-      "properties": {
-        "cluster": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 4096
-        },
-        "entries": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
-          },
-          "minItems": 1,
-          "maxItems": 128,
-          "uniqueItems": true
-        }
-      },
-      "required": [
-        "cluster",
-        "entries"
-      ],
-      "additionalProperties": false
-    },
-    "maintenance.prune_submissions": {
-      "type": "object",
-      "properties": {},
-      "required": [],
-      "additionalProperties": false
-    },
     "logs.read": {
       "type": "object",
       "properties": {
@@ -2161,12 +2112,6 @@
         "cluster",
         "path"
       ],
-      "additionalProperties": false
-    },
-    "config.reload": {
-      "type": "object",
-      "properties": {},
-      "required": [],
       "additionalProperties": false
     },
     "config.get": {
@@ -2481,7 +2426,6 @@
     "clusters.remove",
     "clusters.close",
     "config.set",
-    "config.reload",
     "presets.set",
     "presets.remove",
     "projects.set",
@@ -2490,8 +2434,6 @@
     "jobs.cancel",
     "jobs.requeue",
     "jobs.cancel_many",
-    "maintenance.prune",
-    "maintenance.prune_submissions",
     "files.transfer",
     "files.write",
     "files.mkdir",

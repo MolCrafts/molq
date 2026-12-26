@@ -86,7 +86,7 @@ func TestSubmissionRecoversAfterLostNativeReply(t *testing.T) {
 	id := register(t, service, map[string]any{"name": "local", "scheduler": "slurm"})
 	directory := filepath.Join(root, "registry.db")
 	native := &lostSubmissionScheduler{}
-	service.schedulers[id] = native
+	attach(t, service, id, native)
 	params := map[string]any{
 		"cluster": id, "project_root": root, "request_key": "lost-reply",
 		"spec": map[string]any{"execution": map[string]any{"units": []any{
@@ -101,8 +101,7 @@ func TestSubmissionRecoversAfterLostNativeReply(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer second.Close()
-	second.ensure()
-	second.schedulers[id] = native
+	attach(t, second, id, native)
 	var group sync.WaitGroup
 	for range 4 {
 		group.Go(func() {

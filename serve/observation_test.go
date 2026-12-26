@@ -49,7 +49,7 @@ func observationService(t *testing.T) (*Service, *observationScheduler, map[stri
 	item := &observationScheduler{listed: true, job: scheduler.Job{
 		NativeID: "1", Incarnation: "submitted-1", State: "running", Source: "queue",
 	}}
-	service.schedulers[cluster["id"].(string)] = item
+	attach(t, service, cluster["id"].(string), item)
 	ref, err := service.ref(cluster, item.job)
 	if err != nil {
 		t.Fatal(err)
@@ -102,9 +102,6 @@ func TestBoundedObservationHonorsMaxAge(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			service, item, ref := observationService(t)
 			if test.configAge != 0 {
-				if err := service.UseConfig(filepath.Join(t.TempDir(), "config.json")); err != nil {
-					t.Fatal(err)
-				}
 				if _, err := service.Call("config.set", map[string]any{"key": "cache_max_age", "value": test.configAge}); err != nil {
 					t.Fatal(err)
 				}

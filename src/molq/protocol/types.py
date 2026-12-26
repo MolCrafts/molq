@@ -594,26 +594,6 @@ class JobsCancel_ManyParams(TypedDict):
     refs: list[JobRef]
 
 
-class MaintenanceInspectParams(TypedDict):
-    """Canonical wire shape."""
-
-    cluster: str
-    after: NotRequired[str]
-
-
-class MaintenancePruneParams(TypedDict):
-    """Canonical wire shape."""
-
-    cluster: str
-    entries: list[str]
-
-
-class MaintenancePrune_SubmissionsParams(TypedDict):
-    """Canonical wire shape."""
-
-    pass
-
-
 class LogsReadParams(TypedDict):
     """Canonical wire shape."""
 
@@ -708,12 +688,6 @@ class FilesTouchParams(TypedDict):
     path: str
     exist_ok: NotRequired[bool]
     root: NotRequired[str]
-
-
-class ConfigReloadParams(TypedDict):
-    """Canonical wire shape."""
-
-    pass
 
 
 class ConfigGetParams(TypedDict):

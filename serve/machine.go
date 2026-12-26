@@ -48,7 +48,7 @@ func (s *Service) binding(ctx context.Context, cluster map[string]any) (map[stri
 	id := stringField(cluster["id"])
 	machine, err := s.Registry.Machine(ctx, id)
 	if err != nil {
-		return nil, queueStoreError(err)
+		return nil, storeError(err)
 	}
 	if machine.State != lifecycle.Open {
 		return nil, protocol.Fail("TRANSPORT_UNAVAILABLE", "The machine of this Cluster is not open; it opens when a job is submitted", map[string]any{
@@ -137,7 +137,7 @@ func (s *Service) describe(ctx context.Context, cluster map[string]any) (map[str
 	}
 	machine, err := s.Registry.Machine(ctx, stringField(cluster["id"]))
 	if err != nil {
-		return nil, queueStoreError(err)
+		return nil, storeError(err)
 	}
 	value := map[string]any{"state": machineState(machine)}
 	if machine.State != "" {
@@ -156,17 +156,22 @@ func (s *Service) closeCluster(ctx context.Context, name string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !hasLifecycle(cluster) || s.queue == nil {
+	if !hasLifecycle(cluster) {
 		return nil, protocol.Fail("INVALID_INPUT", "This Cluster has no machine that molq opens and closes", map[string]any{"cluster": name})
 	}
 	id := stringField(cluster["id"])
 	var refused error
-	_, _, err = s.Registry.TakeTurn(ctx, func(rows []registry.QueueEntry, machines []registry.Machine) registry.Turn {
+	_, _, err = s.Registry.TakeTurn(ctx, func(rows []registry.Job, machines []registry.Machine) registry.Turn {
 		unfinished := 0
 		for _, row := range rows {
-			if row.ClusterID == id {
-				unfinished++
+			if row.ClusterID != id {
+				continue
 			}
+			if row.State == registry.Finished {
+				refused = protocol.Fail("STATE_BUSY", "The output of a finished job is being saved; close it again in a moment", nil)
+				return registry.Turn{}
+			}
+			unfinished++
 		}
 		if unfinished > 0 {
 			refused = protocol.Fail("CONFLICT", "The Cluster has unfinished jobs", map[string]any{"cluster": name, "unfinished": unfinished})
@@ -186,7 +191,7 @@ func (s *Service) closeCluster(ctx context.Context, name string) (any, error) {
 		return registry.Turn{}
 	})
 	if err != nil {
-		return nil, queueStoreError(err)
+		return nil, storeError(err)
 	}
 	if refused != nil {
 		return nil, refused
@@ -197,7 +202,7 @@ func (s *Service) closeCluster(ctx context.Context, name string) (any, error) {
 
 // tend talks to the lifecycle of every machine that is not closed, each in the
 // background, so a slow answer holds up no other Cluster.
-func (q *budgetQueue) tend(ctx context.Context) {
+func (q *jobQueue) tend(ctx context.Context) {
 	machines, err := q.service.Registry.Machines(ctx)
 	if err != nil {
 		return
@@ -306,17 +311,17 @@ func usable(ctx context.Context, machine transport.Transport) error {
 }
 
 func (s *Service) failWaiting(ctx context.Context, cluster string, reason error) {
-	rows, err := s.Registry.OpenQueue(ctx)
+	rows, err := s.Registry.OpenJobs(ctx)
 	if err != nil {
 		return
 	}
 	for _, row := range rows {
-		if row.ClusterID != cluster || row.State != registry.QueueWaiting {
+		if row.ClusterID != cluster || row.State != registry.Waiting {
 			continue
 		}
-		record, _ := readQueueRecord(row)
+		record, _ := readJobRecord(row)
 		record.finish("failed", asData(reason))
-		_, _ = s.moveQueued(ctx, row, registry.QueueEnded, record)
+		_, _ = s.moveJob(ctx, row, registry.Ended, record)
 	}
 }
 

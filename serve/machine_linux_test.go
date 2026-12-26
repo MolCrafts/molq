@@ -178,7 +178,7 @@ func TestOneMachineRunsManyJobsAndClosesWhenIdle(t *testing.T) {
 		t.Fatalf("ssh = %s", f.read("ssh.log"))
 	}
 	f.until("both jobs left the queue", func() bool {
-		rows, _ := f.service.Registry.OpenQueue(t.Context())
+		rows, _ := f.service.Registry.OpenJobs(t.Context())
 		return len(rows) == 0
 	})
 	f.until("closed on request", func() bool {
@@ -200,7 +200,12 @@ func TestOneMachineRunsManyJobsAndClosesWhenIdle(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.refuses("TRANSPORT_UNAVAILABLE", "files.remove", map[string]any{"cluster": "box", "path": victim})
-	f.refuses("TRANSPORT_UNAVAILABLE", "logs.read", map[string]any{"ref": first})
+	if log := f.call("logs.read", map[string]any{"ref": first, "offset": 6})["text"]; log != "0\n" {
+		t.Fatalf("log without the machine = %q", log)
+	}
+	if left, _ := filepath.Glob(filepath.Join(f.project, ".molq/jobs/*/*")); len(left) != 1 || left[0] != filepath.Join(workdir, "gate") {
+		t.Fatalf("files left: %v", left)
+	}
 	f.refuses("TRANSPORT_UNAVAILABLE", "files.transfer", map[string]any{"sources": []any{map[string]any{"path": victim}},
 		"destination": map[string]any{"cluster": "box", "path": f.project + "/copy"}})
 	if _, err := os.Stat(victim); err != nil {
@@ -260,7 +265,7 @@ func TestALostMachineEndsItsJobs(t *testing.T) {
 	f.write("unreachable", "")
 	f.write("box.d/answer.status", `{"error":{"kind":"SCHEDULER_UNAVAILABLE","message":"down","outcome":"unknown","context":{}}}`)
 	time.Sleep(200 * time.Millisecond)
-	if rows, _ := f.service.Registry.OpenQueue(t.Context()); len(rows) != 1 {
+	if rows, _ := f.service.Registry.OpenJobs(t.Context()); len(rows) != 1 {
 		t.Fatal("an error ended the job")
 	}
 	f.write("box.d/answer.status", `{"result":{"state":"closed","reason":"evicted"}}`)
@@ -302,9 +307,6 @@ func TestMachineSurvivesARestartAndTwoServeProcesses(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := service.UseConfig(filepath.Join(filepath.Dir(path), "config.json")); err != nil {
-			t.Fatal(err)
-		}
 		t.Cleanup(func() { service.Close() })
 		others = append(others, service)
 	}
@@ -340,23 +342,23 @@ func TestTurnsOfMachines(t *testing.T) {
 		return registry.Machine{ClusterID: id, State: state, Since: now.Unix(), Definition: map[string]any{
 			"capacity": map[string]any{"cpus": 4, "gpus": 1}, "lifecycle": map[string]any{"idle_seconds": 60}}}
 	}
-	row := func(id, cluster, state string) registry.QueueEntry {
-		return registry.QueueEntry{ID: id, ClusterID: cluster, State: state, Record: []byte("{}")}
+	row := func(id, cluster, state string) registry.Job {
+		return registry.Job{ID: id, ClusterID: cluster, State: state, Record: []byte("{}")}
 	}
 	for name, item := range map[string]struct {
-		rows     []registry.QueueEntry
+		rows     []registry.Job
 		machines []registry.Machine
 		budget   int
 		want     string
 	}{
-		"a job opens its machine":             {[]registry.QueueEntry{row("1", "a", "waiting")}, []registry.Machine{box("a", "")}, 1, "a opening"},
-		"a job waits for the opening":         {[]registry.QueueEntry{row("1", "a", "waiting")}, []registry.Machine{box("a", "opening")}, 1, ""},
-		"a job starts on the open machine":    {[]registry.QueueEntry{row("1", "a", "active"), row("2", "a", "waiting")}, []registry.Machine{box("a", "open")}, 1, "2"},
-		"never on a closing one":              {[]registry.QueueEntry{row("1", "a", "waiting")}, []registry.Machine{box("a", "closing")}, 0, ""},
-		"a busy machine keeps its place":      {[]registry.QueueEntry{row("1", "a", "active"), row("2", "b", "waiting")}, []registry.Machine{box("a", "open"), box("b", "")}, 1, ""},
-		"an idle one makes room":              {[]registry.QueueEntry{row("2", "b", "waiting")}, []registry.Machine{box("a", "open"), box("b", "")}, 1, "a closing"},
-		"no overtaking onto the open machine": {[]registry.QueueEntry{row("1", "b", "waiting"), row("2", "a", "waiting")}, []registry.Machine{box("a", "open"), box("b", "")}, 1, "a closing"},
-		"two fit a larger budget":             {[]registry.QueueEntry{row("1", "a", "active"), row("2", "b", "waiting")}, []registry.Machine{box("a", "open"), box("b", "")}, 2, "b opening"},
+		"a job opens its machine":             {[]registry.Job{row("1", "a", "waiting")}, []registry.Machine{box("a", "")}, 1, "a opening"},
+		"a job waits for the opening":         {[]registry.Job{row("1", "a", "waiting")}, []registry.Machine{box("a", "opening")}, 1, ""},
+		"a job starts on the open machine":    {[]registry.Job{row("1", "a", "active"), row("2", "a", "waiting")}, []registry.Machine{box("a", "open")}, 1, "2"},
+		"never on a closing one":              {[]registry.Job{row("1", "a", "waiting")}, []registry.Machine{box("a", "closing")}, 0, ""},
+		"a busy machine keeps its place":      {[]registry.Job{row("1", "a", "active"), row("2", "b", "waiting")}, []registry.Machine{box("a", "open"), box("b", "")}, 1, ""},
+		"an idle one makes room":              {[]registry.Job{row("2", "b", "waiting")}, []registry.Machine{box("a", "open"), box("b", "")}, 1, "a closing"},
+		"no overtaking onto the open machine": {[]registry.Job{row("1", "b", "waiting"), row("2", "a", "waiting")}, []registry.Machine{box("a", "open"), box("b", "")}, 1, "a closing"},
+		"two fit a larger budget":             {[]registry.Job{row("1", "a", "active"), row("2", "b", "waiting")}, []registry.Machine{box("a", "open"), box("b", "")}, 2, "b opening"},
 		"an unused opening is given up":       {nil, []registry.Machine{box("a", "opening")}, 1, "a closing"},
 		"an idle machine stays a while":       {nil, []registry.Machine{box("a", "open")}, 1, ""},
 	} {
@@ -401,6 +403,7 @@ func TestAMachineIsUsedOnlyWhenJobsCanRunThere(t *testing.T) {
 func TestAPanicEndsOneCall(t *testing.T) {
 	f := newMachineFixture(t, `{}`, "box")
 	f.refuses("INVALID_INPUT", "connections.authenticate", map[string]any{"cluster": "box", "code": "123456"})
+	f.service.queue.stop()
 	registered := f.service.Registry
 	f.service.Registry = nil
 	_, err := f.service.Call("clusters.list", map[string]any{})

@@ -76,11 +76,11 @@ Runtime停止不关闭用户的SSH master，也不终止已被原生 scheduler �
 | 身份 | runtime认证与RequestContext，所有 registry/cache/Scheduler 操作先授权；首发一个OS/HPC身份对应一个runtime实例 |
 | 兼容 | 1.0 之前无独立协议版本号，不提供向后兼容；opaque native IDs为string，时间RFC3339，memory_bytes十进制string |
 | Mutations | 必须request id/结果或outcome unknown；JSON-RPC batch不等于事务，get_many/cancel_many逐项result/error |
-| 核心方法 | clusters list/get/register/update/close/remove；jobs validate/submit/get/get_many/list/history/queue_wait/cancel/cancel_many/requeue/observe/purge；events subscribe；logs read；config/presets/projects读写；schema/discover |
-| 文件能力 | `files.transfer` 是唯一的文件复制接口，执行调用方参数指定的 rsync。不同 SSH 目标需显式中转。`logs.read` 按范围读取作业 stdout/stderr 以及 GPU watchdog 的 `gpu`/`watchdog` 文件。`jobs.submit` 和 `jobs.preview` 接受目标端绝对路径 `project_root`，可选 `project_scope` 延续 Path 的访问边界。默认运行目录为 `<project_root>/.molq/jobs/<run_id>`，数组元素各有索引子目录。默认日志和 Shell 原始回执保留在项目内。Slurm/LSF 脚本走 stdin，PBS/Shell 仅临时暂存。观察与读日志没有自动归档或 TTL。 |
+| 核心方法 | clusters list/get/register/update/close/remove；jobs validate/submit/get/get_many/list/history/queue_wait/cancel/cancel_many/requeue/observe；events subscribe；logs read；config/presets/projects读写；schema/discover |
+| 文件能力 | `files.transfer` 是唯一的文件复制接口，执行调用方参数指定的 rsync。不同 SSH 目标需显式中转。`logs.read` 按范围读取作业 stdout/stderr 以及 GPU watchdog 的 `gpu`/`watchdog` 文件。`jobs.submit` 和 `jobs.preview` 接受目标端绝对路径 `project_root`，可选 `project_scope` 延续 Path 的访问边界。默认运行目录为 `<project_root>/.molq/jobs/<run_id>`，数组元素各有索引子目录。作业确认结束后，结局和每个不超过 768 KiB 的输出文件存入 registry，molq 在该目录写的文件按名删除，用户的文件不动；记录 30 天后删除。Slurm/LSF 脚本走 stdin，PBS/Shell 仅临时暂存。 |
 
 使用偏好按固定顺序叠加为一次提交的默认值：Cluster defaults < project binding（解析后 project_root 最近的已绑定祖先）< 请求显式列出的 presets（按顺序）< 请求本身字段。resources/scheduling 按字段合并，env 按变量合并，cwd 取最后值。validate/preview 返回规范化 Spec 与 `applied`（project 与 presets）。Preset 可带 `note` 与 `cluster`（存稳定 ID）；未知 preset 或属于其他 Cluster 的 preset 返回 INVALID_INPUT。`jobs.validate` 没有 project_root，只应用 presets。Runtime 不根据排队、负载或历史自动选择或改写 partition/account/preset。
-Settings `gpu_budget`/`cpu_budget` 是本机所有 Cluster 未结束作业合计的 GPU/CPU 上限；不设则不限。额度在 Runtime 对 Scheduler 接口的统一包装里执行，不区分 Scheduler 名称。放不下的提交被接受并写入 registry 的 `job_queue`，按提交顺序在额度空出时交给 Scheduler；超过额度本身的请求返回 INVALID_INPUT。排队作业的 `native_id` 为 `molq-<run_id>`，交给 Scheduler 后 JobRef 不变。Runtime 只在有作业等待时每 15 秒查询占用额度的作业；原生状态仍是唯一事实来源，表中不存作业状态历史。
+Settings `gpu_budget`/`cpu_budget` 是本机所有 Cluster 未结束作业合计的 GPU/CPU 上限；不设则不限。额度在 Runtime 对 Scheduler 接口的统一包装里执行，不区分 Scheduler 名称。每次提交先写入 registry 的 `jobs`；放不下的提交在其中等待，按提交顺序在额度空出时交给 Scheduler；超过额度本身的请求返回 INVALID_INPUT。排队作业的 `native_id` 为 `molq-<run_id>`，交给 Scheduler 后 JobRef 不变。Runtime 每 15 秒查询未结束的作业；未结束时原生状态是唯一事实来源，表中不存作业状态历史。
 `jobs.queue_wait` 按需从原生 accounting 与 live queue 派生当前目标用户作业的等待证据，按原生 partition/account/qos 分组：已开始数与 median/p90/max 等待秒数、当前 pending 数与最长等待、调度器最早开始预测。结果不缓存、不持久化，是调用方决策的证据。JobSnapshot 带原生 partition/account/qos；排队作业的调度器开始预测放在 `estimated_start_at`，`started_at` 保持 null。
 `jobs.validate` 只验证 schema 内部一致性及所选 Scheduler 能否准确表示，可返回规范化 Spec 和诊断；`jobs.preview` 如提供，必须使用同一 Scheduler renderer。校验不探测资源、队列、权限或 MPI/MPS 环境，也不保证原生调度器会接受。提交时重新校验并捕获配置 revision。
 
@@ -356,9 +356,8 @@ serve 进程用 Go，业务并发采用有界子进程。stdio 是协议通道�
 
 ## Query/configuration refinement
 
-SQLite 增加 submission_operations。每个 request_key 的意图在原生命令前独占写入并持久提交，重放只读取已确认回执或原生证据。新请求摘要包含项目路径。升级导入旧意图和 sidecar 字节并永久保留该 key，旧 key 在新版提交时返回 CONFLICT。新运行时不读取旧作业布局。升级要求停止所有使用该数据库的旧 serve 和 stdio 进程。
-配置文件默认是 ~/.molcrafts/molq/config.json，用 --config 选择 JSON 或 YAML。升级前从配置移除 job_retention_days。
-maintenance.inspect 盘点旧归档，maintenance.prune 只删除显式选择、清单校验通过且目标端仍有完整匹配副本的条目。maintenance.prune_submissions 只删除已验证导入 SQLite 的旧凭证文件。
+registry 是唯一的 SQLite，五张表：settings、clusters、machines、jobs、job_output。每次提交在原生命令前写入 `jobs` 并持久提交，`request_key` 唯一；重放只读取已确认的回答或原生证据，记录在作业结束 30 天后删除，之后该 key 可再用。请求摘要包含项目路径。上一版 registry 在首次打开时升级：保留 Cluster 和未结束的作业，删除旧回执；升级前停止所有使用该数据库的旧 serve 和 stdio 进程。
+配置文件默认是 ~/.molcrafts/molq/config.json，用 --config 选择 JSON 或 YAML，只含 `serve` 与 `client`。
 
 Scheduling.comment 映射 Slurm 原生 comment 或 LSF 原生 description；PBS/Shell 不支持
 时明确拒绝。Snapshot 提供原生 name/comment、可获取的 submitted_at/started_at/ended_at，
@@ -369,7 +368,7 @@ jobs.list 支持 canonical states、exact name 和可选项目过滤。Shell 的
 筛选当前目标账户终态，limit 默认100、上限1024。Slurm 实现原生 accounting 范围发现，
 其他 Scheduler 明确拒绝范围而保留 refs 查询。结果包含 query/source/freshness/coverage，
 超限明确 partial；原生 ID 复用保留不同 incarnation，无 accounting 历史保留保证。
-所有 snapshots/diff/events/cursors 仍为可丢弃内存，不持久化 Job 登记或同步。
+所有 snapshots/diff/events/cursors 仍为可丢弃内存，不持久化。
 
 ## 应用远程文件访问契约
 

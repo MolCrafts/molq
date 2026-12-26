@@ -556,21 +556,6 @@ params = {
     "jobs.cancel": obj({"ref": ref("JobRef"), "request_key": identifier}, ["ref"]),
     "jobs.requeue": obj({"ref": ref("JobRef")}, ["ref"]),
     "jobs.cancel_many": obj({"refs": query["refs"]}, ["refs"]),
-    "maintenance.inspect": obj({"cluster": string, "after": file_path}, ["cluster"]),
-    "maintenance.prune": obj(
-        {
-            "cluster": string,
-            "entries": {
-                "type": "array",
-                "items": identifier,
-                "minItems": 1,
-                "maxItems": 128,
-                "uniqueItems": True,
-            },
-        },
-        ["cluster", "entries"],
-    ),
-    "maintenance.prune_submissions": obj({}),
     "logs.read": obj(
         {
             "ref": ref("JobRef"),
@@ -639,7 +624,6 @@ params = {
         {"cluster": string, "path": file_path, "exist_ok": {"type": "boolean"}},
         ["cluster", "path"],
     ),
-    "config.reload": obj({}),
     "config.get": obj({"key": identifier}, ["key"]),
     "config.set": obj({"key": identifier, "value": {}}, ["key", "value"]),
     "presets.list": obj({}),
@@ -718,7 +702,6 @@ mutations = [
     "clusters.remove",
     "clusters.close",
     "config.set",
-    "config.reload",
     "presets.set",
     "presets.remove",
     "projects.set",
@@ -727,8 +710,6 @@ mutations = [
     "jobs.cancel",
     "jobs.requeue",
     "jobs.cancel_many",
-    "maintenance.prune",
-    "maintenance.prune_submissions",
     "files.transfer",
     "files.write",
     "files.mkdir",

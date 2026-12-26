@@ -3,6 +3,7 @@ package serve
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path"
 	"strings"
@@ -17,13 +18,13 @@ import (
 func (s *Service) ensure() {
 	s.init.Do(func() {
 		s.obs = NewObservation(4096)
-		s.schedulers = map[string]scheduler.Scheduler{}
+		s.schedulers = map[string]*tracked{}
 		s.locks = map[string]chan struct{}{}
 		s.nativeSlots = make(chan struct{}, batchConcurrency)
 	})
 }
 
-func (s *Service) cluster(name string) (map[string]any, scheduler.Scheduler, error) {
+func (s *Service) cluster(name string) (map[string]any, *tracked, error) {
 	s.ensure()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -34,19 +35,14 @@ func (s *Service) cluster(name string) (map[string]any, scheduler.Scheduler, err
 	id, _ := cluster["id"].(string)
 	item := s.schedulers[id]
 	if item == nil {
-		item, err = scheduler.Create(cluster, s.runner(cluster))
+		native, err := scheduler.Create(cluster, s.runner(cluster))
 		if err != nil {
 			return nil, nil, err
 		}
-		if s.config != nil {
-			wrapped := &budgeted{Scheduler: item, service: s, cluster: id}
-			if hasLifecycle(cluster) {
-				need := machineDemand(cluster)
-				wrapped.machine = &need
-			}
-			item = wrapped
-		} else if hasLifecycle(cluster) {
-			return nil, nil, protocol.Fail("INVALID_INPUT", "A Cluster with a lifecycle requires a configuration file", nil)
+		item = &tracked{Scheduler: native, service: s, cluster: id, definition: cluster}
+		if hasLifecycle(cluster) {
+			need := machineDemand(cluster)
+			item.machine = &need
 		}
 		s.schedulers[id] = item
 	}
@@ -120,11 +116,6 @@ func (s *Service) dispatch(method string, params map[string]any) (any, error) {
 		return s.mutateJob(ctx, mapValue(params["ref"]), true)
 	case "jobs.cancel", "jobs.cancel_many":
 		return s.cancel(ctx, method, params)
-	case "maintenance.inspect", "maintenance.prune":
-		return s.legacyArchives(ctx, params)
-	case "maintenance.prune_submissions":
-		removed, retained, err := s.Registry.PruneImportedSubmissions(ctx)
-		return map[string]any{"removed": removed, "retained": retained}, err
 	case "logs.read":
 		return s.logs(ctx, params)
 	case "connections.authenticate":
@@ -149,7 +140,7 @@ func (s *Service) dispatch(method string, params map[string]any) (any, error) {
 		return s.files(ctx, method, params)
 	case "jobs.queue_wait":
 		return s.queueWait(ctx, params)
-	case "config.reload", "config.get", "config.set", "presets.list", "presets.get", "presets.set", "presets.remove",
+	case "config.get", "config.set", "presets.list", "presets.get", "presets.set", "presets.remove",
 		"projects.list", "projects.set", "projects.remove":
 		return s.configure(method, params)
 	default:
@@ -219,10 +210,10 @@ func cleanDefinition(source map[string]any) (map[string]any, error) {
 func (s *Service) submit(ctx context.Context, method string, params map[string]any) (any, error) {
 	key := stringField(params["request_key"])
 	if method == "jobs.submit" && key != "" {
-		if receipt, err := s.readSubmission(ctx, key); err == nil {
-			return s.recoverSubmission(ctx, params, receipt)
+		if row, err := s.Registry.Requested(ctx, submissionDigest(key)); err == nil {
+			return s.resumeSubmission(ctx, params, row)
 		} else if !os.IsNotExist(err) {
-			return nil, submissionStoreError(key, err)
+			return nil, storeError(err)
 		}
 	}
 	cluster, item, err := s.cluster(stringField(params["cluster"]))
@@ -246,7 +237,7 @@ func (s *Service) submit(ctx context.Context, method string, params map[string]a
 	if _, _, err := s.defaultsFor(cluster, anySlice(params["presets"])); err != nil {
 		return nil, err
 	}
-	if method == "jobs.submit" {
+	if method == "jobs.submit" && s.budget() != (budgets{}) {
 		// Before this Cluster is locked: places may be held on any Cluster.
 		s.releasePlaces(ctx)
 	}
@@ -295,19 +286,12 @@ func (s *Service) submit(ctx context.Context, method string, params map[string]a
 	if currentRevision, _ := protocol.Int(current["revision"]); currentRevision != revision {
 		return nil, protocol.Fail("CONFLICT", "Cluster changed before native submission", nil)
 	}
-	if key != "" {
-		return s.submitOnce(ctx, key, params, spec, cluster, item, directory, revision)
-	}
-	job, err := item.Submit(ctx, spec, directory)
-	if err != nil {
-		return nil, err
-	}
-	return s.submissionResult(cluster, job, revision, directory)
+	return item.submit(ctx, params, spec, directory, revision)
 }
 
 // plan layers preferences under the request, then checks the allocation.
 // roots are the project paths a binding may match, most canonical first.
-func (s *Service) plan(cluster map[string]any, item scheduler.Scheduler, params map[string]any, roots ...string) (map[string]any, map[string]any, error) {
+func (s *Service) plan(cluster map[string]any, item *tracked, params map[string]any, roots ...string) (map[string]any, map[string]any, error) {
 	defaults, applied, err := s.defaultsFor(cluster, anySlice(params["presets"]), roots...)
 	if err != nil {
 		return nil, nil, err
@@ -406,12 +390,16 @@ func (s *Service) checkRef(ref map[string]any) error {
 	return nil
 }
 
-func (s *Service) identity(ctx context.Context, item scheduler.Scheduler, ref map[string]any) (scheduler.Job, error) {
-	jobs, err := item.QueryMany(ctx, []string{stringField(ref["native_id"])}, stringField(ref["project_root"]))
-	if err != nil {
-		return scheduler.Job{}, err
+func (s *Service) identity(ctx context.Context, item *tracked, ref map[string]any) (scheduler.Job, error) {
+	id := stringField(ref["native_id"])
+	job, ok := s.onRecord(ctx, []map[string]any{ref})[id]
+	if !ok {
+		jobs, err := item.QueryMany(ctx, []string{id}, stringField(ref["project_root"]))
+		if err != nil {
+			return scheduler.Job{}, err
+		}
+		job, ok = jobs[id]
 	}
-	job, ok := jobs[stringField(ref["native_id"])]
 	if !ok || job.Incarnation == "" {
 		return scheduler.Job{}, protocol.Fail("JOB_IDENTITY_UNVERIFIABLE", "Cannot confirm native allocation identity", nil)
 	}
@@ -477,6 +465,20 @@ func (s *Service) logs(ctx context.Context, params map[string]any) (any, error) 
 	limit, ok := protocol.Int(params["limit"])
 	if !ok {
 		limit = 262144
+	}
+	if _, run := scheduler.RunLocation(path.Dir(location)); run != "" {
+		_, name, _ := strings.Cut(location, "/"+run+"/")
+		run = queuePrefix + run
+		data, err := s.Registry.Output(ctx, run, name, offset, limit)
+		if errors.Is(err, os.ErrNotExist) {
+			if data, err = s.readLog(ctx, cluster, location, project, offset, limit); err != nil {
+				// It may have been brought in while this call looked for it.
+				if stored, storedErr := s.Registry.Output(ctx, run, name, offset, limit); storedErr == nil {
+					data, err = stored, nil
+				}
+			}
+		}
+		return logChunk(offset, data, err)
 	}
 	data, err := s.readLog(ctx, cluster, location, project, offset, limit)
 	return logChunk(offset, data, err)

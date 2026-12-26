@@ -39,31 +39,31 @@ func (s *Service) defaultsFor(cluster map[string]any, names []any, roots ...stri
 	layers := []map[string]any{mapValue(cluster["defaults"])}
 	applied := map[string]any{"project": nil, "presets": []any{}}
 	for _, root := range roots {
-		if s.config == nil || root == "" {
+		if root == "" {
 			continue
 		}
-		if matched, defaults := s.config.ProjectDefaults(id, root); matched != "" {
+		matched, defaults, err := s.projectDefaults(id, root)
+		if err != nil {
+			return nil, nil, err
+		}
+		if matched != "" {
 			layers = append(layers, defaults)
 			applied["project"] = matched
 			break
 		}
 	}
-	if len(names) > 0 && s.config == nil {
-		return nil, nil, protocol.Fail("INVALID_INPUT", "Presets require a configuration file", nil)
-	}
 	used := make([]any, 0, len(names))
 	for _, raw := range names {
 		name := stringField(raw)
-		item, err := s.config.Get("presets", name)
+		value, err := s.setting(presetSettings, name)
 		if err != nil {
 			return nil, nil, err
 		}
-		preset := mapValue(item["value"])
-		if item["value"] == nil {
+		if value == nil {
 			return nil, nil, protocol.Fail("INVALID_INPUT", "Unknown preset", map[string]any{"key": name})
 		}
-		// presets.set stores the ID; a hand-edited file may name the Cluster.
-		if owner := stringField(preset["cluster"]); owner != "" && owner != id && owner != stringField(cluster["name"]) {
+		preset := mapValue(value)
+		if owner := stringField(preset["cluster"]); owner != "" && owner != id {
 			return nil, nil, protocol.Fail("INVALID_INPUT", "Preset belongs to another Cluster", map[string]any{"key": name, "cluster": owner})
 		}
 		for _, field := range presetOnlyFields {

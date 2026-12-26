@@ -29,5 +29,5 @@ Use a fresh registry for 0.9.0. Older registry layouts are rejected and left
 unchanged; no job-database migration runs. Preserve old files and use the native
 scheduler to follow allocations already accepted before upgrading.
 
-Settings and presets now live in `~/.molcrafts/molq/config.json`. Job state and
+Settings, presets and project defaults now live in the registry. Job state and
 history come from the native scheduler or Shell target receipts.
