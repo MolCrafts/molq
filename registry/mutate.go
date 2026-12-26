@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 
 	"github.com/MolCrafts/molq/protocol"
 	"modernc.org/sqlite"
@@ -79,8 +80,13 @@ func (r *Registry) Mutate(definition map[string]any, key string, expectedRevisio
 		if expectedRevision == nil || revision != *expectedRevision {
 			return nil, protocol.Fail("CONFLICT", "Cluster revision changed", map[string]any{"current_revision": revision})
 		}
+		query := "SELECT COUNT(*) FROM machines WHERE cluster_id=?"
+		if mendsLifecycle(old, definition) {
+			// A lifecycle that fails cannot close its machine until it is mended.
+			query += " AND json_extract(record, '$.failure') IS NULL"
+		}
 		machines := 0
-		if err := tx.QueryRow("SELECT COUNT(*) FROM machines WHERE cluster_id=?", identity).Scan(&machines); err != nil {
+		if err := tx.QueryRow(query, identity).Scan(&machines); err != nil {
 			return nil, protocol.Fail("STATE_BUSY", "Registry busy; retry this configuration operation", nil)
 		}
 		if machines > 0 {
@@ -120,6 +126,19 @@ func (r *Registry) Mutate(definition map[string]any, key string, expectedRevisio
 	}
 	rollback = false
 	return result, nil
+}
+
+// mendsLifecycle reports a change of the lifecycle and of nothing else.
+func mendsLifecycle(old, definition map[string]any) bool {
+	if old["lifecycle"] == nil || definition["lifecycle"] == nil {
+		return false
+	}
+	rest := maps.Clone(old)
+	for _, field := range []string{"id", "revision"} {
+		delete(rest, field)
+	}
+	rest["lifecycle"] = definition["lifecycle"]
+	return jsonEqual(rest, definition)
 }
 
 func getTx(tx *sql.Tx, key string) (map[string]any, error) {

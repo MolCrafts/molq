@@ -82,7 +82,8 @@ account works without that step: name it as `identity_file`.
 | `priority`, `preemption_class` | Default 5 and `normal` (or `protected`, `critical`) |
 | `api` | Base URL, default `http://api.lavas.will` |
 | `timeout_seconds` | One HTTP request, default 30 |
-| `insecure_skip_verify`, `ca_file`, `pin_sha256` | TLS for `https://` URLs |
+| `insecure_skip_verify`, `ca_file` | TLS for `https://` URLs, the API and Harbor |
+| `pin_sha256`, `harbor.pin_sha256` | SHA-256 of the certificate of the API and of Harbor, instead of a chain |
 | `harbor.host` | Internal Harbor host, default `harbor.will` |
 | `harbor.aliases` | Other names of it, default `["harbor.will.wq"]` |
 | `harbor.api` | Harbor API base URL, default `https://<host>` |

@@ -26,13 +26,19 @@ from __future__ import annotations
 import http.client
 import json
 import re
-import ssl
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urlencode, urlsplit
 
 from molq.lavas.config import LavasConfig
-from molq.lavas.http import MAX_RESPONSE, HTTPFailure, NotSent, Uncertain, tls_context
+from molq.lavas.http import (
+    MAX_RESPONSE,
+    HTTPFailure,
+    NotSent,
+    PinnedConnection,
+    Uncertain,
+    tls_context,
+)
 
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 _TAG = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
@@ -155,15 +161,11 @@ class Harbor:
             + urlencode({"with_tag": "true", "with_immutable_status": "true"})
         )
         if self.secure:
-            context = (
-                tls_context(self.config)
-                if self.config.insecure_skip_verify or self.config.ca_file
-                else ssl.create_default_context()
-            )
-            connection: http.client.HTTPConnection = http.client.HTTPSConnection(
+            connection: http.client.HTTPConnection = PinnedConnection(
                 self.host,
                 self.port,
-                context=context,
+                self.settings.pin_sha256,
+                context=tls_context(self.config, self.settings.pin_sha256),
                 timeout=self.config.timeout_seconds,
             )
         else:

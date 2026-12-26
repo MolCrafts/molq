@@ -147,9 +147,18 @@ func TestOnlyOneCallerOpensAMachine(t *testing.T) {
 		}
 	}
 	first.State = "open"
+	first.Failure = map[string]any{"message": "the program is broken"}
 	if ok, err := reg.StoreMachine(t.Context(), &first); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
+	mended := map[string]any{"name": "box", "lifecycle": map[string]any{"command": []any{"/fixed"}}}
+	if _, err := reg.Mutate(map[string]any{"name": "other", "lifecycle": mended["lifecycle"]}, "box", &revision); err == nil {
+		t.Fatal("more than the broken program was changed")
+	}
+	if _, err := reg.Mutate(mended, "box", &revision); err != nil {
+		t.Fatalf("a broken program cannot be mended: %v", err)
+	}
+	revision++
 	first.State = ""
 	if ok, err := reg.StoreMachine(t.Context(), &first); err != nil || !ok {
 		t.Fatal(ok, err)

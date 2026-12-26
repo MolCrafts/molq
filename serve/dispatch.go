@@ -471,7 +471,10 @@ func (s *Service) logs(ctx context.Context, params map[string]any) (any, error) 
 	if !ok {
 		limit = 262144
 	}
-	row, _, err := s.recorded(ctx, job)
+	row, record, err := s.recorded(ctx, job)
+	if err == nil && (row.State == registry.Waiting || record.Outcome != "") {
+		return nil, protocol.Fail("FILE_UNAVAILABLE", "The job has not run, so it has no output; its status says why", nil)
+	}
 	if err != nil { // Not submitted by this molq: the files are all there is.
 		row = registry.Job{ClusterID: item.cluster, Machine: item.cluster}
 	}

@@ -111,7 +111,12 @@ func TestABadImageEndsOnlyItsOwnJob(t *testing.T) {
 	other := f.job("box", "true")
 	f.until("asked for", func() bool { return f.read("box.d/made") != "" })
 	f.write("box.d/answer.open", `{"error":{"kind":"INVALID_INPUT","message":"no such image","outcome":"not_applied","context":{}}}`)
-	failed := f.awaitJob(f.imageJob("true", "registry/none:1", nil), "failed")
+	ref := f.imageJob("true", "registry/none:1", nil)
+	failed := f.awaitJob(ref, "failed")
+	_, err := f.service.Call("logs.read", map[string]any{"ref": ref})
+	if err == nil || !strings.Contains(err.Error(), "has not run") {
+		t.Fatalf("output of a job that never ran = %v", err)
+	}
 	if stringField(mapValue(mapValue(failed["native_diagnostic"])["error"])["message"]) != "no such image" {
 		t.Fatalf("failed = %#v", failed)
 	}

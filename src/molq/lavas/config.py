@@ -52,12 +52,15 @@ class HarborSettings:
             are anonymous; TLS follows ``insecure_skip_verify``/``ca_file``.
         mirror_project: Harbor project of willmat's verified mirrors; needed
             only with ``image_build.mirrors``.
+        pin_sha256: Hex SHA-256 of Harbor's DER leaf certificate, checked
+            instead of a chain (``pin_sha256`` of the cluster is the API's).
     """
 
     host: str = DEFAULT_HARBOR
     aliases: tuple[str, ...] = DEFAULT_HARBOR_ALIASES
     api: str | None = None
     mirror_project: str | None = None
+    pin_sha256: str | None = None
 
     @property
     def base_url(self) -> str:
@@ -180,17 +183,12 @@ class LavasConfig:
         key_env = text("api_key_env") or ""
         if not _ENV_NAME.match(key_env):
             raise invalid("api_key_env must name an environment variable")
-        pin = text("pin_sha256", required=False)
-        if pin is not None:
-            pin = pin.replace(":", "").lower()
-            if not _PIN.match(pin):
-                raise invalid("pin_sha256 must be 64 hex digits", field="pin_sha256")
-        if parts.scheme == "http" and (pin or raw.get("ca_file")):
-            raise invalid("ca_file and pin_sha256 apply only to https:// URLs")
+        pin = _pin(raw.get("pin_sha256"))
+        harbor = _harbor(raw.get("harbor", {}))
         skip = raw.get("insecure_skip_verify", False)
         if not isinstance(skip, bool):
             raise invalid("insecure_skip_verify must be true or false")
-        if skip and (pin or raw.get("ca_file")):
+        if skip and (pin or harbor.pin_sha256 or raw.get("ca_file")):
             raise invalid("insecure_skip_verify excludes ca_file and pin_sha256")
         excluded = tuple(_strings(raw, "exclude_mount_paths"))
         if any(not _clean_path(path) for path in excluded):
@@ -204,6 +202,12 @@ class LavasConfig:
         preemption = (text("preemption_class", required=False) or "normal").upper()
         if preemption not in {"NORMAL", "PROTECTED", "CRITICAL"}:
             raise invalid("preemption_class must be normal, protected or critical")
+        # Harbor is https unless told otherwise, even where the API is not.
+        plain = harbor.base_url.startswith("http://")
+        if parts.scheme == "http" and (pin or (plain and raw.get("ca_file"))):
+            raise invalid("ca_file and pin_sha256 apply only to https:// URLs")
+        if plain and harbor.pin_sha256:
+            raise invalid("harbor.pin_sha256 applies only to an https:// URL")
         group = text("resource_group") or ""
         return cls(
             api_key_env=key_env,
@@ -222,9 +226,18 @@ class LavasConfig:
             pin_sha256=pin,
             insecure_skip_verify=skip,
             timeout_seconds=float(timeout),
-            harbor=_harbor(raw.get("harbor", {})),
+            harbor=harbor,
             image_build=_image_build(raw.get("image_build"), group),
         )
+
+
+def _pin(value: Any) -> str | None:
+    if value is None:
+        return None
+    pin = value.replace(":", "").lower() if isinstance(value, str) else ""
+    if not _PIN.match(pin):
+        raise invalid("pin_sha256 must be 64 hex digits", field="pin_sha256")
+    return pin
 
 
 def _harbor(raw: Any) -> HarborSettings:
@@ -252,7 +265,11 @@ def _harbor(raw: Any) -> HarborSettings:
     ):
         raise invalid("harbor.mirror_project must be a Harbor project name")
     return HarborSettings(
-        host=host, aliases=tuple(aliases), api=api, mirror_project=project
+        host=host,
+        aliases=tuple(aliases),
+        api=api,
+        mirror_project=project,
+        pin_sha256=_pin(raw.get("pin_sha256")),
     )
 
 

@@ -69,7 +69,7 @@ class MissingCredential(Exception):
     """The configured API key variable is not set in this process."""
 
 
-def tls_context(config: LavasConfig) -> ssl.SSLContext:
+def tls_context(config: LavasConfig, pin: str | None) -> ssl.SSLContext:
     """Build the TLS context for an ``https://`` ``config``."""
     if config.insecure_skip_verify:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -77,7 +77,7 @@ def tls_context(config: LavasConfig) -> ssl.SSLContext:
         context.verify_mode = ssl.CERT_NONE
     elif config.ca_file:
         context = ssl.create_default_context(cafile=config.ca_file)
-    elif config.pin_sha256:
+    elif pin:
         # Chain and hostname are replaced by the exact leaf pin, checked in
         # PinnedConnection.connect before anything is sent.
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -121,7 +121,7 @@ class LavasHTTP:
         self.config = config
         parts = urlsplit(config.api)
         self.secure = parts.scheme == "https"
-        self.context = tls_context(config) if self.secure else None
+        self.context = tls_context(config, config.pin_sha256) if self.secure else None
         self.host = parts.hostname or ""
         self.port = parts.port
         self.base = parts.path.rstrip("/")

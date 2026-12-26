@@ -174,5 +174,7 @@ Read the definition and its `revision`, then pass a complete replacement to
 `--definition` and `--revision`.
 
 Rename preserves the cluster ID. Changing its scheduler or transport requires a
-new cluster, except for the path of a [program](programs.md). Removing a definition leaves native jobs running; keep the definition if
-you need to query those jobs later.
+new cluster, except for the path of a [program](programs.md). A cluster whose
+machine is not closed cannot be changed, only its `lifecycle` while that fails.
+Removing a definition leaves native jobs running; keep the definition if you
+need to query those jobs later.

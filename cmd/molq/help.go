@@ -133,7 +133,8 @@ var commandHelp = map[string]string{
   --state may be repeated. On a terminal, list prints a table; --json prints
   the JSON object. In argv mode, optional scheduling flags are --name,
   --comment, --partition and --account. Resource flags are --nodes, --tasks,
-  --cpus-per-task, --memory-bytes and --time-limit-seconds. --gpu-watchdog
+  --cpus-per-task, --memory-bytes and --time-limit-seconds. --image REFERENCE
+  gives the job a machine of its own with that image. --gpu-watchdog
   JSON samples GPU utilization beside the command ({} takes the defaults;
   fields: interval_seconds, grace_seconds, idle_below_percent, idle_seconds,
   action record|terminate; terminate needs a gpu accelerator, Slurm needs

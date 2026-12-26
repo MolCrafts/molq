@@ -11,7 +11,10 @@ import pytest
 from fake_lavas import SECRET
 
 from molq.errors import MolqError
+from molq.lavas.config import LavasConfig
 from molq.lavas.devbox import Devbox
+from molq.lavas.harbor import Harbor, parse
+from molq.lavas.http import NotSent
 from molq.protocol.types import Capacity
 
 ID = "0123456789abcdef0123456789abcdef"
@@ -203,3 +206,32 @@ def test_an_image_lavas_cannot_be_sure_of_opens_nothing(box, image):
         Devbox(box.config).open(ID, CAPACITY, image)
     assert caught.value.kind == "INVALID_INPUT"
     assert box.devboxes == {}
+
+
+def test_harbor_has_a_pin_of_its_own(lavas):
+    if not lavas.config["api"].startswith("https"):
+        pytest.skip("needs a certificate")
+    config = {k: v for k, v in lavas.config.items() if k != "ca_file"}
+
+    def ask(pin):
+        harbor = {**config["harbor"], "pin_sha256": pin}
+        parsed = LavasConfig.parse({**config, "api": "http://x", "harbor": harbor})
+        return Harbor(parsed).digest(parse("harbor.will/me/none:1"))
+
+    assert ask(lavas.pin) is None  # An answer: there is no such image.
+    with pytest.raises(NotSent, match="pin mismatch"):
+        ask("a" * 64)
+
+
+def test_settings_for_tls_need_a_server_with_tls(lavas):
+    base = {k: v for k, v in lavas.config.items() if k != "ca_file"}
+    base["api"] = "http://api.site"
+    LavasConfig.parse({**base, "ca_file": "/ca.pem", "harbor": {}})
+    plain = {"api": "http://harbor.site"}
+    for wrong in (
+        {"pin_sha256": "a" * 64, "harbor": {}},
+        {"ca_file": "/ca.pem", "harbor": plain},
+        {"harbor": {**plain, "pin_sha256": "a" * 64}},
+    ):
+        with pytest.raises(MolqError, match="https"):
+            LavasConfig.parse({**base, **wrong})
