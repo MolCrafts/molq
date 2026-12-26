@@ -320,12 +320,17 @@ func TestQueueOrder(t *testing.T) {
 		item.Record = []byte(`{"spec":{"scheduling":{"dependencies":[{"ref":{"native_id":"` + id + `"}}]}}}`)
 		return item
 	}
+	urgent := func(item registry.Job) registry.Job {
+		item.Record = []byte(`{"spec":{"scheduling":{"priority":10}}}`)
+		return item
+	}
 	budget := budgets{gpus: 1, cpus: 8}
 	for name, item := range map[string]struct {
 		rows []registry.Job
 		want string
 	}{
 		"in order":                        {[]registry.Job{row("molq-a", "waiting", 1, 1), row("molq-b", "waiting", 1, 1)}, "molq-a"},
+		"a higher priority goes first":    {[]registry.Job{row("molq-a", "waiting", 1, 1), urgent(row("molq-b", "waiting", 1, 1))}, "molq-b"},
 		"CPU job passes a GPU wait":       {[]registry.Job{row("x", "active", 1, 1), row("molq-a", "waiting", 1, 1), row("molq-b", "waiting", 0, 2)}, "molq-b"},
 		"no overtaking on the short one":  {[]registry.Job{row("x", "active", 0, 6), row("molq-a", "waiting", 0, 4), row("molq-b", "waiting", 0, 1)}, ""},
 		"a dependency goes first":         {[]registry.Job{row("x", "active", 1, 1), row("molq-a", "waiting", 1, 1), after(row("molq-b", "waiting", 0, 1), "molq-a")}, ""},

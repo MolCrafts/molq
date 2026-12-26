@@ -1,8 +1,10 @@
 package serve
 
 import (
+	"cmp"
 	"encoding/json"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -70,7 +72,7 @@ func demandOf(spec map[string]any) demand {
 	return need
 }
 
-// nextTurn decides what happens next, in submission order: a waiting submission
+// nextTurn decides what happens next, by scheduling.priority and then in submission order: a waiting submission
 // starts, a machine opens for one, or a machine closes that nobody uses. A
 // submission that lacks room keeps later ones from taking the resource it waits
 // for, and nothing else: a CPU-only job may pass one waiting for a GPU. An open
@@ -107,7 +109,7 @@ func nextTurn(rows []registry.Job, machines []registry.Machine, budget budgets, 
 		open[row.ID] = row.State == registry.Starting
 	}
 	var short struct{ gpus, cpus bool }
-	for _, row := range rows {
+	for _, row := range byPriority(rows) {
 		if row.State != registry.Waiting || dependsOnOpen(row, open) {
 			continue
 		}
@@ -160,6 +162,22 @@ func nextTurn(rows []registry.Job, machines []registry.Machine, budget budgets, 
 		}
 	}
 	return registry.Turn{}
+}
+
+// byPriority puts the rows with the highest priority first and keeps the order of equals.
+func byPriority(rows []registry.Job) []registry.Job {
+	priority := make(map[string]int, len(rows))
+	for _, row := range rows {
+		if row.State != registry.Waiting {
+			continue
+		}
+		if record, err := readJobRecord(row); err == nil {
+			priority[row.ID], _ = protocol.Int(mapValue(record.Spec["scheduling"])["priority"])
+		}
+	}
+	rows = slices.Clone(rows)
+	slices.SortStableFunc(rows, func(a, b registry.Job) int { return cmp.Compare(priority[b.ID], priority[a.ID]) })
+	return rows
 }
 
 func dependsOnOpen(row registry.Job, open map[string]bool) bool {

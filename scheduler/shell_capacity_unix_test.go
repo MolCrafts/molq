@@ -52,9 +52,14 @@ func capacitySpec(name, command string, resources map[string]any) map[string]any
 
 func (f capacityFixture) submit(name, command string, resources map[string]any) Job {
 	f.Helper()
+	return f.submitSpec(capacitySpec(name, command, resources))
+}
+
+func (f capacityFixture) submitSpec(spec map[string]any) Job {
+	f.Helper()
 	var id [16]byte
 	_, _ = rand.Read(id[:])
-	job, err := f.shell.Submit(context.Background(), capacitySpec(name, command, resources), filepath.Join(f.project, ProjectJobs, hex.EncodeToString(id[:])))
+	job, err := f.shell.Submit(context.Background(), spec, filepath.Join(f.project, ProjectJobs, hex.EncodeToString(id[:])))
 	if err != nil {
 		f.Fatal(err)
 	}
@@ -135,6 +140,23 @@ func TestCapacityQueuesInOrderAndGivesEachJobItsOwnCPU(t *testing.T) {
 	if left, _ := filepath.Glob(filepath.Join(f.shell.state, "[wrp].*")); len(left) != 0 {
 		t.Fatalf("tickets left: %v", left)
 	}
+}
+
+func TestCapacityServesTheHighestPriorityFirst(t *testing.T) {
+	f := newCapacity(t, 1)
+	f.shell.cluster["capacity"].(map[string]any)["bind"] = false
+	first := f.submit("first", "sleep 60", nil)
+	f.await(first, "running")
+	plain := f.submit("plain", "sleep 60", nil)
+	f.await(plain, "queued")
+	spec := capacitySpec("urgent", "true", nil)
+	spec["scheduling"].(map[string]any)["priority"] = 1000
+	urgent := f.submitSpec(spec)
+	f.await(urgent, "queued")
+	pid, _ := strconv.Atoi(strings.Split(first.Incarnation, ":")[0])
+	_ = syscall.Kill(-pid, syscall.SIGTERM)
+	f.await(urgent, "succeeded")
+	f.await(plain, "running")
 }
 
 func TestCapacityWithoutBindingCountsCPUsAndLeavesTheMachineOpen(t *testing.T) {
@@ -260,7 +282,7 @@ func TestCapacityRejectsWhatOneMachineCannotRepresent(t *testing.T) {
 		resources, scheduling map[string]any
 		accepted              bool
 	}{
-		"fits":        {map[string]any{"nodes": 1, "tasks": 2, "cpus_per_task": 4, "memory_bytes": "1000", "time_limit_seconds": 5}, map[string]any{"name": "x"}, true},
+		"fits":        {map[string]any{"nodes": 1, "tasks": 2, "cpus_per_task": 4, "memory_bytes": "1000", "time_limit_seconds": 5}, map[string]any{"name": "x", "priority": 5}, true},
 		"cpus":        {map[string]any{"tasks": 3, "cpus_per_task": 4}, nil, false},
 		"memory":      {map[string]any{"memory_bytes": "1001"}, nil, false},
 		"nodes":       {map[string]any{"nodes": 2}, nil, false},

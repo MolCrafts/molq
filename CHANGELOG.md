@@ -4,7 +4,7 @@
 
 Budgets. The settings `gpu_budget` and `cpu_budget` limit the GPUs and CPUs of
 all unfinished jobs together, over every cluster. Jobs without room wait as
-`queued` and start in order when earlier ones end; with `gpu_budget` 1, GPU
+`queued` and start by `scheduling.priority`, then in order, when earlier ones end; with `gpu_budget` 1, GPU
 jobs run one after another. The service asks about counted jobs by itself.
 
 Machines that molq opens and closes. A Shell cluster can have a `lifecycle`

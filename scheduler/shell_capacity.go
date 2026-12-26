@@ -20,7 +20,8 @@ import (
 //	g.<n>  the GPUs of a running job that asked for some, as indices
 //	p.<n>  the pipe a waiting job sleeps on
 //
-// Tickets are served in order. A job that starts or ends wakes the first one
+// <n> starts with the priority, highest first, then counts up, so tickets are
+// served in the order of their names. A job that starts or ends wakes the first one
 // waiting; the two-second timeout only covers jobs that were killed. A ticket
 // whose process is gone counts for nothing. A job gets CPUs of its own
 // (taskset), on one NUMA node when one has enough, so nproc tells a build tool
@@ -75,7 +76,7 @@ molq_wake() {
   done 2>/dev/null
 }
 molq_allocate() {
-  local want=$1 memory=$2 limit=$3 memory_limit=$4 state=$5 bind=$6 want_gpus=$7 gpu_limit=$8 submitted name ticks number allowed
+  local want=$1 memory=$2 limit=$3 memory_limit=$4 state=$5 bind=$6 want_gpus=$7 gpu_limit=$8 rank=$9 submitted name ticks number allowed
   local other pid start cpus bytes used used_count used_memory list first used_gpus gpus index
   local -a running part
   command -v flock >/dev/null && command -v taskset >/dev/null && [ -r /proc/self/stat ] ||
@@ -90,7 +91,7 @@ molq_allocate() {
     number=0
     [ ! -f "$state/next" ] || read -r number < "$state/next"
     printf '%s\n' "$((number + 1))" > "$state/next"
-    printf -v number '%012d' "$number"
+    printf -v number '%07d%012d' "$rank" "$number"
     mkfifo -- "$state/p.$number"
     molq_ticket=$state/w.$number
     printf '%s %s %s %s %s\n' "$$" "$ticks" "$want" "$memory" "$PWD" > "$molq_ticket"
@@ -165,6 +166,9 @@ molq_limit() {
   done
 }
 `
+
+// maxPriority is the contract's largest scheduling.priority.
+const maxPriority = 1000000
 
 // capacity returns the CPUs and memory a Shell target shares, or false.
 func (s *Shell) capacity() (cpus int, memory *big.Int, ok bool) {
@@ -242,7 +246,7 @@ func (s *Shell) validateCapacity(spec map[string]any) error {
 		}
 	}
 	for key, value := range mapAny(spec["scheduling"]) {
-		if key != "name" && nonempty(value) {
+		if key != "name" && key != "priority" && nonempty(value) {
 			return unsupported("A Shell capacity has no scheduling " + key)
 		}
 	}
@@ -279,7 +283,8 @@ func (s *Shell) allocationLines(spec map[string]any) string {
 	if mapAny(s.cluster["capacity"])["bind"] == false {
 		bind = "0"
 	}
-	lines := []string{"molq_allocate " + strings.Join([]string{strconv.Itoa(cpus), memory.String(), strconv.Itoa(limit), memoryLimit.String(), `"` + s.state + `"`, bind, strconv.Itoa(gpus), strconv.Itoa(s.gpuCapacity())}, " ")}
+	priority, _ := protocol.Int(mapAny(spec["scheduling"])["priority"])
+	lines := []string{"molq_allocate " + strings.Join([]string{strconv.Itoa(cpus), memory.String(), strconv.Itoa(limit), memoryLimit.String(), `"` + s.state + `"`, bind, strconv.Itoa(gpus), strconv.Itoa(s.gpuCapacity()), strconv.Itoa(maxPriority - priority)}, " ")}
 	if seconds > 0 {
 		lines = append(lines, "molq_limit "+strconv.Itoa(seconds)+" & molq_limit_pid=$!; disown")
 	}
