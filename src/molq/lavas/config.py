@@ -207,6 +207,12 @@ class LavasConfig:
     harbor: HarborSettings = field(default_factory=HarborSettings)
     image_build: BuildSettings | None = None
     built_images: str | None = None
+    image: str | None = None
+    machine_type: tuple[str, ...] = ()
+    storage_types: tuple[str, ...] = ("all-flash",)
+    identity_file: str | None = None
+    priority: int = 5
+    preemption_class: str = "NORMAL"
 
     def root_of(self, path: str) -> str | None:
         """The longest shared root that ``path`` is equal to or below."""
@@ -272,13 +278,15 @@ class LavasConfig:
                 raise invalid(f"{key} must be true or false", field=key)
         if flags["insecure_skip_verify"] and (pin or raw.get("ca_file")):
             raise invalid("insecure_skip_verify excludes ca_file and pin_sha256")
-        roots = tuple(r.rstrip("/") for r in _strings(raw, "shared_roots", True))
+        roots = tuple(r.rstrip("/") for r in _strings(raw, "shared_roots", default=[]))
         if any(not _clean_path(r) or r == "" for r in roots):
             raise invalid("shared_roots must be clean absolute paths")
         excluded = tuple(
             p.rstrip("/")
             for p in _strings(
-                raw, "exclude_mount_paths", default=list(DEFAULT_EXCLUDE_MOUNT_PATHS)
+                raw,
+                "exclude_mount_paths",
+                default=list(DEFAULT_EXCLUDE_MOUNT_PATHS) if roots else [],
             )
         )
         if any(not _clean_path(p) for p in excluded):
@@ -340,6 +348,14 @@ class LavasConfig:
                 raw.get("image_build"), text("resource_group") or ""
             ),
             built_images=built,
+            image=text("image", required=False),
+            machine_type=tuple(_strings(raw, "machine_type", default=[])),
+            storage_types=tuple(_strings(raw, "storage_types", default=["all-flash"])),
+            identity_file=text("identity_file", required=False),
+            priority=integer("priority", 5, 1, 10),
+            preemption_class=(
+                text("preemption_class", required=False) or "normal"
+            ).upper(),
         )
 
 
