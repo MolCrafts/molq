@@ -44,9 +44,7 @@ func inEachShell(t *testing.T, test func(t *testing.T, bin string)) {
 
 func tool(t *testing.T, bin, name, body string) {
 	t.Helper()
-	file := filepath.Join(bin, name)
-	_ = os.Remove(file) // It can be a link to busybox itself.
-	if err := os.WriteFile(file, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+	if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -78,7 +76,7 @@ func shellJob(t *testing.T, shell *Shell, project string) Job {
 }
 
 func TestShellJobIsKnownInEveryTimeZoneAndOnItsOwnMachineOnly(t *testing.T) {
-	inEachShell(t, func(t *testing.T, bin string) {
+	inEachShell(t, func(t *testing.T, _ string) {
 		t.Setenv("TZ", "UTC")
 		shell, project, job, pid := startShellJob(t, "sleep 60")
 		t.Setenv("TZ", "Asia/Tokyo")
@@ -86,8 +84,8 @@ func TestShellJobIsKnownInEveryTimeZoneAndOnItsOwnMachineOnly(t *testing.T) {
 		if now := shellJob(t, shell, project); now.State != "running" || now.Incarnation != job.Incarnation {
 			t.Fatalf("in another time zone: %+v", now)
 		}
-		// Another login node: its own name, no ID of a start in common, and another
-		// process, or none, under the number of the job.
+		// As another login node sees it: the job has the name of a machine that is
+		// not this one, and its number belongs to another process here, or to none.
 		launch := filepath.Join(project, ProjectJobs, processRun, "launch")
 		receipt, err := os.ReadFile(launch)
 		if err != nil {
@@ -95,22 +93,23 @@ func TestShellJobIsKnownInEveryTimeZoneAndOnItsOwnMachineOnly(t *testing.T) {
 		}
 		lines := strings.Split(string(receipt), "\n")
 		lines[1] = "ticks-1"
+		if _, start, ok := strings.Cut(lines[2], "#"); ok {
+			lines[2] = "login2#not-" + start
+		} else {
+			lines[2] = "login2"
+		}
 		if err := os.WriteFile(launch, []byte(strings.Join(lines, "\n")), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		tool(t, bin, "uname", "echo login2")
-		tool(t, bin, "sysctl", "exit 1")
 		now := shellJob(t, shell, project)
-		if now.State != "unknown" || now.RawState != OtherHost || now.NativeDiagnostic["host"] == "" {
+		if now.State != "unknown" || now.RawState != OtherHost || now.NativeDiagnostic["host"] != "login2" {
 			t.Fatalf("from another machine: %+v", now)
 		}
 		_, err = shell.Cancel(t.Context(), now)
 		failure, _ := err.(*protocol.Error)
-		if failure == nil || failure.Kind != "CANCEL_REJECTED" || !strings.Contains(failure.Message, stringField(now.NativeDiagnostic["host"])) {
+		if failure == nil || failure.Kind != "CANCEL_REJECTED" || !strings.Contains(failure.Message, "login2") {
 			t.Fatalf("cancel from another machine: %#v", err)
 		}
-		_ = os.Remove(filepath.Join(bin, "uname"))
-		_ = os.Remove(filepath.Join(bin, "sysctl"))
 		if err := os.WriteFile(launch, receipt, 0o600); err != nil {
 			t.Fatal(err)
 		}
