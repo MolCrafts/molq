@@ -282,6 +282,22 @@ func TestALostMachineEndsItsJobs(t *testing.T) {
 	f.until("closed", func() bool { return f.state("box") == "closed" })
 }
 
+func TestForceClosesAMachineThatNoLongerAnswers(t *testing.T) {
+	f := newMachineFixture(t, `{}`, "box")
+	job := f.job("box", "sleep 60")
+	f.awaitJob(job, "running")
+	f.write("unreachable", "") // The lifecycle still calls it open.
+	f.refuses("CONFLICT", "clusters.close", map[string]any{"cluster": "box"})
+	f.until("closing", func() bool {
+		_, err := f.service.Call("clusters.close", map[string]any{"cluster": "box", "force": true})
+		return err == nil
+	})
+	if lost := f.awaitJob(job, "failed"); lost["failure_reason"] != "node_failure" {
+		t.Fatalf("lost = %#v", lost)
+	}
+	f.until("closed", func() bool { return f.state("box") == "closed" })
+}
+
 func TestCancelledJobClosesTheMachineThatOpensForIt(t *testing.T) {
 	f := newMachineFixture(t, `{}`, "box")
 	f.write("box.d/answer.status", `{"result":{"state":"opening"}}`)

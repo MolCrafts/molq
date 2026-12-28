@@ -8,6 +8,7 @@ from pathlib import PurePosixPath
 
 from molq.artifact_manifest import ArtifactManifest, ManifestDelivery
 from molq.client.path import Path
+from molq.protocol.types import FilesTransferResult
 
 
 @dataclass(frozen=True)
@@ -67,7 +68,7 @@ class Workspace:
         *options: str,
         timeout: int = 90,
         directory: bool | None = None,
-    ) -> dict:
+    ) -> FilesTransferResult:
         """Copy a source to an explicit existing-parent path in this workspace.
 
         Args:
@@ -81,18 +82,12 @@ class Workspace:
             The Runtime transfer result.
 
         Raises:
-            ValueError: The paths are bound to different clients.
+            MolqError: Both are on clusters of different registries.
         """
         target = self.path(relative)
-        if (
-            source._molq is not None
-            and target._molq is not None
-            and source._molq is not target._molq
-        ):
-            raise ValueError("Bind upload paths to the same Molq client")
-        return Path(source, molq=target._molq).transfer(
-            target, *options, timeout=timeout, directory=directory
-        )
+        if source._molq is None:
+            source = Path(source, molq=target._molq)
+        return source.transfer(target, *options, timeout=timeout, directory=directory)
 
     def download(
         self,

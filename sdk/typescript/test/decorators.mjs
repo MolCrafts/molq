@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
-import {submit, JobSpec, Job, Molq, MolqError, bindDestination} from '@molcrafts/molq';
+import {submit, Cluster, JobSpec, Job, Molq, MolqError, bindDestination} from '@molcrafts/molq';
 // The real home has the configuration and the service of this machine.
 process.env.HOME = mkdtempSync(join(tmpdir(), 'molq-home-'));
 after(() => rmSync(process.env.HOME, {recursive: true, force: true}));
@@ -125,7 +125,68 @@ test('transfer copies through files.transfer from the source cluster', async () 
       options: ['-a', '--exclude=build/'],
     },
   });
+  await local.transfer('/src/', mq.cluster('hpc'), '/dst/', {timeoutSeconds: 600}, '-a');
+  assert.equal(calls.at(-1).params.timeout_seconds, 600);
+  assert.deepEqual(calls.at(-1).params.options, ['-a']);
   await assert.rejects(local.transfer('/src/', {name:'hpc'}, '/dst/'), error => error.kind === 'INVALID_INPUT');
+});
+
+test('a callable destination is a destination of transfer', async () => {
+  const calls = [];
+  const mq = new Molq({call: async (method, params) => { calls.push({method, params}); return {registry_id: 'registry', outcome: 'applied'}; }, close: async () => {}});
+  const hpc = await bindDestination(mq, 'hpc');
+  assert.ok(hpc instanceof Cluster);
+  await mq.cluster('local').transfer('/a', hpc, '/b');
+  await hpc.transfer('/b', hpc, '/c');
+  assert.deepEqual(calls.at(-1).params.destination, {cluster: 'hpc', path: '/c'});
+});
+
+test('a transfer between registries is refused', async () => {
+  const client = id => new Molq({call: async method => method === 'molq.hello' ? {registry_id: id} : {outcome: 'applied'}, close: async () => {}});
+  await client('one').cluster('a').transfer('/x', client('one').cluster('b'), '/y');
+  await assert.rejects(client('one').cluster('a').transfer('/x', client('two').cluster('b'), '/y'), error => error.kind === 'REGISTRY_MISMATCH');
+});
+
+test('a command line is no argument list', () => {
+  assert.throws(() => JobSpec.argv('echo hi'), error => error.kind === 'INVALID_INPUT');
+});
+
+test('an undefined field makes no difference to a binding', async () => {
+  const mq = new Molq({call: async () => ({registry_id: 'r', scheduler: 'slurm', defaults: {cwd: '/w'}}), close: async () => {}});
+  await bindDestination(mq, 'hpc', 'slurm', {defaults: {cwd: '/w', env: undefined}, launcher: undefined});
+});
+
+test('observe and list pass paging and changes only', async () => {
+  const calls = [];
+  const mq = new Molq({call: async (method, params) => { calls.push(params); return {registry_id: 'r'}; }, close: async () => {}});
+  await mq.cluster('hpc').observe('c', undefined, {changesOnly: true});
+  await mq.jobs([]).observe(undefined, {changesOnly: true});
+  await mq.cluster('hpc').list({limit: 2, after: 'x'});
+  assert.deepEqual(calls.slice(1), [{cluster: 'hpc', cursor: 'c', changes_only: true}, {refs: [], changes_only: true}, {cluster: 'hpc', limit: 2, after: 'x'}]);
+});
+
+test('a destination takes every field of a cluster definition', async () => {
+  const calls = [];
+  const mq = new Molq({
+    call: async (method, params) => {
+      calls.push({method, params});
+      if (method === 'molq.hello') return {registry_id: 'registry'};
+      if (method === 'clusters.get') throw new MolqError({kind: 'CLUSTER_NOT_FOUND', message: '', outcome: 'not_applied', context: {}});
+      return {id: 'id', name: 'box'};
+    },
+    close: async () => {},
+  });
+  const fields = {capacity: {cpus: 1}, lifecycle: {command: ['machines']}, image: {command: ['images']}};
+  await bindDestination(mq, 'box', 'shell', fields);
+  assert.deepEqual(calls.at(-1), {method: 'clusters.register', params: {name: 'box', scheduler: 'shell', ...fields}});
+});
+
+test('closeMachine sends force only on request', async () => {
+  const calls = [];
+  const mq = new Molq({call: async (method, params) => { calls.push(params); return {registry_id: 'registry'}; }, close: async () => {}});
+  await mq.cluster('box').closeMachine();
+  await mq.cluster('box').closeMachine({force: true});
+  assert.deepEqual(calls.slice(1), [{cluster: 'box'}, {cluster: 'box', force: true}]);
 });
 
 test('concurrent business requests share a single handshake',async()=>{

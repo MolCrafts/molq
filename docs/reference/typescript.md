@@ -57,7 +57,7 @@ Choose your site's alias, root and account. Register once, then use
 
 ## Connection settings
 
-Choose a separate registry or configuration file for Node:
+Choose a separate registry or an existing configuration file for Node:
 
 ```typescript
 const local = await submit("dev", "local", {
@@ -66,6 +66,11 @@ const local = await submit("dev", "local", {
   config: "./config.json",
 });
 ```
+
+`command` replaces the command line of the service. Without it, Node starts
+`client.executable` of the [configuration](../configuration.md#shared-service) in use,
+or `molq` on your PATH. The service answers one request at a time; the time limit of a
+request starts when it is sent, so waiting behind others does not count.
 
 For a shared service or a browser application, pass its connection settings:
 
@@ -103,10 +108,19 @@ execution plan, supply a full `JobSpec` object. Request fields use snake_case.
 
 | Object | Operations |
 |---|---|
-| Destination | Decorate a function; `submit`, `validate`, `preview` (each takes `presets`), `list`, `history`, `queueWait`, `observe`, `definition`, `update`, `remove`, `close`; `projects.list`, `set`, `remove` |
+| Destination | Decorate a function; `submit`, `validate`, `preview` (each takes `presets`), `list`, `history`, `queueWait`, `observe`, `definition`, `update`, `remove`, `transfer`, `closeMachine`, `close`; `projects.list`, `set`, `remove` |
 | `Job` | `status`, `wait`, `logs`, `cancel`, `requeue` |
 | `JobCollection` | `status`, `observe`, `wait`, `cancel` |
 | `Molq` | Registry, `presets.list`, `get`, `set`, `remove`, saved references, batches, direct RPC and connection lifetime |
+
+`list` returns the jobs of the machines that answered; `coverage.errors` names the
+others. `list({limit: 200})` returns one page, and `after` takes its `next_after`.
+`observe(cursor, projectRoot, {changesOnly: true})` leaves out the snapshots;
+`JobCollection.observe` has the same option after the cursor. `closeMachine({force: true})` closes the
+[machine](../schedulers.md#open-and-close-the-machine) of a destination even when it
+has unfinished jobs or does not answer. `transfer(source, destination, path,
+{timeoutSeconds: 600}, "-a")` limits a copy to 1–3600 seconds, 90 by default. Both
+destinations must belong to one registry.
 
 All durations, including wait, RPC timeout and status `maxAge`, are **seconds**. Save
 `job.ref` to return later. Array submissions return a `JobCollection` with

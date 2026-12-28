@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -26,7 +27,10 @@ type Slurm struct{ core }
 
 // NewSlurm binds one Slurm destination.
 func NewSlurm(target transport.Transport, cluster map[string]any) *Slurm {
-	return &Slurm{core{transport: target, cluster: cluster}}
+	return &Slurm{core{transport: target, cluster: cluster, unclear: []string{
+		"timed out on send/recv", "Zero Bytes were transmitted or received", "Message send failure", "Message receive failure",
+		"(send failure)", "(receive failure)",
+	}}}
 }
 
 func (s *Slurm) launch(unit map[string]any, payload string) (string, error) {
@@ -107,34 +111,8 @@ func (s *Slurm) Validate(spec map[string]any) error {
 			}
 		}
 	}
-	tasks, hasTasks := protocol.Int(resources["tasks"])
-	if !hasTasks {
-		tasks = 1
-	}
-	if len(units) > 1 && !hasTasks {
-		return protocol.Fail("RESOURCE_REQUEST_INVALID", "Multi-unit batch execution requires an explicit task budget", nil)
-	}
-	cpus, hasCPUs := protocol.Int(resources["cpus_per_task"])
-	if !hasCPUs {
-		cpus = 1
-	}
-	for _, item := range units {
-		launch := mapAny(mapAny(item)["launch"])
-		ranks, ok := protocol.Int(launch["ranks"])
-		if !ok {
-			ranks = 1
-		}
-		threads, ok := protocol.Int(launch["threads"])
-		if !ok {
-			threads = 1
-		}
-		placement := mapAny(mapAny(item)["placement"])
-		if placed, ok := protocol.Int(placement["cpus_per_task"]); ok && placed > cpus {
-			return protocol.Fail("EXECUTION_RESOURCE_CONFLICT", "Placement exceeds CPUs per allocation task", nil)
-		}
-		if ranks > tasks || threads > cpus {
-			return protocol.Fail("EXECUTION_RESOURCE_CONFLICT", "MPI launch exceeds the allocation layout", nil)
-		}
+	if err := layout(spec); err != nil {
+		return err
 	}
 	accelerators, _ := resources["accelerators"].([]any)
 	if len(accelerators) > 1 {
@@ -217,7 +195,8 @@ func (s *Slurm) render(spec map[string]any, directives []string) (string, error)
 			directives = append(directives, "--"+pair.flag+"="+value)
 		}
 	}
-	if priority, ok := protocol.Int(scheduling["priority"]); ok {
+	// Priority 0 means no preference to molq. To Slurm it means: hold the job.
+	if priority, _ := protocol.Int(scheduling["priority"]); priority > 0 {
 		directives = append(directives, "--priority="+strconv.Itoa(priority))
 	}
 	if scheduling["exclusive"] == true {
@@ -276,8 +255,7 @@ func (s *Slurm) Submit(ctx context.Context, spec map[string]any, directory strin
 	if err := s.prepareRun(ctx, directory, indices); err != nil {
 		return Job{}, err
 	}
-	// CLI options take precedence over inherited SBATCH_* settings.
-	argv := append([]string{"sbatch", "--parsable"}, slurmLocationOptions(directory, len(indices) != 0)...)
+	options := slurmLocationOptions(directory, len(indices) != 0)
 	name := stringField(mapAny(spec["scheduling"])["name"])
 	if name == "" {
 		name = "job.sh"
@@ -286,14 +264,14 @@ func (s *Slurm) Submit(ctx context.Context, spec map[string]any, directory strin
 	if mapAny(spec["scheduling"])["requeue"] == true {
 		requeueFlag = "--requeue"
 	}
-	argv = append(argv, "--job-name="+name, requeueFlag)
+	options = append(options, "--job-name="+name, requeueFlag)
 	if len(indices) != 0 {
-		argv = append(argv, "--array="+arrayOption(spec, indices))
+		options = append(options, "--array="+arrayOption(spec, indices))
 	}
 	if comment, ok := mapAny(spec["scheduling"])["comment"].(string); ok {
-		argv = append(argv, "--comment", comment)
+		options = append(options, "--comment", comment)
 	}
-	text, err := s.nativeWithLabel(ctx, append([]string{"env", "-u", "SBATCH_ARRAY_INX"}, argv...), "sbatch", true, []byte(script), true)
+	text, err := s.submitScript(ctx, "sbatch", slurmEnvironment(spec)+`sbatch --parsable "$@" "$molq_script"`, script, options...)
 	if err != nil {
 		return Job{}, err
 	}
@@ -307,188 +285,20 @@ func (s *Slurm) Submit(ctx context.Context, spec map[string]any, directory strin
 	return s.accepted(ctx, s.QueryMany, identity)
 }
 
-func (s *Slurm) QueryMany(ctx context.Context, ids []string, _ string) (map[string]Job, error) {
-	if len(ids) == 0 {
-		return map[string]Job{}, nil
-	}
-	text, err := s.native(ctx, []string{"squeue", "--array", "--json", "--jobs", strings.Join(ids, ",")}, false, nil, false)
-	if err != nil {
-		item, ok := err.(*protocol.Error)
-		if !ok {
-			return nil, err
-		}
-		stderr, _ := item.Context["stderr"].(string)
-		code, _ := protocol.Int(item.Context["returncode"])
-		if code != 1 || !strings.Contains(stderr, "Invalid job id specified") {
-			return nil, err
-		}
-		return s.History(ctx, ids)
-	}
-	jobs, err := s.parse(text, "queue")
-	if err != nil {
-		return nil, err
-	}
-	var missing []string
-	for _, id := range ids {
-		if _, ok := jobs[id]; !ok {
-			missing = append(missing, id)
-		}
-	}
-	if len(missing) > 0 {
-		history, err := s.History(ctx, missing)
-		if err != nil {
-			return nil, err
-		}
-		for id, job := range history {
-			jobs[id] = job
-		}
-	}
-	out := map[string]Job{}
-	for _, id := range ids {
-		if job, ok := jobs[id]; ok {
-			out[id] = job
-		}
-	}
-	return out, nil
-}
-
-func (s *Slurm) List(ctx context.Context, _ string) ([]Job, error) {
-	text, err := s.native(ctx, []string{"squeue", "--me", "--array", "--json"}, false, nil, false)
-	if err != nil {
-		return nil, err
-	}
-	jobs, err := s.parse(text, "queue")
-	if err != nil {
-		return nil, err
-	}
-	out := make([]Job, 0, len(jobs))
-	for _, job := range jobs {
-		out = append(out, job)
-	}
-	return out, nil
-}
-
-func (s *Slurm) History(ctx context.Context, ids []string) (map[string]Job, error) {
-	if len(ids) == 0 {
-		return map[string]Job{}, nil
-	}
-	text, err := s.native(ctx, []string{"sacct", "--json", "--duplicates", "--jobs", strings.Join(ids, ",")}, false, nil, false)
-	if err != nil {
-		return nil, err
-	}
-	return s.parse(text, "accounting")
-}
-
-func (s *Slurm) HistoryRange(ctx context.Context, since, until time.Time) ([]Job, error) {
-	if until.Nanosecond() != 0 {
-		until = until.Truncate(time.Second).Add(time.Second)
-	}
-	argv := []string{"sacct", "--json", "--allocations", "--duplicates", "--starttime", since.UTC().Format("2006-01-02T15:04:05"), "--endtime", until.UTC().Format("2006-01-02T15:04:05")}
-	command := "exec env TZ=UTC " + joinStrings(argv) + ` --user="$(id -un)"`
-	text, err := s.native(ctx, []string{"sh", "-c", command}, false, nil, false)
-	if err != nil {
-		return nil, err
-	}
-	return parseSlurmJobs(text, "accounting")
-}
-
 func (s *Slurm) Cancel(ctx context.Context, job Job) (map[string]any, error) {
-	if Terminal(job.State) {
-		return map[string]any{"outcome": "already_terminal"}, nil
-	}
-	_, err := s.native(ctx, []string{"scancel", job.NativeID}, true, nil, false)
-	if err != nil {
-		if item, ok := err.(*protocol.Error); ok && item.Kind == "SUBMISSION_REJECTED" {
-			return nil, protocol.Fail("CANCEL_REJECTED", "Native cancellation rejected", item.Context)
-		}
-		return nil, err
-	}
-	return map[string]any{"outcome": "accepted"}, nil
+	return s.cancel(ctx, job, "scancel")
 }
 
 func (s *Slurm) Requeue(ctx context.Context, job Job) error {
-	if job.Source != "queue" || (job.RawState != "RUNNING" && job.RawState != "CONFIGURING" && job.RawState != "STOPPED" && job.RawState != "SUSPENDED") {
+	state, _, _ := strings.Cut(job.RawState, ",") // flags like CONFIGURING follow the state
+	if job.Source != "queue" || !slices.Contains([]string{"RUNNING", "CONFIGURING", "STOPPED", "SUSPENDED"}, state) {
 		return protocol.Fail("REQUEUE_REJECTED", "Requeue requires an incomplete Slurm job in the live queue", nil)
 	}
-	_, err := s.native(ctx, []string{"scontrol", "requeue", "Incomplete", job.NativeID}, true, nil, false)
+	_, err := s.nativeWithLabel(ctx, guarded("scontrol", "requeue", "Incomplete", job.NativeID), "scontrol", true, nil, false)
 	if failure, ok := err.(*protocol.Error); ok && failure.Kind == "SUBMISSION_REJECTED" {
 		return protocol.Fail("REQUEUE_REJECTED", "Native requeue rejected", failure.Context)
 	}
 	return err
-}
-
-func (s *Slurm) parse(text, source string) (map[string]Job, error) {
-	jobs, err := parseSlurmJobs(text, source)
-	if err != nil {
-		return nil, err
-	}
-	out := map[string]Job{}
-	for _, job := range jobs {
-		if previous, ok := out[job.NativeID]; ok && previous.Incarnation != job.Incarnation {
-			project := ""
-			if job.Workdir != nil {
-				project, _ = RunLocation(*job.Workdir)
-			}
-			if source == "accounting" && previous.Workdir != nil && job.Workdir != nil &&
-				*previous.Workdir == *job.Workdir && project != "" {
-				old, oldOK := protocol.Int(previous.NativeDiagnostic["restart_cnt"])
-				next, nextOK := protocol.Int(job.NativeDiagnostic["restart_cnt"])
-				if oldOK && nextOK {
-					if next > old && job.Incarnation > previous.Incarnation {
-						out[job.NativeID] = job
-						continue
-					}
-					if next < old && job.Incarnation < previous.Incarnation {
-						continue
-					}
-				}
-			}
-			return nil, protocol.Fail("JOB_IDENTITY_UNVERIFIABLE", "Multiple incarnations match native ID; use historical range query", nil)
-		}
-		out[job.NativeID] = job
-	}
-	return out, nil
-}
-
-func parseSlurmJobs(text, source string) ([]Job, error) {
-	var data struct {
-		Errors   any              `json:"errors"`
-		Warnings any              `json:"warnings"`
-		Jobs     []map[string]any `json:"jobs"`
-	}
-	if err := json.Unmarshal([]byte(text), &data); err != nil || data.Jobs == nil || nonempty(data.Errors) || slurmWarningsPartial(data.Warnings, source, len(data.Jobs)) {
-		return nil, protocol.Fail("SCHEDULER_UNAVAILABLE", "Invalid/partial Slurm JSON response", nil)
-	}
-	jobs := make([]Job, 0, len(data.Jobs))
-	for _, row := range data.Jobs {
-		rows, err := expandSlurmArrayRow(row, source)
-		if err != nil {
-			return nil, err
-		}
-		for _, member := range rows {
-			job, err := slurmJob(member, source)
-			if err != nil {
-				return nil, protocol.Fail("SCHEDULER_UNAVAILABLE", "Invalid/partial Slurm JSON response", nil)
-			}
-			jobs = append(jobs, job)
-		}
-	}
-	return jobs, nil
-}
-
-func slurmWarningsPartial(warnings any, source string, jobs int) bool {
-	if !nonempty(warnings) {
-		return false
-	}
-	// Slurm 25.05 squeue emits this warning for a successful empty queue.
-	// Restrict the exception to the observed complete response; other warnings
-	// can indicate partial results and must not turn missing jobs into absence.
-	items, ok := warnings.([]any)
-	if !ok || source != "queue" || jobs != 0 || len(items) != 1 {
-		return true
-	}
-	item, ok := items[0].(map[string]any)
-	return !ok || len(item) != 2 || item["description"] != "Zero jobs to dump" || item["source"] != ""
 }
 
 func slurmJob(row map[string]any, source string) (Job, error) {
@@ -575,8 +385,6 @@ func slurmJob(row map[string]any, source string) (Job, error) {
 	var commentPtr *string
 	if text, ok := comment.(string); ok {
 		commentPtr = &text
-	} else if comment != nil {
-		return Job{}, protocol.Fail("SCHEDULER_UNAVAILABLE", "Invalid/partial Slurm JSON response", nil)
 	}
 	return Job{
 		NativeID: identity, Incarnation: incarnation, State: state, Source: source, RawState: raw,

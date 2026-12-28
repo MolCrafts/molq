@@ -264,7 +264,7 @@ func TestCapacityCancelsAWaitingJobAndForgetsAKilledOne(t *testing.T) {
 func TestCapacityTimeLimit(t *testing.T) {
 	f := newCapacity(t, 1)
 	job := f.await(f.submit("slow", "sleep 60", map[string]any{"time_limit_seconds": 1}), "timed_out")
-	if job.FailureReason != "timed_out" || job.ExitCode == nil || *job.ExitCode != 143 {
+	if job.FailureReason != "timeout" || job.ExitCode == nil || *job.ExitCode != 143 {
 		t.Fatalf("timed out job = %+v", job)
 	}
 	quick := f.await(f.submit("quick", "exit 3", map[string]any{"time_limit_seconds": 600}), "failed")

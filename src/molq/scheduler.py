@@ -8,7 +8,9 @@ translates to the batch system and back.
 Example:
     >>> class MySystem(Scheduler):  # doctest: +SKIP
     ...     def submit(self, spec, directory, script):
-    ...         done = self.run(["mysubmit"], input=script)
+    ...         size = str(len(script.encode()))
+    ...         # SUBMIT compares the size first; see docs/programs.md.
+    ...         done = self.run(["sh", "-c", SUBMIT, "sh", size], input=script)
     ...         return {"native_id": done.stdout.strip(), "state": "queued"}
     >>> main(MySystem)  # doctest: +SKIP
 """
@@ -44,7 +46,9 @@ class Scheduler(ABC):
     succeeded, failed, cancelled, timed_out or unknown. Optional are
     ``raw_state``, ``exit_code``, ``failure_reason``, ``submitted_at``,
     ``started_at``, ``ended_at`` and, where the system gives an ID to a second
-    job later, ``incarnation``, which tells the two apart.
+    job later, ``incarnation``, which tells the two apart. ``failure_reason`` is
+    out_of_memory, node_failure, preempted, timeout, cancelled, boot_failure,
+    deadline or failed.
     """
 
     def __init__(self, config: Mapping[str, Any]) -> None:
@@ -53,7 +57,11 @@ class Scheduler(ABC):
     def run(
         self, argv: list[str], *, input: str | None = None
     ) -> CompletedProcess[str]:
-        """Run a command where the jobs run; molq brings it there."""
+        """Run a command where the jobs run; molq brings it there.
+
+        When the connection breaks off, the command reads the end of ``input``
+        early. One that must have all of it has to check the size.
+        """
         request: dict[str, Any] = {"argv": argv}
         if input is not None:
             request["input"] = input

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -43,10 +44,11 @@ func (s SSH) Command() ([]string, error) {
 	if name == "" {
 		name = fmt.Sprintf("%#v", s.Address)
 	}
-	socket := filepath.Join(dir, socketName(name))
+	key := destinationKey(name)
+	socket := filepath.Join(dir, key[:socketNameLength])
 	if at := s.Address; s.Alias == "" {
 		// The first host key of an opening is accepted and then held.
-		args = append(args, "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile="+socket+".hosts",
+		args = append(args, "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile="+filepath.Join(dir, key+".hosts"),
 			"-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15")
 		if at.Port != 0 {
 			args = append(args, "-p", strconv.Itoa(at.Port))
@@ -63,7 +65,7 @@ func (s SSH) Command() ([]string, error) {
 	return append(args, "-o", "ControlMaster=auto", "-o", "ControlPersist=600", "-o", "ControlPath="+socket), nil
 }
 
-func socketName(destination string) string {
+func destinationKey(destination string) string {
 	digest := sha256.Sum256([]byte(destination))
 	return fmt.Sprintf("%x", digest[:12])
 }
@@ -71,12 +73,26 @@ func socketName(destination string) string {
 // Forget removes the known host key of a machine that is gone.
 func Forget(definition map[string]any) {
 	if target, ok := Create(definition).(SSH); ok && target.Alias == "" {
-		_ = os.Remove(filepath.Join(controlDirectory(), socketName(fmt.Sprintf("%#v", target.Address))+".hosts"))
+		_ = os.Remove(filepath.Join(controlDirectory(), destinationKey(fmt.Sprintf("%#v", target.Address))+".hosts"))
 	}
 }
 
+// The path of a Unix socket holds 103 bytes on macOS and the BSDs, and OpenSSH
+// creates the socket under a name that is 17 bytes longer.
+const (
+	socketNameLength = 16
+	socketPathLimit  = 103 - 17
+)
+
+// controlDirectory is beside the other temporary files, or in /tmp where that
+// path is too long for a socket.
 func controlDirectory() string {
-	return filepath.Join(os.TempDir(), fmt.Sprintf("molq-ssh-%d", os.Getuid()))
+	name := fmt.Sprintf("molq-ssh-%d", os.Getuid())
+	dir := filepath.Join(os.TempDir(), name)
+	if len(dir)+1+socketNameLength > socketPathLimit && runtime.GOOS != "windows" {
+		return filepath.Join("/tmp", name)
+	}
+	return dir
 }
 
 // userControlsMultiplexing reports whether OpenSSH already has a ControlPath

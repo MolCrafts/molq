@@ -48,6 +48,13 @@ runs the commands you ask for on the target, whatever the transport is:
 from molq import MolqError
 from molq.scheduler import Scheduler, main
 
+# Submits only a whole script: a connection that breaks off also ends stdin.
+SUBMIT = """
+script=$(mktemp) && trap 'rm -f "$script"' EXIT && cat > "$script" || exit
+[ $(wc -c < "$script") -eq "$2" ] || { echo "the script is cut off" >&2; exit 1; }
+mysubmit --label "$1" "$script"
+"""
+
 
 class MySystem(Scheduler):
     def validate(self, spec):  # refuse what you cannot represent
@@ -55,7 +62,8 @@ class MySystem(Scheduler):
             raise MolqError("SCHEDULER_UNSUPPORTED", "No GPUs here")
 
     def submit(self, spec, directory, script):
-        done = self.run(["mysubmit", "--label", directory], input=script)
+        size = str(len(script.encode()))
+        done = self.run(["sh", "-c", SUBMIT, "sh", directory, size], input=script)
         if done.returncode:
             raise MolqError("SUBMISSION_REJECTED", done.stderr)
         return {"native_id": done.stdout.strip(), "state": "queued"}
@@ -74,8 +82,17 @@ if __name__ == "__main__":
     main(MySystem)
 ```
 
+Do not pipe `input` straight into a submit command. When the connection breaks
+off, the command sees the end of its input as usual and may accept half a script,
+which then "succeeds" without having done the work. Compare the size first, as
+above.
+
 A MolqError from `submit` means that there is no job. After anything else molq
 does not submit again but asks `recover`, so mark the job with its `directory`.
+Answer `None` only when the batch system itself says that it has no such job, and
+raise an error when you cannot tell: after 15 minutes `None` ends the search. An
+optional `failure_reason` is one of `out_of_memory`, `node_failure`, `preempted`,
+`timeout`, `cancelled`, `boot_failure`, `deadline` and `failed`.
 Such a cluster lists only the jobs that molq submitted, and has no arrays and no
 requeue.
 
@@ -87,7 +104,9 @@ with lines of `{"run": {"argv": [...], "input": "..."}}`, each answered by
 
 ## Lifecycle
 
-See [Open and close the machine](schedulers.md#open-and-close-the-machine).
+See [Open and close the machine](schedulers.md#open-and-close-the-machine). A
+program of any kind that prints one answer prints nothing else on stdout. When the
+answer of a lifecycle program is missing or malformed, molq asks again.
 
 ## Image
 

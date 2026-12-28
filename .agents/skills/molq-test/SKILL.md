@@ -29,7 +29,7 @@ the rules; `## Build and gates` owns the commands.
    go build -o src/molq/_bin/molq ./cmd/molq
    uv sync --extra dev
    uv run pytest tests/v09/test_wire.py -q
-   uv run pytest --cov=molq --cov-report=xml
+   tools/ci.sh python   # The whole suite with the coverage floor, as in CI.
    ```
 
 5. **Run the TypeScript tests when the SDK or contract changed.**
@@ -42,6 +42,5 @@ the rules; `## Build and gates` owns the commands.
 
 - The new or changed behavior has a test in the suite that owns it.
 - `CGO_ENABLED=0 go test ./...` passes.
-- `uv run pytest --cov=molq --cov-report=xml` passes, coverage floor
-  included.
+- `tools/ci.sh python` passes, coverage floor included.
 - `npm --prefix sdk/typescript test` passes when the SDK or contract changed.

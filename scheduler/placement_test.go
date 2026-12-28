@@ -32,7 +32,7 @@ func TestSlurmPlacementAndStartTimes(t *testing.T) {
 			"2024-03-09T16:10:00Z", "<nil>", "gpu", "chem", "high"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			jobs, err := parseSlurmJobs(`{"jobs":[{"job_id":"7",`+test.row+`}],"errors":[],"warnings":[]}`, test.source)
+			jobs, err := parseSlurmJobs(`{"jobs":[{"job_id":"7",`+test.row+`}],"errors":[],"warnings":[]}`, test.source, everyElement)
 			if err != nil {
 				t.Fatal(err)
 			}

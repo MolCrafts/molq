@@ -10,6 +10,18 @@ async function types() {
   });
   const job: Job | JobCollection = await hello("molq");
   if (job instanceof Job) await job.wait(30);
+  if (job instanceof Job) {
+    const read: number = (await job.logs()).bytes_read;
+    void read;
+  }
+  const revision: number = (await local.definition()).revision;
+  void revision;
+  const more: string | null | undefined = (await local.list({limit: 10})).next_after;
+  void more;
+  await local.transfer("/a", local, "/b", {timeoutSeconds: 600}, "-a");
+  // @ts-expect-error The limits come before the rsync options.
+  await local.transfer("/a", local, "/b", "-a", {timeoutSeconds: 600});
+  await submit("box", "shell", {capacity: {cpus: 1}, lifecycle: {command: ["machines"]}, image: {command: ["images"]}});
   const array: JobCollection = await local.submit({
     ...JobSpec.argv(["true"]),
     scheduling: { array: { indices: [0, 1], max_concurrent: 1 } },

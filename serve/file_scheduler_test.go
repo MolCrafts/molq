@@ -82,3 +82,5 @@ func (f fileScheduler) Cancel(_ context.Context, job scheduler.Job) (map[string]
 	}
 	return map[string]any{"outcome": "accepted"}, os.WriteFile(name, append([]byte("D"), body[1:]...), 0o600)
 }
+
+func (fileScheduler) Receipts() bool { return false }

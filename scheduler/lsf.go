@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -22,7 +23,7 @@ type LSF struct{ core }
 
 // NewLSF binds one LSF destination.
 func NewLSF(target transport.Transport, cluster map[string]any) *LSF {
-	return &LSF{core{transport: target, cluster: cluster}}
+	return &LSF{core{transport: target, cluster: cluster, unclear: []string{"sending/receiving a message", "Communication time out"}}}
 }
 
 func (l *LSF) Validate(spec map[string]any) error {
@@ -30,12 +31,8 @@ func (l *LSF) Validate(spec map[string]any) error {
 		return err
 	}
 	resources, scheduling := mapAny(spec["resources"]), mapAny(spec["scheduling"])
-	tasks := defaultInt(resources["tasks"], 1)
-	for _, item := range anySlice(mapAny(spec["execution"])["units"]) {
-		launch := mapAny(mapAny(item)["launch"])
-		if defaultInt(launch["ranks"], 1) > tasks || defaultInt(launch["threads"], 1) != 1 {
-			return protocol.Fail("EXECUTION_RESOURCE_CONFLICT", "MPI launch exceeds the LSF allocation layout", nil)
-		}
+	if err := layout(spec); err != nil {
+		return err
 	}
 	if defaultInt(resources["nodes"], 1) != 1 || defaultInt(resources["cpus_per_task"], 1) != 1 {
 		return unsupported("LSF mapping currently requires a single-node single-thread task layout")
@@ -48,11 +45,6 @@ func (l *LSF) Validate(spec map[string]any) error {
 			return unsupported("No exact LSF mapping for these scheduling intents")
 		}
 	}
-	if len(anySlice(mapAny(spec["execution"])["units"])) > 1 {
-		if _, ok := protocol.Int(resources["tasks"]); !ok {
-			return protocol.Fail("RESOURCE_REQUEST_INVALID", "Multi-unit batch execution requires explicit tasks", nil)
-		}
-	}
 	return nil
 }
 
@@ -62,7 +54,7 @@ func (l *LSF) Render(spec map[string]any, directory string) (string, error) {
 	}
 	resources, scheduling := mapAny(spec["resources"]), mapAny(spec["scheduling"])
 	directives := []string{
-		"-cwd " + quote(directory), "-o " + quote(path.Join(directory, "stdout")), "-e " + quote(path.Join(directory, "stderr")),
+		"-cwd " + quote(directory), "-o " + quote(path.Join(directory, schedulerLog)), "-rn",
 		"-n " + strconv.Itoa(defaultInt(resources["tasks"], 1)), `-R "span[hosts=1]"`,
 	}
 	if seconds, ok := protocol.Int(resources["time_limit_seconds"]); ok {
@@ -74,7 +66,7 @@ func (l *LSF) Render(spec map[string]any, directory string) (string, error) {
 			directives = append(directives, "-"+pair.flag+" "+value)
 		}
 	}
-	if priority, ok := protocol.Int(scheduling["priority"]); ok {
+	if priority, _ := protocol.Int(scheduling["priority"]); priority > 0 {
 		directives = append(directives, "-sp "+strconv.Itoa(priority))
 	}
 	if scheduling["exclusive"] == true {
@@ -93,7 +85,7 @@ func (l *LSF) Render(spec map[string]any, directory string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return "#!/usr/bin/env bash\n" + prefix("#BSUB ", directives) + body, nil
+	return "#!/usr/bin/env bash\n" + prefix("#BSUB ", directives) + ownOutput(directory) + body, nil
 }
 
 func (l *LSF) Submit(ctx context.Context, spec map[string]any, directory string) (Job, error) {
@@ -104,11 +96,11 @@ func (l *LSF) Submit(ctx context.Context, spec map[string]any, directory string)
 	if err != nil {
 		return Job{}, err
 	}
-	argv := []string{"bsub"}
+	var options []string
 	if comment, ok := mapAny(spec["scheduling"])["comment"].(string); ok {
-		argv = append(argv, "-Jd", comment)
+		options = append(options, "-Jd", comment)
 	}
-	text, err := l.native(ctx, argv, true, []byte(script), true)
+	text, err := l.submitScript(ctx, "bsub", `bsub "$@" < "$molq_script"`, script, options...)
 	if err != nil {
 		return Job{}, err
 	}
@@ -119,73 +111,120 @@ func (l *LSF) Submit(ctx context.Context, spec map[string]any, directory string)
 	return l.accepted(ctx, l.QueryMany, match[1])
 }
 
+const lsfColumns = "jobid stat submit_time start_time finish_time exec_cwd output_file error_file job_name job_description exit_code exit_reason queue proj_name"
+
 func (l *LSF) QueryMany(ctx context.Context, ids []string, _ string) (map[string]Job, error) {
-	if len(ids) == 0 {
-		return map[string]Job{}, nil
+	return inChunks(ids, queryChunk, func(ids []string) (map[string]Job, error) {
+		argv := guarded(append([]string{"env", "TZ=UTC", "bjobs", "-json", "-o", lsfColumns, "-a"}, ids...)...)
+		result, err := l.run(ctx, argv, "bjobs", false, nil, false)
+		if err != nil {
+			return nil, err
+		}
+		jobs, unread, err := parseLSF(result.Text(), time.Now())
+		if err != nil && result.ReturnCode == 0 {
+			return nil, err
+		}
+		for _, id := range lacking(ids, jobs) {
+			reason := unread[id]
+			if reason == "" {
+				reason = explained(string(result.Stderr), id)
+			}
+			if !strings.Contains(reason, "is not found") {
+				failure := l.failed(result, "bjobs", false).(*protocol.Error)
+				failure.Context["native_id"], failure.Context["detail"] = id, reason
+				return jobs, failure
+			}
+		}
+		return jobs, nil
+	})
+}
+
+// own returns the IDs of this user's jobs, also of the ended ones that LSF
+// remembers.
+func (l *LSF) own(ctx context.Context, ended bool) ([]string, error) {
+	argv := []string{"bjobs", "-noheader", "-o", "jobid"}
+	if ended {
+		argv = append(argv, "-a")
 	}
-	argv := []string{"bjobs", "-a", "-json", "-o", "jobid stat submit_time exec_cwd output_file error_file job_name job_description exit_code queue proj_name"}
-	text, err := l.native(ctx, append(argv, ids...), false, nil, false)
+	result, err := l.run(ctx, guarded(argv...), "bjobs", false, nil, false)
 	if err != nil {
 		return nil, err
 	}
-	return parseLSF(text)
+	if result.ReturnCode != 0 && !containsAny(string(result.Stderr), []string{"No unfinished job found", "No job found"}) {
+		return nil, l.failed(result, "bjobs", false)
+	}
+	var ids []string
+	for _, id := range strings.Fields(result.Text()) {
+		if _, err := strconv.ParseUint(id, 10, 63); err == nil && !slices.Contains(ids, id) {
+			ids = append(ids, id) // an array has one line per element
+		}
+	}
+	return ids, nil
 }
 
 func (l *LSF) List(ctx context.Context, _ string) ([]Job, error) {
-	text, err := l.native(ctx, []string{"bjobs", "-json", "-o", "jobid stat submit_time exec_cwd output_file error_file job_name job_description exit_code queue proj_name"}, false, nil, false)
+	ids, err := l.own(ctx, false)
 	if err != nil {
 		return nil, err
 	}
-	jobs, err := parseLSF(text)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]Job, 0, len(jobs))
-	for _, job := range jobs {
-		out = append(out, job)
-	}
-	return out, nil
+	jobs, err := l.QueryMany(ctx, ids, "")
+	return unfinished(jobs), err
 }
 
 func (l *LSF) History(ctx context.Context, ids []string) (map[string]Job, error) {
 	return l.QueryMany(ctx, ids, "")
 }
 
-func (l *LSF) HistoryRange(context.Context, time.Time, time.Time) ([]Job, error) {
-	return nil, unsupported("This Scheduler does not support historical range queries")
-}
-
 func (l *LSF) Cancel(ctx context.Context, job Job) (map[string]any, error) {
-	if Terminal(job.State) {
-		return map[string]any{"outcome": "already_terminal"}, nil
-	}
-	_, err := l.native(ctx, []string{"bkill", job.NativeID}, true, nil, false)
-	if item, ok := err.(*protocol.Error); ok && item.Kind == "SUBMISSION_REJECTED" {
-		return nil, protocol.Fail("CANCEL_REJECTED", "LSF cancellation rejected", item.Context)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{"outcome": "accepted"}, nil
+	return l.cancel(ctx, job, "bkill")
 }
 
-func parseLSF(text string) (map[string]Job, error) {
+var lsfStates = map[string]string{
+	"PEND": "queued", "WAIT": "queued", "PSUSP": "queued", "RUN": "running", "USUSP": "running", "SSUSP": "running",
+	"DONE": "succeeded", "EXIT": "failed", "ZOMBI": "unknown", "UNKWN": "unknown",
+}
+
+// lsfReasons maps LSF's own reason for the end of a job in the state EXIT.
+var lsfReasons = map[string]struct{ state, reason string }{
+	"TERM_OWNER": {"cancelled", "cancelled"}, "TERM_ADMIN": {"cancelled", "cancelled"},
+	"TERM_FORCE_OWNER": {"cancelled", "cancelled"}, "TERM_FORCE_ADMIN": {"cancelled", "cancelled"},
+	"TERM_BUCKET_KILL": {"cancelled", "cancelled"}, "TERM_PREEMPT": {"cancelled", "preempted"},
+	"TERM_RUNLIMIT": {"timed_out", "timeout"}, "TERM_CPULIMIT": {"timed_out", "timeout"}, "TERM_DEADLINE": {"timed_out", "deadline"},
+	"TERM_MEMLIMIT": {"failed", "out_of_memory"}, "TERM_SWAP": {"failed", "out_of_memory"},
+}
+
+var lsfReason = regexp.MustCompile(`TERM_[A-Z_]+`)
+
+// parseLSF returns the jobs, and what bjobs said about the ones it could not show.
+func parseLSF(text string, now time.Time) (jobs map[string]Job, unread map[string]string, err error) {
 	var data struct {
 		Records []map[string]any `json:"RECORDS"`
 	}
+	jobs, unread = map[string]Job{}, map[string]string{}
 	if err := json.Unmarshal([]byte(text), &data); err != nil {
-		return nil, protocol.Fail("SCHEDULER_UNAVAILABLE", "Invalid/partial LSF query response", nil)
+		return jobs, unread, protocol.Fail("SCHEDULER_UNAVAILABLE", "Invalid/partial LSF query response", nil)
 	}
-	jobs := map[string]Job{}
+	past := func(value any) *string { return lsfTime(stringField(value), now, now.Add(24*time.Hour)) }
 	for _, row := range data.Records {
-		if row["ERROR"] != nil {
-			return nil, protocol.Fail("SCHEDULER_UNAVAILABLE", "Invalid/partial LSF query response", nil)
-		}
 		identity := stringField(row["JOBID"])
+		if row["ERROR"] != nil {
+			unread[identity] = stringField(row["ERROR"])
+			continue
+		}
 		raw := stringField(row["STAT"])
-		state := map[string]string{"PEND": "queued", "WAIT": "queued", "RUN": "running", "PSUSP": "running", "USUSP": "running", "SSUSP": "running", "DONE": "succeeded", "EXIT": "failed", "ZOMBI": "unknown", "UNKWN": "unknown"}[raw]
+		state, reason := lsfStates[raw], ""
 		if state == "" {
 			state = "unknown"
+		}
+		var diagnostic map[string]any
+		if state == "failed" {
+			reason = "failed"
+			if known, ok := lsfReasons[lsfReason.FindString(stringField(row["EXIT_REASON"]))]; ok {
+				state, reason = known.state, known.reason
+			}
+			if text := blankNil(stringField(row["EXIT_REASON"])); text != nil {
+				diagnostic = map[string]any{"exit_reason": *text}
+			}
 		}
 		var code *int
 		if text, ok := row["EXIT_CODE"].(string); ok {
@@ -196,16 +235,11 @@ func parseLSF(text string) (map[string]Job, error) {
 			code = &number
 		}
 		output := stringField(row["OUTPUT_FILE"])
-		errFile := stringField(row["ERROR_FILE"])
 		workdir := stringField(row["EXEC_CWD"])
 		if workdir == "" || workdir == "-" {
+			workdir = ""
 			if strings.HasPrefix(output, "/") {
 				workdir = path.Dir(output)
-				if path.Base(workdir) == ".molq-control" {
-					workdir = path.Dir(workdir)
-				}
-			} else {
-				workdir = ""
 			}
 		}
 		submitted := stringField(row["SUBMIT_TIME"])
@@ -213,15 +247,54 @@ func parseLSF(text string) (map[string]Job, error) {
 		if submitted != "" && output != "" && output != "-" {
 			incarnation = submitted + "|" + output
 		}
-		jobs[identity] = Job{
+		job := Job{
 			NativeID: identity, Incarnation: incarnation, State: state, Source: "accounting", RawState: raw,
-			ExitCode: code, Workdir: strPtr(workdir), Name: strPtr(stringField(row["JOB_NAME"])),
-			StdoutPath: blankNil(output), StderrPath: blankNil(errFile),
-			Comment:   blankNil(stringField(row["JOB_DESCRIPTION"])),
-			Partition: blankNil(stringField(row["QUEUE"])), Account: blankNil(stringField(row["PROJ_NAME"])),
+			ExitCode: code, FailureReason: reason, NativeDiagnostic: diagnostic,
+			Workdir: strPtr(workdir), Name: strPtr(stringField(row["JOB_NAME"])),
+			Comment:     blankNil(stringField(row["JOB_DESCRIPTION"])),
+			SubmittedAt: past(submitted),
+			Partition:   blankNil(stringField(row["QUEUE"])), Account: blankNil(stringField(row["PROJ_NAME"])),
+		}
+		job.StdoutPath, job.StderrPath = outputPaths(output, stringField(row["ERROR_FILE"]))
+		// For a waiting job, and for the end of a running one, LSF shows a forecast.
+		if state == "queued" {
+			job.EstimatedStartAt = lsfTime(stringField(row["START_TIME"]), now, now.AddDate(1, 0, 0))
+		} else {
+			job.StartedAt = past(row["START_TIME"])
+		}
+		if Terminal(state) {
+			job.EndedAt = past(row["FINISH_TIME"])
+		}
+		jobs[identity] = job
+	}
+	return jobs, unread, nil
+}
+
+// lsfTime reads "Oct  7 10:00", with a year where LSF shows one and a letter
+// that marks a forecast. Without a year it means the one closest to now that is
+// not after the limit.
+func lsfTime(text string, now, limit time.Time) *string {
+	words := strings.Fields(text)
+	if len(words) > 3 && len(words[len(words)-1]) == 1 {
+		words = words[:len(words)-1]
+	}
+	text = strings.Join(words, " ")
+	for _, layout := range []string{"Jan 2 15:04 2006", "Jan 2 15:04:05 2006"} {
+		if stamp, err := time.Parse(layout, text); err == nil {
+			return strPtr(stamp.Format(time.RFC3339))
 		}
 	}
-	return jobs, nil
+	var closest time.Time
+	for year := now.UTC().Year() - 1; year <= now.UTC().Year()+1; year++ {
+		stamp, err := time.Parse("Jan 2 15:04 2006", text+" "+strconv.Itoa(year))
+		if err == nil && !stamp.After(limit) && (closest.IsZero() || stamp.Sub(now).Abs() < closest.Sub(now).Abs()) {
+			closest = stamp
+		}
+	}
+	if closest.IsZero() {
+		return nil
+	}
+	return strPtr(closest.Format(time.RFC3339))
 }
 
 func blankNil(value string) *string {

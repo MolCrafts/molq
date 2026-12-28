@@ -16,7 +16,7 @@ from molq.errors import MolqError
     ],
 )
 def test_startup_failure_is_json(monkeypatch, capsys, failure):
-    monkeypatch.setattr(cli, "executable", lambda: "/missing/molq")
+    monkeypatch.setattr(cli, "bundled", lambda: "/missing/molq")
 
     def fail_exec(*args):
         raise failure

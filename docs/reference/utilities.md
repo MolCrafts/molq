@@ -10,7 +10,8 @@ molq discover
 molq rpc jobs.list --params '{"cluster":"hpc"}'
 ```
 
-`discover` returns the method catalog and schemas. The canonical schema is
+`discover` returns the method catalog, the schema of every request (`methods`) and
+answer (`results`), and the error kinds with the exit codes of the CLI (`errors`). The canonical schema is
 [contract.json](https://github.com/MolCrafts/molq/blob/master/src/molq/protocol/contract.json).
 The hello handshake reports protocol and registry identity; it does not negotiate
 scheduler resources.
@@ -20,12 +21,14 @@ scheduler resources.
 | Area | Methods |
 |---|---|
 | Connection | `molq.hello`, `schema.discover` |
-| Clusters | `clusters.list`, `get`, `register`, `update`, `remove` |
+| Login | `connections.authenticate` |
+| Clusters | `clusters.list`, `get`, `register`, `update`, `close`, `remove` |
 | Submission | `jobs.validate`, `preview`, `submit` |
 | State | `jobs.get`, `get_many`, `list`, `history`, `queue_wait`, `observe` |
 | Native job control | `jobs.cancel`, `cancel_many`, `requeue` |
 | Events | `events.subscribe` |
-| Files | `logs.read`, `files.transfer`, `stat`, `list`, `read`, `write`, `mkdir`, `remove`, `rename`, `touch` |
+| Logs | `logs.read` |
+| Files | `files.transfer`, `stat`, `list`, `read`, `read_many`, `resolve`, `write`, `mkdir`, `remove`, `rename`, `touch`, `chmod`, `symlink` |
 | Settings | `config.get`, `set` |
 | Presets | `presets.list`, `get`, `set`, `remove` |
 | Project bindings | `projects.list`, `set`, `remove` |
@@ -36,7 +39,7 @@ already observed events; they do not sample the scheduler.
 ## Errors
 
 Error data contains `kind`, `message`, `outcome`, and `context`. Python exposes
-these through `MolqError`:
+these through `MolqError`, which can be pickled:
 
 ```python
 import json
@@ -58,9 +61,15 @@ finally:
 | `applied` | The operation took effect |
 | `unknown` | It may have taken effect; reconcile before resending |
 
-A disconnected or timed-out mutation can return `OUTCOME_UNKNOWN`. Check native
+In a batch, an answer that is too large becomes `PARTIAL_FAILURE` under its own ID; for a
+mutation its outcome is `unknown`. When a connection fails, `context.detail` says why. A disconnected or timed-out mutation can return `OUTCOME_UNKNOWN`. Check native
 scheduler state or the affected configuration before another mutation. Clients
-do not automatically resend. A `request_key` is retained for up to 10 minutes
-and 1024 operations in one service; it is not recovery across a restart.
+do not automatically resend. The `request_key` of a submission is stored with the
+job until 3 days after its end, across restarts; repeating it returns the same job.
+The `request_key` of a cancellation is remembered for up to 10 minutes and 1024
+operations in one service.
+
+The [exit codes of the CLI](../cli.md#exit-codes) list every `kind`. A program of
+your site can add its own.
 
 ::: molq.errors.MolqError

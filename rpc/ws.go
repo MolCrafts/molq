@@ -53,7 +53,7 @@ func acceptSocket(w http.ResponseWriter, r *http.Request, service *serve.Service
 		}
 		payload, err := decode(message)
 		if err != nil {
-			_ = write(errorResponse(nil, asError(err), -32700))
+			_ = write(errorResponse(nil, serve.Failure(err), -32700))
 			continue
 		}
 		response := Dispatch(service, payload, true)
@@ -62,22 +62,11 @@ func acceptSocket(w http.ResponseWriter, r *http.Request, service *serve.Service
 				return
 			}
 		}
-		request, _ := payload.(map[string]any)
-		body, _ := response.(map[string]any)
-		if request["method"] == "events.subscribe" && body["result"] != nil {
+		if next := startEvents(r.Context(), service, response, payload, write); next != nil {
 			if stop != nil {
 				stop()
 			}
-			result := body["result"].(map[string]any)
-			cursor, _ := result["cursor"].(string)
-			updates, cancel := service.Listen()
-			streamCtx, stopStream := context.WithCancel(r.Context())
-			stop = func() { stopStream(); cancel() }
-			go func() {
-				defer stopStream()
-				defer cancel()
-				streamSocket(streamCtx, service, cursor, updates, write)
-			}()
+			stop = next
 		}
 	}
 }
@@ -92,9 +81,10 @@ func streamSocket(ctx context.Context, service *serve.Service, cursor string, up
 		next, _ := event["cursor"].(string)
 		if next != cursor {
 			cursor = next
-			if err := write(bounded(map[string]any{"jsonrpc": "2.0", "method": "events", "params": event})); err != nil {
+			if err := write(map[string]any{"jsonrpc": "2.0", "method": "events", "params": event}); err != nil {
 				return
 			}
+			continue // A long backlog comes in parts.
 		}
 		select {
 		case <-ctx.Done():

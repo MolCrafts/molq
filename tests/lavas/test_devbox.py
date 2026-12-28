@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import copy
+import http.client
 import json
+import socket
 import subprocess
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -14,21 +20,28 @@ from molq.errors import MolqError
 from molq.lavas.config import LavasConfig
 from molq.lavas.devbox import Devbox
 from molq.lavas.harbor import Harbor, parse
-from molq.lavas.http import NotSent
+from molq.lavas.http import NotSent, Uncertain, every, exchange
 from molq.protocol.types import Capacity
 
 ID = "0123456789abcdef0123456789abcdef"
 CAPACITY: Capacity = {"cpus": 16, "memory_bytes": "64000000001", "gpus": 1}
-# Logs in with a key that was installed, or once with the right password.
+# Logs in with an installed key, or with the right password. "starting" and "slow"
+# answer nobody; "nokeys" takes no key even when it is installed.
 FAKE_SSH = """#!/bin/sh
 here=$(dirname "$0")
 echo "$*" >> "$here/log"
-[ -e "$here/starting" ] && exit 255
+denied() { echo "root@10.0.0.9: Permission denied (publickey,password)." >&2; exit 255; }
+[ ! -e "$here/starting" ] || { echo "ssh: connect: Connection refused" >&2; exit 255; }
 case "$*" in
 *PreferredAuthentications=password*)
-  [ "$("$SSH_ASKPASS")" = "%s" ] || exit 255
-  cat > "$here/installed";;
-*) [ -s "$here/installed" ] || exit 255;;
+  [ "$("$SSH_ASKPASS")" = "%s" ] || denied
+  mkdir -p "$here/remote"
+  for script; do :; done
+  HOME="$here/remote" sh -c "$script";;
+*)
+  [ ! -e "$here/slow" ] || { echo "Connection timed out" >&2; exit 255; }
+  [ ! -e "$here/nokeys" ] || denied
+  [ -s "$here/remote/.ssh/authorized_keys" ] || denied;;
 esac
 """
 
@@ -58,8 +71,8 @@ def test_open_status_and_close(box):
     assert machine.status(ID) == {"state": "opening"}
     item["State"] = "LLM_DEVBOX_STATE_RUNNING"
     (box.tools / "starting").touch()
-    assert machine.status(ID)["state"] == "open"  # molq waits until it answers.
-    assert not (box.tools / "installed").exists()
+    assert machine.status(ID)["state"] == "open"  # molq itself waits for sshd.
+    assert not (box.tools / "remote").exists()
     (box.tools / "starting").unlink()
     key = Path.home() / ".ssh" / "molq-lavas"
     connection = {
@@ -69,7 +82,8 @@ def test_open_status_and_close(box):
         "identity_file": str(key),
     }
     assert machine.status(ID) == {"state": "open", "connection": connection}
-    assert (box.tools / "installed").read_text() == Path(f"{key}.pub").read_text()
+    authorized = box.tools / "remote/.ssh/authorized_keys"
+    assert authorized.read_text() == Path(f"{key}.pub").read_text()
     assert key.stat().st_mode & 0o077 == 0
     # From now on the key is enough, and the password was never an argument.
     calls = (box.tools / "log").read_text()
@@ -78,8 +92,194 @@ def test_open_status_and_close(box):
     assert SECRET not in calls
     machine.close(ID)
     assert box.actions()[-2:] == ["CancelLLMDevBox", "DeleteLLMDevBox"]
-    assert box.devboxes == {} and name
+    assert box.states() == ["DELETED"] and name
+    machine.close(ID)  # Lavas still lists it, and has nothing left to delete.
+    assert box.actions()[-1] == "ListLLMDevBoxs"
+    assert machine.status(ID) == {"state": "closed", "reason": "Lavas state DELETED"}
+    machine.open(ID, CAPACITY, None)
+    assert box.states() == ["DELETED", "PENDING"]
+
+
+@pytest.fixture
+def running(box):
+    """A devbox that runs, and its machine."""
+    machine = Devbox(box.config)
+    machine.open(ID, CAPACITY, None)
+    (item,) = box.devboxes.values()
+    item["State"] = "LLM_DEVBOX_STATE_RUNNING"
+    return box, machine, item
+
+
+def test_a_slow_login_does_not_install_the_key_again(running):
+    box, machine, _ = running
+    assert machine.status(ID)["state"] == "open"
+    authorized = box.tools / "remote/.ssh/authorized_keys"
+    key = authorized.read_text()
+    (box.tools / "slow").touch()
+    assert machine.status(ID)["state"] == "open"
+    assert (box.tools / "log").read_text().count("password") == 1
+    (box.tools / "slow").unlink()
+    # Even when a login asks for it again, the key is there once.
+    connection = machine.status(ID)["connection"]
+    machine._install_key(next(iter(box.devboxes.values())), connection)
+    assert authorized.read_text() == key
+
+
+@pytest.mark.parametrize("created", ["2026-01-01T00:00:00Z", "yesterday", None])
+@pytest.mark.parametrize("trouble", ["starting", "nokeys", "password"])
+def test_molq_limits_how_long_a_devbox_may_refuse(running, trouble, created):
+    """``open`` starts the limit of serve/machine.go; ``opening`` has none.
+
+    A devbox that waited an hour for its machine is not late when it starts.
+    """
+    box, machine, item = running
+    if trouble == "password":
+        item["Secret"] = "another"
+    else:
+        (box.tools / trouble).touch()
+    item["CreateTime"] = created
+    answer = machine.status(ID)
+    assert answer["state"] == "open" and "another" not in str(answer)
+
+
+def test_a_devbox_on_a_later_page_is_found(box):
+    machine = Devbox(box.config)
+    for _ in range(100):
+        machine.open(ID, CAPACITY, None)
+        list(box.devboxes.values())[-1]["State"] = "LLM_DEVBOX_STATE_DELETED"
+    machine.open(ID, CAPACITY, None)
+    assert machine.status(ID) == {"state": "opening"}
+    machine.open(ID, CAPACITY, None)
+    assert len(box.devboxes) == 101
     machine.close(ID)
+    assert set(box.states()) == {"DELETED"}
+
+
+def _pages(items, total, size=100):
+    def ask(page):
+        return {"X": items[(page - 1) * size :][:size], **total}
+
+    return ask
+
+
+def test_a_list_is_whole_or_an_error():
+    items = [{"Id": str(number)} for number in range(250)]
+    assert every(_pages(items, {"Total": 250}), "X") == items
+    assert every(_pages(items, {}), "X") == items
+    assert every(_pages(items, {"Total": 250}, size=50), "X") == items  # A lower cap.
+    for nothing in ({}, {"Total": 0}, {"X": None, "Total": 0}):
+        assert every(lambda page, answer=nothing: answer, "X") == []
+    for partial in (
+        _pages(items[:120], {"Total": 121}),
+        lambda page: {"X": items[:100], "Total": 101},  # It ignores the page.
+        lambda page: {"X": items[:100]},
+        lambda page: {"Total": 1},
+        lambda page: {"Renamed": items[:1]},
+        lambda page: None,
+        lambda page: {"X": [{"State": "RUNNING"}]},
+    ):
+        with pytest.raises(Uncertain):
+            every(partial, "X")
+
+
+@pytest.mark.parametrize(
+    "result", [{"Boxes": [{"Id": "a"}]}, None, {"LLMDevBoxs": [], "Total": 1}]
+)
+def test_a_list_that_shows_nothing_is_not_closed(box, result):
+    box.replace["ListLLMDevBoxs"] = result
+    with pytest.raises(MolqError) as caught:
+        Devbox(box.config).status(ID)
+    assert caught.value.kind == "SCHEDULER_UNAVAILABLE"
+
+
+def test_the_oldest_devbox_is_the_machine_and_others_go(running):
+    box, machine, item = running
+    extra = {"Id": "late", "CreateTime": "2999-01-01T00:00:00Z"}
+    box.devboxes["late"] = {**copy.deepcopy(item), **extra}
+    box.devboxes["late"]["Uris"] = {"Ssh": "ssh://root@10.0.0.10:22"}
+    foreign = {**extra, "Id": "foreign", "Creator": "someone-else"}
+    box.devboxes["foreign"] = {**copy.deepcopy(item), **foreign}
+    box.undeletable.add("late")  # That does not keep the machine from its work.
+    assert machine.status(ID)["connection"]["host"] == "10.0.0.9"
+    box.undeletable.clear()
+    box.devboxes["late"]["State"] = "LLM_DEVBOX_STATE_RUNNING"
+    assert machine.status(ID)["connection"]["host"] == "10.0.0.9"
+    assert box.states() == ["RUNNING", "DELETED", "RUNNING"]
+
+
+def test_a_missing_key_file_opens_nothing(box, tmp_path):
+    key = tmp_path / "key"
+    machine = Devbox({**box.config, "identity_file": str(key)})
+    for made in (key, tmp_path / "key.pub"):
+        with pytest.raises(MolqError, match="key|identity_file") as caught:
+            machine.open(ID, CAPACITY, None)
+        assert caught.value.kind == "INVALID_INPUT"
+        assert box.devboxes == {}
+        made.touch()
+    machine.open(ID, CAPACITY, None)
+    assert len(box.devboxes) == 1
+
+
+@pytest.mark.parametrize("whole", [True, False])
+def test_a_slow_answer_ends_at_the_deadline(whole):
+    """Each byte comes in time, and the answer does not."""
+    server = socket.create_server(("127.0.0.1", 0))
+
+    def drip():
+        client, _ = server.accept()
+        with client:
+            client.recv(4096)
+            length = b"Content-Length: 100000\r\n" if whole else b""
+            client.sendall(b"HTTP/1.0 200 OK\r\n" + length + b"\r\n")
+            try:
+                for _ in range(100):
+                    client.sendall(b" ")
+                    time.sleep(0.1)
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=drip, daemon=True)
+    thread.start()
+    port = server.getsockname()[1]
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
+    begun = time.monotonic()
+    with pytest.raises(Uncertain, match="within 0.5 seconds"):
+        exchange(connection, "GET", "/", None, {})
+    assert time.monotonic() - begun < 3
+    server.close()
+
+
+def test_close_tries_every_devbox_and_then_reports_the_failure(box):
+    machine = Devbox(box.config)
+    for _ in range(3):
+        machine.open(ID, CAPACITY, None)
+        list(box.devboxes.values())[-1]["State"] = "LLM_DEVBOX_STATE_FAILED"
+    first, second, third = box.devboxes
+    box.undeletable.add(second)
+    with pytest.raises(MolqError) as caught:
+        machine.close(ID)
+    assert caught.value.kind == "SCHEDULER_UNAVAILABLE"
+    assert box.states() == ["DELETED", "FAILED", "DELETED"]
+    box.undeletable.clear()
+    machine.close(ID)
+    assert box.states() == ["DELETED"] * 3
+
+
+def test_two_programs_make_one_key(box):
+    from molq.lavas.devbox import LOCK
+    from molq.lavas.files import locked
+
+    key = Path.home() / ".ssh" / "molq-lavas"
+    key.parent.mkdir()
+    with ThreadPoolExecutor() as pool:
+        with locked(key.parent / LOCK):
+            waiting = pool.submit(Devbox(box.config)._key)
+            time.sleep(0.3)
+            assert not waiting.done()
+            key.with_suffix(".pub").write_text("theirs")
+            key.write_text("theirs")
+        assert waiting.result(10) == key
+    assert key.read_text() == key.with_suffix(".pub").read_text() == "theirs"
 
 
 def test_an_ended_devbox_is_closed_and_an_unknown_state_is_not(box):
@@ -119,12 +319,53 @@ def test_another_account_opens_and_closes_nothing(box):
     assert len(box.devboxes) == 1
 
 
+def test_a_key_of_another_account_does_not_see_closed(box):
+    machine = Devbox(box.config)
+    machine.open(ID, CAPACITY, None)
+    box.username = "someone-else"
+    box.replace["ListLLMDevBoxs"] = {"LLMDevBoxs": [], "Total": 0}
+    with pytest.raises(MolqError) as caught:
+        machine.status(ID)
+    assert caught.value.kind == "PERMISSION_DENIED"
+
+
 @pytest.mark.parametrize("mode", ["status503", "ret20003"])
 def test_no_answer_is_an_error_and_never_closed(box, mode):
     box.mode = mode
     with pytest.raises(MolqError) as caught:
         Devbox(box.config).status(ID)
     assert caught.value.kind == "SCHEDULER_UNAVAILABLE"
+
+
+@pytest.mark.parametrize(
+    ("status", "kind"),
+    [
+        (400, "INVALID_INPUT"),
+        (401, "AUTH_REQUIRED"),
+        (403, "AUTH_REQUIRED"),
+        (422, "INVALID_INPUT"),
+    ],
+)
+def test_a_refusal_is_not_tried_again(box, status, kind):
+    box.mode = f"status{status}"
+    with pytest.raises(MolqError) as caught:
+        Devbox(box.config).open(ID, CAPACITY, None)
+    assert caught.value.kind == kind
+
+
+def test_a_key_that_is_not_valid_opens_nothing(box):
+    box.valid = False
+    with pytest.raises(MolqError) as caught:
+        Devbox(box.config).open(ID, CAPACITY, None)
+    assert caught.value.kind == "PERMISSION_DENIED"
+
+
+@pytest.mark.parametrize("field", ["user_group", "machine_type", "image"])
+def test_open_names_the_setting_it_needs(box, field):
+    config = {k: v for k, v in box.config.items() if k != field}
+    with pytest.raises(MolqError, match=field) as caught:
+        Devbox(config).open(ID, CAPACITY, None)
+    assert caught.value.kind == "INVALID_INPUT"
 
 
 @pytest.mark.parametrize(
@@ -178,7 +419,7 @@ REPO = "harbor.will/me/task"
         (f"harbor.will/own/x:pipeline-2@{DIGEST}", "harbor.will/own/x:pipeline-2"),
     ],
 )
-def test_a_job_names_its_own_image(box, image, opened):
+def test_a_job_names_its_own_image(box, image, opened, capsys):
     for tag in ("latest", "7", "pipeline-1"):
         box.tag(REPO, tag, DIGEST)
     box.private.add("own")
@@ -186,6 +427,8 @@ def test_a_job_names_its_own_image(box, image, opened):
     (item,) = box.devboxes.values()
     assert item["ContainerSpec"] == {"Image": opened}
     assert item["Name"] == "molq-01234567"
+    unchecked = "digest is not checked" in capsys.readouterr().err
+    assert unchecked == image.startswith("harbor.will/own/")
 
 
 @pytest.mark.parametrize(
@@ -221,6 +464,12 @@ def test_harbor_has_a_pin_of_its_own(lavas):
     assert ask(lavas.pin) is None  # An answer: there is no such image.
     with pytest.raises(NotSent, match="pin mismatch"):
         ask("a" * 64)
+
+
+def test_harbor_answers_are_bounded(lavas, monkeypatch):
+    monkeypatch.setattr("molq.lavas.http.MAX_RESPONSE", 10)
+    with pytest.raises(Uncertain, match="exceeds 10 bytes"):
+        Harbor(LavasConfig.parse(lavas.config)).digest(parse("harbor.will/me/none:1"))
 
 
 def test_settings_for_tls_need_a_server_with_tls(lavas):

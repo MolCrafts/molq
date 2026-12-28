@@ -115,11 +115,87 @@ test('connection options are validated before dispatch or local fallback',async(
     await assert.rejects(submit('dev',{endpoint}),error=>error.kind==='INVALID_INPUT');
   }
   for(const token of [null,42,{},'header\nvalue','header\0value']) assert.throws(()=>new HttpWire('http://localhost',token),error=>error.kind==='INVALID_INPUT');
-  assert.equal(new HttpWire('https://localhost',undefined).token,'');
   for(const registryId of ['',null,42]) assert.throws(()=>new Molq({call:async()=>{},close:async()=>{}},registryId),error=>error.kind==='INVALID_INPUT');
 });
 
 test('closing a machine is a mutation', () => {
   assert.equal(isMutation('clusters.get'), false);
   assert.equal(isMutation('clusters.close'), true);
+});
+
+const echo = `require('node:readline').createInterface({input:process.stdin}).on('line',line=>{const request=JSON.parse(line);const answer=()=>console.log(JSON.stringify({jsonrpc:'2.0',id:request.id,result:request.method}));setTimeout(answer,request.params.delay??0);});`;
+
+test('the token of a client is not printed with it', async () => {
+  const {HttpWire} = await import('../dist/wire.js');
+  const {inspect} = await import('node:util');
+  const wire = new HttpWire('http://localhost', 'secret-token');
+  for (const text of [inspect(wire, {showHidden: true, depth: 9}), JSON.stringify(wire), Object.keys(wire).join()])
+    assert.doesNotMatch(text, /secret-token/);
+});
+
+test('time in the queue does not count, and nothing behind a deadline was sent', async () => {
+  const wire = new StdioWire([process.execPath, '-e', echo], 0.8);
+  try {
+    // Together they take longer than one of them may.
+    const all = await Promise.all([1, 2, 3].map(() => wire.call('jobs.submit', {delay: 400})));
+    assert.equal(all.length, 3);
+    const late = wire.call('jobs.submit', {delay: 5000});
+    const queued = wire.call('jobs.submit', {});
+    await Promise.all([
+      assert.rejects(late, error => error.kind === 'OUTCOME_UNKNOWN' && error.context.detail === 'No answer in time'),
+      assert.rejects(queued, error => error.kind === 'RUNTIME_UNAVAILABLE' && error.outcome === 'not_applied'),
+    ]);
+    await assert.rejects(wire.call('jobs.submit'), error => error.outcome === 'not_applied' && /close before/.test(error.context.detail));
+    await wire.close();
+    assert.equal(await wire.call('molq.hello'), 'molq.hello');
+  } finally { await wire.close(); }
+});
+
+test('a call may take as long as it asks for', async () => {
+  const {callLimit} = await import('../dist/wire.js');
+  assert.equal(callLimit(130, {timeout_seconds: 600}), 615000);
+  assert.equal(callLimit(130, {timeout_seconds: 5}), 130000);
+  assert.equal(callLimit(1e9, {}), 2 ** 31 - 1);
+});
+
+test('a failed connection says why', async () => {
+  const {HttpWire} = await import('../dist/wire.js');
+  await assert.rejects(new HttpWire('http://127.0.0.1:9').call('molq.hello'), error => error.kind === 'RUNTIME_UNAVAILABLE' && error.context.detail.length > 0);
+  const missing = new StdioWire(['/no/such/molq']);
+  await assert.rejects(missing.call('molq.hello'), error => error.kind === 'RUNTIME_UNAVAILABLE' && /ENOENT/.test(error.context.detail));
+  await missing.close();
+});
+
+test('serve has a process group of its own and finishes after its client', {skip: process.platform === 'win32'}, async () => {
+  const wire = new StdioWire([process.execPath, '-e', `require('node:readline').createInterface({input:process.stdin}).on('line',line=>{const {id}=JSON.parse(line);console.log(JSON.stringify({jsonrpc:'2.0',id,result:process.pid}));});`]);
+  try {
+    const pid = await wire.call('molq.hello');
+    process.kill(-pid, 0); // It leads a group.
+  } finally { await wire.close(); }
+});
+
+test('the configuration in use names the executable, and must exist when it is named', async () => {
+  const {mkdtemp, mkdir, writeFile, rm} = await import('node:fs/promises');
+  const {tmpdir} = await import('node:os');
+  const {join} = await import('node:path');
+  const {submit} = await import('../dist/node.js');
+  const home = await mkdtemp(join(tmpdir(), 'molq-ts-home-'));
+  const before = {HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE};
+  Object.assign(process.env, {HOME: home, USERPROFILE: home});
+  const refused = async (options, pattern) => assert.rejects(submit('dev', options), error => error.kind === 'INVALID_INPUT' && pattern.test(error.message));
+  try {
+    await refused({config: join(home, 'none.json')}, /Cannot read/);
+    await refused({config: ''}, /nonempty path/);
+    await refused({registry: ''}, /nonempty path/);
+    await writeFile(join(home, 'c.yaml'), 'client:\n  executable: /opt/molq\n');
+    await refused({config: join(home, 'c.yaml')}, /JSON configuration/);
+    await mkdir(join(home, '.molcrafts', 'molq'), {recursive: true});
+    await writeFile(join(home, '.molcrafts', 'molq', 'config.json'), JSON.stringify({client: {executable: '/no/such/binary'}}));
+    const chosen = await submit('dev');
+    await assert.rejects(chosen.definition(), error => /no\/such\/binary/.test(error.context.detail));
+    await chosen.close();
+  } finally {
+    for (const [name, value] of Object.entries(before)) value === undefined ? delete process.env[name] : process.env[name] = value;
+    await rm(home, {recursive: true, force: true});
+  }
 });

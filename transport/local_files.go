@@ -19,7 +19,7 @@ func readLocalFile(ctx context.Context, path string, offset, limit int) ([]byte,
 	}
 	file, err := os.OpenFile(path, os.O_RDONLY|nonBlockingFileFlag(), 0)
 	if err != nil {
-		return nil, protocol.Fail("FILE_UNAVAILABLE", "Cannot read target file", map[string]any{"path": path})
+		return nil, protocol.Fail("FILE_UNAVAILABLE", "Cannot read target file", reasoned(path, err))
 	}
 	defer file.Close()
 	if err := regularHandle(ctx, file, path); err != nil {
@@ -49,7 +49,7 @@ func writeLocalStream(ctx context.Context, path string, input io.Reader, size in
 	if err := regularPath(ctx, path, true); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o777); err != nil {
 		return protocol.Fail("FILE_UNAVAILABLE", "Cannot write target file", map[string]any{"path": path})
 	}
 	if offset == nil {
@@ -66,11 +66,19 @@ func atomicLocalWrite(ctx context.Context, path string, input io.Reader, size in
 	if err := fileContext(ctx, path); err != nil {
 		return err
 	}
-	file, err := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	mode := os.FileMode(0o666) // The umask applies to a new file.
+	replaced, statErr := os.Stat(path)
+	if statErr == nil {
+		mode = 0o600
+	}
+	file, err := os.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return protocol.Fail("FILE_UNAVAILABLE", "Cannot write target file", map[string]any{"path": path})
 	}
 	_, copyErr := copyFileContent(file, input, size)
+	if copyErr == nil && statErr == nil {
+		copyErr = file.Chmod(keepOwner(temp, replaced))
+	}
 	closeErr := file.Close()
 	if copyErr != nil || closeErr != nil {
 		return protocol.Fail("FILE_UNAVAILABLE", "Cannot write complete target file", map[string]any{"path": path})
@@ -86,7 +94,7 @@ func atomicLocalWrite(ctx context.Context, path string, input io.Reader, size in
 
 func offsetLocalWrite(ctx context.Context, path string, input io.Reader, size int64, offset int) error {
 	flags := os.O_RDWR | os.O_CREATE | nonBlockingFileFlag()
-	file, err := os.OpenFile(path, flags, 0o600)
+	file, err := os.OpenFile(path, flags, 0o666)
 	if err != nil {
 		return protocol.Fail("FILE_UNAVAILABLE", "Cannot write target file", map[string]any{"path": path})
 	}
@@ -136,10 +144,26 @@ func regularPath(ctx context.Context, path string, allowMissing bool) error {
 	if allowMissing && os.IsNotExist(err) {
 		return nil
 	}
-	if err != nil || !info.Mode().IsRegular() {
-		return protocol.Fail("FILE_UNAVAILABLE", "Target path must be a regular file", map[string]any{"path": path})
+	if err != nil {
+		return protocol.Fail("FILE_UNAVAILABLE", "Target file is unavailable", reasoned(path, err))
+	}
+	if !info.Mode().IsRegular() {
+		context := map[string]any{"path": path}
+		if info.IsDir() {
+			context["reason"] = FileReasons[21]
+		}
+		return protocol.Fail("FILE_UNAVAILABLE", "Target path must be a regular file", context)
 	}
 	return fileContext(ctx, path)
+}
+
+// reasoned is the context of a failure on a path that may not exist.
+func reasoned(path string, err error) map[string]any {
+	context := map[string]any{"path": path}
+	if os.IsNotExist(err) {
+		context["reason"] = FileReasons[2]
+	}
+	return context
 }
 
 func regularHandle(ctx context.Context, file *os.File, path string) error {

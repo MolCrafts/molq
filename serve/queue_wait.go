@@ -29,7 +29,7 @@ func (s *Service) queueWait(ctx context.Context, params map[string]any) (any, er
 	history, historyErr := item.HistoryRange(ctx, since, until)
 	queue, queueErr := item.List(ctx, "")
 	release()
-	failures := []map[string]any{}
+	failures := append([]map[string]any{}, item.forgotten(since)...)
 	for _, err := range []error{historyErr, queueErr} {
 		if err != nil {
 			failures = append(failures, asData(err))

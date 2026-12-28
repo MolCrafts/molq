@@ -19,7 +19,7 @@ func presetCommand(client *caller, positionals []string, flags map[string][]stri
 	case (verb == "get" || verb == "remove") && len(positionals) == 2:
 		return client.Call("presets."+verb, map[string]any{"key": positionals[1]})
 	case verb == "set" && len(positionals) == 2:
-		value, err := readJSON(required(flags, "--value"))
+		value, err := readJSON(first(flags["--value"]))
 		if err != nil {
 			return nil, err
 		}

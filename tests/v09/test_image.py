@@ -87,3 +87,64 @@ def test_plan_and_build(image):
 def test_failures(image, arguments, kind):
     code, answer = image(*arguments)
     assert code != 0 and answer["error"]["data"]["kind"] == kind
+
+
+@pytest.mark.parametrize(
+    ("ending", "expected"),
+    [
+        (
+            "raise MolqError('INVALID_INPUT', 'bad', path=pathlib.Path('/x'))",
+            {"kind": "INVALID_INPUT", "context": {"path": "/x"}},
+        ),
+        ("return {'jobs': {1, 2}}", {"kind": "OUTCOME_UNKNOWN"}),
+        ("return {'jobs': [float('nan')]}", {"kind": "OUTCOME_UNKNOWN"}),
+    ],
+)
+def test_a_program_answers_also_what_json_cannot_hold(ending, expected):
+    script = (
+        "import pathlib\n"
+        "from molq._program import answer\n"
+        "from molq.errors import MolqError\n"
+        f"def call():\n    {ending}\n"
+        "answer(call, uncertain=True)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, timeout=30
+    )
+    error = json.loads(done.stdout)["error"]
+    assert done.returncode == 0
+    assert expected.items() <= error.items()
+
+
+def test_only_the_answer_reaches_stdout(tmp_path):
+    """Commands that a program starts write to the stdout they inherit."""
+    script = tmp_path / "noisy.py"
+    script.write_text(
+        "import os, subprocess\n"
+        "from molq.scheduler import main\n"
+        "print('imported')\n"
+        "class Noisy:\n"
+        "    def __init__(self, config): pass\n"
+        "    def query(self, ids):\n"
+        "        from molq.scheduler import Scheduler\n"
+        "        subprocess.run(['echo', 'child'], check=True)\n"
+        "        os.write(1, b'raw')\n"
+        "        done = Scheduler.run(self, ['id'])\n"
+        "        subprocess.run(['echo', 'child'], check=True)\n"
+        "        return [{'native_id': done.stdout, 'state': 'running'}]\n"
+        "main(Noisy)\n"
+    )
+    reply = {"returncode": 0, "stdout": "7", "stderr": ""}
+    lines = [{"config": {}, "ids": ["7"]}, reply]
+    done = subprocess.run(
+        [sys.executable, str(script), "query"],
+        input="".join(json.dumps(line) + "\n" for line in lines),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert [json.loads(line) for line in done.stdout.splitlines()] == [
+        {"run": {"argv": ["id"]}},
+        {"result": {"jobs": [{"native_id": "7", "state": "running"}]}},
+    ]
+    assert done.stderr.count("child") == 2 and "raw" in done.stderr

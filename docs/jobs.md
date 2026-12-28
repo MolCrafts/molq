@@ -132,6 +132,10 @@ spec = JobSpec(
 - The image needs an SSH server, `bash`, `ps`, `flock`, `taskset`, `lscpu` and
   `rsync`. An image that cannot be opened or lacks one of them fails its own job
   and no other.
+- If its machine does not answer, cancelling the job ends it and closes the
+  machine; the results are lost.
+- `cluster list` names the open machines of single jobs in `machine.jobs`, and
+  `cluster close --force` [closes them too](schedulers.md#open-and-close-the-machine).
 - Other clusters refuse such a job. `molq job submit --image` sets the image.
 
 ## MPI
@@ -175,12 +179,21 @@ dependent = JobSpec(
 Conditions are `after`, `after_success`, `after_failure`, and `after_started`.
 The scheduler must support the requested condition exactly; see [mappings](schedulers.md#scheduler-mappings).
 
+A job that molq holds back for a [budget](configuration.md#budgets) also stays
+`queued` while its cluster cannot be reached or the login to it has expired; the
+reason is the `error` in its `native_diagnostic`.
+
 Save `job.ref` after submission, or `collection.refs` for an array. Provide a
 `request_key` to make one submission recoverable across serve restarts. Repeat
 the same request and key to retrieve its receipt or reconcile with native
 evidence. An unresolved submission returns `OUTCOME_UNKNOWN` and repeating
-the key never resends it. Different parameters with the same key conflict.
+the key never resends it. molq goes on [searching for it](configuration.md#budgets)
+by itself. Different parameters with the same key conflict.
 Cancel keys remain scoped to one serve instance.
+
+Cancelling a Shell job sends TERM, and KILL ten seconds later to what is left of it.
+A job that was started on another machine of a shared file system can only be
+cancelled through that machine.
 
 ### Slurm job arrays
 
@@ -204,7 +217,9 @@ Use `job.requeue()` or `molq job requeue --ref @ref.json` for an explicit
 request on an incomplete Slurm job or individual array element. The native
 scheduler decides whether to accept it. Acceptance does not confirm that the
 job has restarted. Slurm may reset its submission time; use the new JobRef
-from `job list` or native history for the restarted incarnation.
+from `job list` or native history for the restarted incarnation. molq knows the
+restarted job by its native ID and run directory: it goes on following it, counts
+it in the [budgets](configuration.md#budgets) and saves its output.
 To rerun a finished array element, submit a new array with just the intended
 indices and a fresh request key.
 

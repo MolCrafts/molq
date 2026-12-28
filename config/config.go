@@ -2,7 +2,11 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,31 +49,67 @@ func DefaultPath() string {
 	return filepath.Join(home, ".molcrafts", "molq", "config.json")
 }
 
-// Load reads a JSON or YAML file. An empty path yields an empty file.
-func Load(path string) (File, error) {
+// Open reads the file that --config names, or the default file when it names
+// none. Only the default file may be missing: whoever names a file wants what is
+// in it, and must not get the default registry instead.
+func Open(explicit string) (File, string, error) {
+	path := explicit
 	if path == "" {
-		return File{}, nil
+		path = DefaultPath()
 	}
 	body, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return File{}, nil
-		}
-		return File{}, protocol.Fail("INVALID_INPUT", "Cannot read configuration file", map[string]any{"path": path})
+	if explicit == "" && errors.Is(err, fs.ErrNotExist) {
+		return File{}, path, nil
 	}
+	if err != nil {
+		return File{}, path, unreadable(path, err)
+	}
+	file, err := parse(path, body)
+	return file, path, err
+}
+
+func unreadable(path string, cause error) error {
+	return protocol.Fail("INVALID_INPUT", "Cannot read configuration file", map[string]any{"path": path, "detail": cause.Error()})
+}
+
+func parse(path string, body []byte) (File, error) {
+	var err error
 	var file File
+	// A field that molq does not have is a mistake that would be silent otherwise.
 	if strings.HasSuffix(path, ".yaml") || strings.HasSuffix(path, ".yml") {
-		err = yaml.Unmarshal(body, &file)
+		decoder := yaml.NewDecoder(bytes.NewReader(body))
+		decoder.KnownFields(true)
+		if err = decoder.Decode(&file); err == io.EOF {
+			err = nil // An empty document.
+		}
 	} else {
-		err = json.Unmarshal(body, &file)
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		decoder.DisallowUnknownFields()
+		if err = decoder.Decode(&file); err == nil {
+			if _, end := decoder.Token(); end != io.EOF {
+				err = errors.New("more than one JSON document")
+			}
+		}
 	}
 	if err != nil {
-		return File{}, protocol.Fail("INVALID_INPUT", "Cannot read configuration file", map[string]any{"path": path})
+		return File{}, unreadable(path, err)
 	}
 	if file.Settings != nil || file.Presets != nil || file.Projects != nil {
 		return File{}, protocol.Fail("INVALID_INPUT",
 			"settings, presets and projects are kept in the registry; set them with config.set, presets.set and projects.set, then remove them from this file",
 			map[string]any{"path": path})
 	}
+	file.Client.Executable = atHome(file.Client.Executable)
+	file.Client.Registry = atHome(file.Client.Registry)
 	return file, nil
+}
+
+// atHome reads the "~/" that a shell would expand on a command line.
+func atHome(path string) string {
+	rest, found := strings.CutPrefix(path, "~/")
+	home, err := os.UserHomeDir()
+	if !found || err != nil {
+		return path
+	}
+	return filepath.Join(home, rest)
 }

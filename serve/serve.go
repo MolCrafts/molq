@@ -21,6 +21,7 @@ type Service struct {
 	schedulers   map[string]*tracked
 	locks        map[string]chan struct{}
 	nativeSlots  chan struct{}
+	copySlots    chan struct{}
 	listeners    map[chan struct{}]struct{}
 	settings     map[string]any // the last known runtime settings
 	operations   map[string]*remembered
@@ -143,6 +144,6 @@ func recovered(where string, report func(error)) {
 	}
 	fmt.Fprintf(os.Stderr, "molq serve: panic in %s: %v\n%s", where, cause, debug.Stack())
 	if report != nil {
-		report(protocol.FailOutcome("INTERNAL_ERROR", "Serve operation failed; consult serve diagnostics", "unknown", nil))
+		report(unexpected())
 	}
 }

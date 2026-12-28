@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"time"
+
+	"github.com/MolCrafts/molq/protocol"
 )
 
 // Machine is a computer that the lifecycle of a Cluster opens. An empty State
@@ -22,9 +24,10 @@ type Machine struct {
 	// Requested is when the lifecycle accepted the request to open it. It tells
 	// one opening of the machine from the next.
 	Requested int64 `json:"requested,omitempty"`
-	// Reported is when the lifecycle first called it open, while molq cannot
-	// use it yet.
-	Reported int64 `json:"reported,omitempty"`
+	// Tried is the time spent on reaching it since the lifecycle called it open.
+	Tried Effort `json:"tried,omitzero"`
+	// Reason is why the lifecycle says that it is gone.
+	Reason string `json:"reason,omitempty"`
 	// Checked is when the lifecycle last answered.
 	Checked int64 `json:"checked,omitempty"`
 	// BusyUntil keeps every other caller away while one talks to the lifecycle.
@@ -38,6 +41,28 @@ type Machine struct {
 
 	stored sql.NullString // the text this value was read from
 }
+
+// Effort is how long somebody has really been trying something that fails. The
+// time while no process was there to try, or this computer slept, says nothing.
+type Effort struct {
+	Seconds int64 `json:"seconds"`
+	At      int64 `json:"at"` // when the last attempt ended
+}
+
+// The most that counts between two attempts.
+const effortPause = 2 * time.Minute
+
+// Add counts an attempt that began at start and ends now, and the pause before it.
+func (e Effort) Add(start time.Time) Effort {
+	spent := time.Since(start) // Stands still while the computer sleeps.
+	if e.At > 0 {
+		spent += min(max(0, time.Duration(start.Unix()-e.At)*time.Second), effortPause)
+	}
+	return Effort{Seconds: e.Seconds + int64(spent.Round(time.Second)/time.Second), At: time.Now().Unix()}
+}
+
+// Over reports that the time spent is longer than the limit.
+func (e Effort) Over(limit time.Duration) bool { return time.Duration(e.Seconds)*time.Second > limit }
 
 func machineRows(ctx context.Context, db queryer, where string, args ...any) ([]Machine, error) {
 	rows, err := db.QueryContext(ctx, `SELECT k.id, c.id, c.definition, m.record,
@@ -58,7 +83,7 @@ func machineRows(ctx context.Context, db queryer, where string, args ...any) ([]
 		if err := rows.Scan(&item.ID, &item.ClusterID, &definition, &stored, &ended); err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal([]byte(definition), &item.Definition); err != nil || item.Definition["lifecycle"] == nil {
+		if err := protocol.Unmarshal([]byte(definition), &item.Definition); err != nil || item.Definition["lifecycle"] == nil {
 			continue
 		}
 		if stored.Valid {

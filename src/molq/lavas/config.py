@@ -116,7 +116,7 @@ class LavasConfig:
         owner: The Lavas account (``/api_keys/verify`` username) the key must
             belong to. Nothing is opened or closed under another account.
         resource_group: Lavas resource group (machine pool).
-        user_group: Lavas user group (account) of the devbox.
+        user_group: Lavas user group (account) of the devbox; images need none.
         image: Image of the devbox, ``repo:tag``. It needs ``rsync`` and ``bash``.
         machine_type: Machine types to choose from, for example ``["G5090"]``.
         storage_types: Shared storage mounted in the devbox.
@@ -135,7 +135,7 @@ class LavasConfig:
             for ``https://`` URLs (Lavas API and Harbor), as the Lavas manual
             prescribes for the internal ``*.will`` services. Exclusive with
             ``ca_file`` and ``pin_sha256``.
-        timeout_seconds: Deadline of one HTTP request.
+        timeout_seconds: Deadline of one whole HTTP request.
         harbor: The internal Harbor registry.
         image_build: Settings of the ``lavas`` image preparer; ``None`` when
             the cluster builds no images.
@@ -144,7 +144,7 @@ class LavasConfig:
     api_key_env: str
     owner: str
     resource_group: str
-    user_group: str
+    user_group: str | None = None
     image: str | None = None
     machine_type: tuple[str, ...] = ()
     storage_types: tuple[str, ...] = ("all-flash",)
@@ -213,7 +213,7 @@ class LavasConfig:
             api_key_env=key_env,
             owner=text("owner") or "",
             resource_group=group,
-            user_group=text("user_group") or "",
+            user_group=text("user_group", required=False),
             image=text("image", required=False),
             machine_type=tuple(_strings(raw, "machine_type")),
             storage_types=tuple(_strings(raw, "storage_types", ["all-flash"])),

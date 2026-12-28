@@ -26,6 +26,9 @@ from molq.client.wire import Wire
         {"token": "header\nvalue"},
         {"token": "header\x00value"},
         {"registry_id": ""},
+        {"config": ""},
+        {"registry": ""},
+        {"registry": 42},
         {"registry_id": False},
     ],
 )

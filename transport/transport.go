@@ -4,12 +4,9 @@ package transport
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os/exec"
-	posixpath "path"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -72,8 +69,8 @@ func Create(definition map[string]any) Transport {
 	switch definition["kind"] {
 	case "ssh":
 		if at, ok := definition["connection"].(map[string]any); ok {
-			port, _ := at["port"].(float64)
-			return SSH{Address: Address{Host: word(at, "host"), User: word(at, "user"), Port: int(port),
+			port, _ := protocol.Int(at["port"])
+			return SSH{Address: Address{Host: word(at, "host"), User: word(at, "user"), Port: port,
 				ProxyJump: word(at, "proxy_jump"), IdentityFile: word(at, "identity_file"), Opening: word(definition, "opening")}}
 		}
 		return SSH{Alias: word(definition, "alias")}
@@ -106,10 +103,9 @@ func (Local) Run(ctx context.Context, argv []string, timeout time.Duration, inpu
 	cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...)
 	configureCommand(cmd)
 	cmd.WaitDelay = 2 * time.Second
-	var stdout, stderr bytes.Buffer
 	var exceeded atomic.Bool
-	cmd.Stdout = limitWriter{buf: &stdout, exceeded: &exceeded, cancel: cancel}
-	cmd.Stderr = limitWriter{buf: &stderr, exceeded: &exceeded, cancel: cancel}
+	stdout, stderr := captures(ctx, &exceeded, cancel)
+	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if hasInput {
 		cmd.Stdin = bytes.NewReader(input)
 	}
@@ -119,11 +115,12 @@ func (Local) Run(ctx context.Context, argv []string, timeout time.Duration, inpu
 		// The command exited, but a helper still owns an inherited output pipe.
 		// Stop only this command's process group; detached allocations own theirs.
 		_ = cmd.Cancel()
+		err = nil // It succeeded, and what it wrote is here.
 	}
 	if exceeded.Load() {
 		return Result{}, protocol.Fail("PARTIAL_FAILURE", "Command output exceeds bounded frame size", map[string]any{"command": argv[0], "limit": outputLimit, "dispatched": dispatched})
 	}
-	if runCtx.Err() != nil {
+	if err != nil && runCtx.Err() != nil {
 		message := "Target command cancelled"
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 			message = "Target command deadline exceeded"
@@ -167,79 +164,36 @@ func (s SSH) Write(ctx context.Context, path string, data []byte, offset *int) e
 	return writeRemote(ctx, s, path, data, offset)
 }
 
-func readRemote(ctx context.Context, s Transport, path string, offset, limit int) ([]byte, error) {
-	if offset < 0 || limit < 0 || limit > fileChunkLimit {
-		return nil, protocol.Fail("INVALID_INPUT", "Invalid target file range", nil)
-	}
-	if limit == 0 {
-		return []byte{}, nil
-	}
-	// Read an aligned window using only portable dd operands. Slice the
-	// leading/trailing blocks locally to retain exact byte offset semantics.
-	blockSize := min(fileBlockSize, limit)
-	prefix := offset % blockSize
-	blocks := (prefix + limit + blockSize - 1) / blockSize
-	result, err := s.Run(ctx, []string{"dd", "if=" + path, fmt.Sprintf("bs=%d", blockSize), fmt.Sprintf("skip=%d", offset/blockSize), fmt.Sprintf("count=%d", blocks)}, 30*time.Second, nil, false)
-	if err != nil {
-		return nil, err
-	}
-	if result.ReturnCode != 0 {
-		return nil, protocol.Fail("FILE_UNAVAILABLE", "Cannot read remote target file", map[string]any{"path": path})
-	}
-	start := min(prefix, len(result.Stdout))
-	end := min(start+limit, len(result.Stdout))
-	return result.Stdout[start:end], nil
+// Quote makes one word for a POSIX shell, and for rsync, which reads quotes but
+// no backslash in --rsh.
+func Quote(word string) string {
+	return "'" + strings.ReplaceAll(word, "'", `'"'"'`) + "'"
 }
 
-func writeRemote(ctx context.Context, s Transport, path string, data []byte, offset *int) error {
-	parent := posixpath.Dir(path)
-	var nonce [8]byte
-	_, _ = rand.Read(nonce[:])
-	temp := path + "." + hex.EncodeToString(nonce[:]) + ".tmp"
-	q := func(value string) string { return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'" }
-	script := fmt.Sprintf("umask 077; mkdir -p -- %s && cat > %s && mv -f -- %s %s", q(parent), q(temp), q(temp), q(path))
-	if offset != nil {
-		if *offset < 0 {
-			return protocol.Fail("INVALID_INPUT", "Invalid target file offset", nil)
-		}
-		blockSize := 1
-		if *offset%fileBlockSize == 0 {
-			blockSize = fileBlockSize
-		}
-		script = fmt.Sprintf("umask 077; mkdir -p -- %s && dd of=%s bs=%d seek=%d conv=notrunc", q(parent), q(path), blockSize, *offset/blockSize)
-	}
-	result, err := s.Run(ctx, []string{"sh", "-c", script}, 30*time.Second, data, true)
-	if err != nil {
-		if failure, ok := err.(*protocol.Error); ok && failure.Context["dispatched"] == true {
-			return protocol.FailOutcome("OUTCOME_UNKNOWN", "Target file write outcome is uncertain", "unknown", failure.Context)
-		}
-		return err
-	}
-	if result.ReturnCode != 0 {
-		return protocol.FailOutcome("FILE_UNAVAILABLE", "Cannot write remote target file", "unknown", map[string]any{"path": path})
-	}
-	return nil
-}
-
+// shellJoin spells argv for the login shell of the target, whichever it is. csh
+// ends a quoted word at a newline and replaces "!" even inside quotes, and fish
+// reads backslashes there. A command line with any of these is sent encoded, to
+// be decoded and run by sh.
 func shellJoin(argv []string) string {
 	parts := make([]string, len(argv))
 	for i, arg := range argv {
-		parts[i] = "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
+		parts[i] = Quote(arg)
 	}
-	return strings.Join(parts, " ")
+	line := strings.Join(parts, " ")
+	if !strings.ContainsFunc(strings.Join(argv, ""), special) {
+		return line
+	}
+	var encoded strings.Builder
+	for _, char := range []byte(line) {
+		if special(rune(char)) {
+			fmt.Fprintf(&encoded, `\0%03o`, char)
+		} else {
+			encoded.WriteByte(char)
+		}
+	}
+	return `sh -c 'eval "$(printf %b "$1")"' sh '` + encoded.String() + "'"
 }
 
-type limitWriter struct {
-	buf      *bytes.Buffer
-	exceeded *atomic.Bool
-	cancel   context.CancelFunc
-}
-
-func (w limitWriter) Write(p []byte) (int, error) {
-	if w.buf.Len()+len(p) > outputLimit {
-		w.exceeded.Store(true)
-		w.cancel()
-		return 0, protocol.Fail("PARTIAL_FAILURE", "Command output exceeds bounded frame size", map[string]any{"limit": outputLimit})
-	}
-	return w.buf.Write(p)
+func special(char rune) bool {
+	return char < ' ' || char == '\'' || char == '\\' || char == '!' || char == 0x7f
 }

@@ -50,19 +50,20 @@ def add_programs(defs):
             obj({"error": ref("ErrorData")}, ["error"]),
         ]
     }
-    # What an image program prints. An image is named by digest; a tag may say
-    # where to pull it from.
+    # An image is named by digest; a tag may say where to pull it from.
+    defs["ImageReference"] = {
+        "type": "string",
+        "maxLength": 512,
+        "pattern": "^[^\\s@]+/[^\\s@]+@sha256:[0-9a-f]{64}$",
+    }
+    # What an image program prints.
     defs["ImageReply"] = {
         "oneOf": [
             obj(
                 {
                     "result": obj(
                         {
-                            "reference": {
-                                "type": "string",
-                                "maxLength": 512,
-                                "pattern": "^[^\\s@]+/[^\\s@]+@sha256:[0-9a-f]{64}$",
-                            },
+                            "reference": ref("ImageReference"),
                             "details": {"type": "object"},
                         }
                     )
@@ -103,7 +104,7 @@ def add_programs(defs):
             "state": defs["JobSnapshot"]["properties"]["state"],
             "raw_state": string,
             "exit_code": {"type": "integer"},
-            "failure_reason": string,
+            "failure_reason": ref("FailureReason"),
             "workdir": file_path,
             "submitted_at": time,
             "started_at": time,

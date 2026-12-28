@@ -16,7 +16,7 @@ with tempfile.TemporaryDirectory() as directory:
         return job
 
     try:
-        job = hello("molq 0.9.0")
+        job = hello("hello molq")
         print(json.dumps(job.wait(timeout=10), ensure_ascii=False))
         print(json.dumps(job.logs(), ensure_ascii=False))
     finally:

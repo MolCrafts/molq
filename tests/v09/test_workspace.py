@@ -4,7 +4,15 @@ import sys
 
 import pytest
 
-from molq import ArtifactManifest, Catalog, Molq, Path, Workspace
+from molq import (
+    ArtifactManifest,
+    Catalog,
+    Molq,
+    MolqError,
+    OutputPath,
+    Path,
+    Workspace,
+)
 
 
 def test_workspace_requires_cluster_root_and_rejects_upward_paths():
@@ -59,8 +67,21 @@ def test_workspace_upload_and_download_a_named_output(tmp_path):
         root = f"box:{tmp_path}/run"
         workspace = Workspace(Path(root, molq=mq))
         workspace.ensure()
-        with pytest.raises(ValueError, match="same Molq client"):
-            workspace.upload(Path(local, molq=Molq()), "results", "-a")
+        # A cluster name means something else in another registry.
+        with Molq(registry=tmp_path / "other.db") as other:
+            other.clusters.register(name="box", scheduler="shell")
+            foreign = Path(f"box:{local}", molq=other)
+            with pytest.raises(MolqError) as caught:
+                workspace.upload(foreign, "results", "-a", directory=True)
+            assert caught.value.kind == "REGISTRY_MISMATCH"
+            data = ArtifactManifest({"data": OutputPath("data.txt")})
+            chosen = data.resolve(Path(f"box:{local}", molq=mq), select=("data",))
+            with pytest.raises(MolqError) as caught:
+                chosen.download(Path(f"box:{tmp_path}/other", molq=other))
+            assert caught.value.kind == "REGISTRY_MISMATCH"
+        with Molq(registry=registry) as same:
+            bound = Path(f"box:{local}", molq=same)
+            assert workspace.upload(bound, "again", "-a")["outcome"] == "applied"
         assert workspace.upload(Path(local), "results", "-a")["outcome"] == "applied"
         workspace.path("results/catalog.json").write_text(
             '{"out":{"chosen":"data.txt","other":"keep.txt"}}'

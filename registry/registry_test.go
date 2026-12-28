@@ -212,7 +212,7 @@ func TestTheRegistryInUseIsUpgraded(t *testing.T) {
 		if err != nil || len(rows) != 1 || rows[0].ID != "molq-now" || rows[0].State != Active || rows[0].CPUs != 2 || string(rows[0].Record) != `{"lost":true}` {
 			t.Fatalf("jobs = %+v, %v", rows, err)
 		}
-		tables, err := columns(reg.db)
+		tables, err := columns(t.Context(), reg.db)
 		if err != nil || !sameTables(tables, currentTables) {
 			t.Fatalf("tables = %v, %v", tables, err)
 		}

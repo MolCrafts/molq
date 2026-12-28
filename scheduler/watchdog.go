@@ -1,8 +1,10 @@
 package scheduler
 
-import "strconv"
+import (
+	"strconv"
 
-import "github.com/MolCrafts/molq/protocol"
+	"github.com/MolCrafts/molq/protocol"
+)
 
 // The GPU watchdog runs inside the allocation script, beside the plan, and
 // ends with it. It is not a molq service: serve never polls it. It writes two
@@ -43,8 +45,7 @@ molq_wd_stop() {
   exit 0
 }
 molq_wd_terminate() {
-  trap - TERM
-  local group
+  local group before
   group=$(ps -o pgid= -p "$$" 2>/dev/null | tr -d '[:space:]')
   if [ "$group" != "$$" ]; then
     molq_wd_state=idle molq_wd_reason="terminate unavailable: job script does not lead its process group"
@@ -53,7 +54,10 @@ molq_wd_terminate() {
   fi
   molq_wd_state=terminated
   molq_wd_verdict
+  before=$(molq_members "$$")
+  trap '' TERM
   kill -TERM -- -"$$"
+  molq_kill_rest "$$" "$(exec sh -c 'echo "$PPID"')" "$before" # BASHPID needs bash 4
 }
 molq_wd_sample() {
   local now index uuid util used total rows=0
@@ -125,7 +129,7 @@ func watchdogRun(execution map[string]any, root string) []string {
 		" molq_wd_idle_for=" + intText(gpu["idle_seconds"]) +
 		" molq_wd_action=" + quote(stringField(gpu["action"]))
 	return []string{
-		watchdogFunctions,
+		processFunctions + watchdogFunctions,
 		settings,
 		// A requeued attempt starts with fresh evidence.
 		"rm -f -- gpu watchdog watchdog.tmp watchdog.sample",

@@ -123,7 +123,8 @@ npm --prefix sdk/typescript test
 
 The Go tests cover the service, including the scheduler mappings against
 command fixtures and real local shell execution; the Python tests cover the
-client. The RPC schema is declared in `tools/build_contract.py`; the contract
+client. The RPC schema is declared in `tools/build_contract.py` and the
+`tools/contract_*.py` beside it; the contract
 file, the Python wire types, the asynchronous Python client and the TypeScript
 types are generated, and `uv run python tools/check_generated.py` fails when a
 generated file is out of date.

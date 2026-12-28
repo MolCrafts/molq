@@ -115,9 +115,10 @@ func (r *Registry) ClusterJobs(ctx context.Context, cluster string, since time.T
 	return jobRows(ctx, r.db, "cluster_id=? AND (state<>'ended' OR changed_at>=?)", cluster, since.Unix())
 }
 
-// EndedJobs returns some of the jobs that ended before the given time.
-func (r *Registry) EndedJobs(ctx context.Context, before time.Time) ([]Job, error) {
-	return jobRows(ctx, r.db, "seq IN (SELECT seq FROM jobs WHERE state='ended' AND changed_at<? LIMIT 1000)", before.Unix())
+// EndedJobs returns the next jobs that ended before the given time. after is the
+// Seq of the last one seen, so that jobs which have to stay hide no other.
+func (r *Registry) EndedJobs(ctx context.Context, before time.Time, after int64) ([]Job, error) {
+	return jobRows(ctx, r.db, "seq IN (SELECT seq FROM jobs WHERE state='ended' AND changed_at<? AND seq>? ORDER BY seq LIMIT 1000)", before.Unix(), after)
 }
 
 // Turn is what the queue does next: start one waiting entry, or change one
@@ -220,11 +221,7 @@ func (r *Registry) DropJobs(ctx context.Context, ids ...string) error {
 
 // StoreOutput keeps what a job wrote, by file name, compressed.
 func (r *Registry) StoreOutput(ctx context.Context, id string, files map[string][]byte) error {
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+	packs := map[string][]byte{} // Made before anybody has to wait for this transaction.
 	for name, data := range files {
 		var packed bytes.Buffer
 		writer := gzip.NewWriter(&packed)
@@ -234,11 +231,26 @@ func (r *Registry) StoreOutput(ctx context.Context, id string, files map[string]
 		if err := writer.Close(); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO job_output VALUES (?, ?, ?) ON CONFLICT(job_id, name) DO UPDATE SET data=excluded.data", id, name, packed.Bytes()); err != nil {
+		packs[name] = packed.Bytes()
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for name, packed := range packs {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO job_output VALUES (?, ?, ?) ON CONFLICT(job_id, name) DO UPDATE SET data=excluded.data", id, name, packed); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
+}
+
+// HasOutput reports whether some output of a job is stored.
+func (r *Registry) HasOutput(ctx context.Context, id string) (bool, error) {
+	var count int
+	err := r.db.QueryRowContext(ctx, "SELECT count(*) FROM job_output WHERE job_id=?", id).Scan(&count)
+	return count > 0, err
 }
 
 // Output returns a part of one stored file, or os.ErrNotExist.

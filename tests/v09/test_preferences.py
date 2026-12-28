@@ -12,7 +12,7 @@ from molq import AsyncMolq, JobSpec, Molq, MolqError, Resources, Scheduling
 
 
 def test_preference_handles_map_onto_rpc(tmp_path):
-    with Molq(registry=tmp_path / "registry.db", config=tmp_path / "config.json") as mq:
+    with Molq(registry=tmp_path / "registry.db") as mq:
         hpc = mq.clusters.register(name="hpc", scheduler="slurm")
         mq.presets.set(
             "gpu",
@@ -57,9 +57,7 @@ def test_queue_wait_reaches_the_scheduler(tmp_path):
 
 def test_async_preference_handles(tmp_path):
     async def scenario():
-        async with AsyncMolq(
-            registry=tmp_path / "registry.db", config=tmp_path / "config.json"
-        ) as mq:
+        async with AsyncMolq(registry=tmp_path / "registry.db") as mq:
             hpc = await mq.clusters.register(name="hpc", scheduler="slurm")
             await mq.presets.set("long", scheduling=Scheduling(qos="long"))
             assert (await mq.presets.get("long")) == {"scheduling": {"qos": "long"}}

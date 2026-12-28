@@ -95,7 +95,7 @@ func (s *Service) queryCluster(ctx context.Context, id string, refs []map[string
 		}
 		failure = err
 	}
-	if failure != nil && len(rest) == len(refs) {
+	if failure != nil && len(jobs) == 0 {
 		return unavailableSnapshots(refs, failure)
 	}
 	values := make([]map[string]any, 0, len(refs))
@@ -128,57 +128,90 @@ func (s *Service) queryCluster(ctx context.Context, id string, refs []map[string
 	return Collection(values, failures)
 }
 
-func (s *Service) listCluster(ctx context.Context, name, project, projectScope string) (map[string]any, []map[string]any, error) {
+// listCluster returns the snapshots of the unfinished jobs, and what kept it from
+// seeing others.
+func (s *Service) listCluster(ctx context.Context, name, project, projectScope string) (map[string]any, []map[string]any, []map[string]any, error) {
 	cluster, item, err := s.cluster(name)
 	if err != nil {
-		return nil, nil, err
-	}
-	id, _ := cluster["id"].(string)
-	release, err := s.acquire(ctx, id)
-	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if project == "" && projectScope != "" {
-		release()
-		return nil, nil, protocol.Fail("INVALID_INPUT", "project_scope requires project_root", nil)
+		return nil, nil, nil, protocol.Fail("INVALID_INPUT", "project_scope requires project_root", nil)
 	}
-	if project != "" {
-		project, err = s.resolveProject(ctx, cluster, project, projectScope)
-		if err != nil {
-			release()
-			return nil, nil, err
-		}
-	}
-	jobs, err := item.List(ctx, project)
-	release()
+	jobs, listErr, err := s.listJobs(ctx, cluster, item, project, projectScope)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
+	}
+	var failures []map[string]any
+	if listErr != nil {
+		failures = append(failures, asData(listErr))
 	}
 	values := make([]map[string]any, 0, len(jobs))
 	for _, job := range jobs {
-		if project != "" {
-			actual := job.ProjectRoot
-			if job.Workdir != nil && actual == "" {
-				actual, _ = scheduler.RunLocation(*job.Workdir)
-			}
-			if actual != project {
-				continue
-			}
-		}
 		if job.Incarnation == "" {
-			return nil, nil, protocol.Fail("JOB_IDENTITY_UNVERIFIABLE", "Queue entry lacks stable native submit identity", nil)
+			failures = append(failures, protocol.Fail("JOB_IDENTITY_UNVERIFIABLE", "Queue entry lacks stable native submit identity", map[string]any{"native_id": job.NativeID}).Data())
+			continue
 		}
 		ref, err := s.ref(cluster, job)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
-		value := Snapshot(ref, &job, nil)
-		values = append(values, value)
+		values = append(values, Snapshot(ref, &job, nil))
 	}
 	for _, value := range values {
 		s.obs.Remember(value)
 	}
-	return cluster, values, nil
+	return cluster, values, failures, nil
+}
+
+// listJobs asks for the unfinished jobs of one project, or of all. partial says
+// why some are missing from an answer that has others.
+func (s *Service) listJobs(ctx context.Context, cluster map[string]any, item *tracked, project, scope string) (jobs []scheduler.Job, partial, err error) {
+	release, err := s.acquire(ctx, stringField(cluster["id"]))
+	if err != nil {
+		return nil, nil, err
+	}
+	defer release()
+	projects := []string{""}
+	if project != "" {
+		if projects, err = s.listedProjects(ctx, cluster, project, scope); err != nil {
+			return nil, nil, err
+		}
+	}
+	for _, project := range projects {
+		found, err := item.List(ctx, project)
+		if err != nil {
+			partial = err
+		}
+		for _, job := range found {
+			actual := job.ProjectRoot
+			if job.Workdir != nil && actual == "" {
+				actual, _ = scheduler.RunLocation(*job.Workdir)
+			}
+			if project == "" || actual == project {
+				jobs = append(jobs, job)
+			}
+		}
+	}
+	if partial != nil && len(jobs) == 0 {
+		return nil, nil, partial
+	}
+	return jobs, partial, nil
+}
+
+// listedProjects returns the paths a project may have in the records. A job with
+// its own machine has the physical path on this computer; the others of such a
+// Cluster have the path as it was given.
+func (s *Service) listedProjects(ctx context.Context, cluster map[string]any, project, scope string) ([]string, error) {
+	resolved, err := s.resolveProject(ctx, cluster, project, scope)
+	if err != nil || !hasLifecycle(cluster) {
+		return []string{resolved}, err
+	}
+	physical, err := s.resolveProject(ctx, nil, project, scope)
+	if err != nil || physical == resolved {
+		return []string{resolved}, nil // There need not be such a directory here.
+	}
+	return []string{resolved, physical}, nil
 }
 
 func (s *Service) query(ctx context.Context, method string, params map[string]any) (any, error) {
@@ -198,12 +231,19 @@ func (s *Service) query(ctx context.Context, method string, params map[string]an
 		}
 		jobs, err := item.HistoryRange(ctx, since, until)
 		release()
+		failures := item.forgotten(since)
 		if err != nil {
-			return nil, err
+			if len(jobs) == 0 {
+				return nil, err
+			}
+			failures = append(failures, asData(err))
 		}
 		result := historyResult(jobs, func(job scheduler.Job) (map[string]any, error) {
 			return s.ref(cluster, job)
-		}, params, since, until)
+		}, params, since, until, failures...)
+		if item.onlyRecorded() {
+			mapValue(result["query"])["source"] = "registry"
+		}
 		return result, nil
 	}
 	var refs []map[string]any
@@ -213,11 +253,19 @@ func (s *Service) query(ctx context.Context, method string, params map[string]an
 		}
 	}
 	var cluster map[string]any
-	if name := stringField(params["cluster"]); name != "" && method == "jobs.observe" {
+	if name := stringField(params["cluster"]); name != "" {
 		var err error
 		cluster, err = s.Registry.Get(name)
 		if err != nil {
 			return nil, err
+		}
+	}
+	for _, ref := range refs {
+		if err := s.checkRef(ref); err != nil {
+			return nil, err
+		}
+		if cluster != nil && ref["cluster_id"] != cluster["id"] {
+			return nil, protocol.Fail("INVALID_INPUT", "JobRef belongs to another Cluster than the request names", map[string]any{"native_id": ref["native_id"]})
 		}
 	}
 	scope := mustJSON(map[string]any{"cluster": clusterID(cluster), "refs": refKeys(refs), "project_root": params["project_root"], "project_scope": params["project_scope"]})
@@ -244,11 +292,48 @@ func (s *Service) query(ctx context.Context, method string, params map[string]an
 	if changes, _ := observed["changes"].([]map[string]any); len(changes) > 0 {
 		s.Notify()
 	}
+	if params["changes_only"] == true {
+		observed["snapshots"] = []map[string]any{}
+	}
 	return observed, nil
 }
 
+// listPage returns the jobs of one answer. With limit or after they come in the
+// order of their keys, and next_after says where the next page starts. A page
+// also ends where the frame would be full.
+func listPage(values, failures []map[string]any, params map[string]any) map[string]any {
+	result := Collection(values, failures)
+	result["next_after"] = nil
+	limit, paged := protocol.Int(params["limit"])
+	after := stringField(params["after"])
+	if !paged && after == "" {
+		return result
+	}
+	key := func(value map[string]any) string {
+		ref := mapValue(value["ref"])
+		return stringField(ref["native_id"]) + " " + stringField(ref["incarnation"])
+	}
+	rest := []map[string]any{}
+	for _, value := range values {
+		if key(value) > after {
+			rest = append(rest, value)
+		}
+	}
+	sort.Slice(rest, func(i, j int) bool { return key(rest[i]) < key(rest[j]) })
+	size := 0
+	for i, value := range rest {
+		size += len(mustJSON(value))
+		if i > 0 && (paged && i == limit || size > answerBytes) {
+			rest, result["next_after"] = rest[:i], key(rest[i-1])
+			break
+		}
+	}
+	result["snapshots"] = rest
+	return result
+}
+
 func (s *Service) observeCluster(ctx context.Context, cluster map[string]any, scope string, params map[string]any) (map[string]any, error) {
-	_, values, err := s.listCluster(ctx, stringField(cluster["id"]), stringField(params["project_root"]), stringField(params["project_scope"]))
+	_, values, failures, err := s.listCluster(ctx, stringField(cluster["id"]), stringField(params["project_root"]), stringField(params["project_scope"]))
 	if err != nil {
 		return nil, err
 	}
@@ -258,23 +343,21 @@ func (s *Service) observeCluster(ctx context.Context, cluster map[string]any, sc
 	}
 	var missing []map[string]any
 	if cursor := stringField(params["cursor"]); cursor != "" {
-		if baselineScope, items, ok := s.obs.Baseline(cursor); ok && baselineScope == scope {
-			for identity, value := range items {
-				if !known[identity] {
-					missing = append(missing, mapValue(value["ref"]))
-				}
+		for identity, ref := range s.obs.Tracked(cursor, scope) {
+			if !known[identity] {
+				missing = append(missing, ref)
 			}
 		}
 	}
 	if len(missing) == 0 {
-		return Collection(values, nil), nil
+		return Collection(values, failures), nil
 	}
 	result, err := s.many(ctx, missing, stringField(params["consistency"]), params)
 	if err != nil {
 		return nil, err
 	}
 	values = append(values, result["snapshots"].([]map[string]any)...)
-	failures := mapValue(result["coverage"])["errors"].([]map[string]any)
+	failures = append(failures, mapValue(result["coverage"])["errors"].([]map[string]any)...)
 	return Collection(values, failures), nil
 }
 

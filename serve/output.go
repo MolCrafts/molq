@@ -9,6 +9,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MolCrafts/molq/lifecycle"
@@ -22,7 +23,7 @@ const (
 	// where the job ran until its record goes. One answer of a Transport holds
 	// this much and the names.
 	outputLimit = 768 << 10
-	// How long molq tries to bring in the output of a finished job.
+	// How long molq keeps trying to bring in the output of a finished job.
 	collectLimit  = 24 * time.Hour
 	pruneInterval = time.Hour
 )
@@ -36,7 +37,7 @@ var settleTime = time.Minute
 // Scheduler of this job reads. Anything else there belongs to the user.
 const (
 	outputFiles = "stdout stderr gpu watchdog"
-	ownFiles    = outputFiles + " launch launch.tmp exit exit.tmp allocation allocation.tmp timeout watchdog.tmp watchdog.sample"
+	ownFiles    = outputFiles + " launch launch.tmp exit exit.tmp allocation allocation.tmp timeout watchdog.tmp watchdog.sample scheduler.log"
 )
 
 // inRun enters a run directory, and only a physical one.
@@ -54,7 +55,8 @@ for d do
     [ ! -L "$f" ] && [ -f "$f" ] || continue
     size=$(($(wc -c < "$f"))) || exit 1
     if [ "$size" -gt "$room" ]; then printf '%s %s -\n' "$f" "$size"; continue; fi
-    room=$((room - size)); printf '%s %s +\n' "$f" "$size"; head -c "$size" "$f" || exit 1
+    room=$((room - size)); printf '%s %s +\n' "$f" "$size"
+    [ "$size" -eq 0 ] || head -c "$size" "$f" || exit 1 # BSD head refuses 0
   done
 done`
 
@@ -117,7 +119,7 @@ func (b *tracked) readOutput(ctx context.Context, row registry.Job, record jobRe
 		data, err := runFileScript(ctx, b.runner(row), false, row.Directory, readOutputScript,
 			append([]string{row.Directory, strconv.Itoa(outputLimit), strings.Join(want, " ")}, record.folders()...)...)
 		if err != nil {
-			return nil, nil, gone(err)
+			return nil, nil, err
 		}
 		want = nil
 		for len(data) > 0 {
@@ -191,22 +193,27 @@ func (s *Service) collectJob(ctx context.Context, row registry.Job) bool {
 		return true
 	}
 	_, item, err := s.cluster(row.ClusterID)
-	if err != nil {
+	if clusterGone(err) {
+		record.incomplete(err)
 		_, _ = s.moveJob(ctx, row, registry.Ended, record)
 		return true
 	}
-	if !item.receipts() && time.Since(row.ChangedAt) < settleTime {
+	if err != nil {
+		return false
+	}
+	if !item.Receipts() && time.Since(row.ChangedAt) < settleTime {
 		return true
 	}
 	if item.machine != nil {
 		if machine, err := s.Registry.Machine(ctx, row.Machine); err != nil || machine.State != lifecycle.Open {
 			if err == nil {
+				record.incomplete(machineLost(machine))
 				_, _ = s.moveJob(ctx, row, registry.Ended, record)
 			}
 			return true
 		}
 	}
-	limit := 2 * time.Minute
+	start, limit := time.Now(), 2*time.Minute
 	if row.Alone() {
 		limit += copyLimit
 	}
@@ -218,6 +225,16 @@ func (s *Service) collectJob(ctx context.Context, row registry.Job) bool {
 	}
 	defer release()
 	files, large, err := item.readOutput(jobCtx, row, record)
+	if missing := gone(err) != err; missing {
+		// Or a crash came between removing the files and writing that down.
+		if stored, storeErr := s.Registry.HasOutput(jobCtx, row.ID); storeErr == nil && !stored {
+			record.incomplete(protocol.Fail("FILE_UNAVAILABLE", "The run directory was missing when the output was to be saved", map[string]any{"path": row.Directory}))
+			record.Left = true // It may come back, like a filesystem that is mounted again.
+			_, _ = s.moveJob(ctx, row, registry.Ended, record)
+			return true
+		}
+		err = nil
+	}
 	if err == nil {
 		err = s.Registry.StoreOutput(jobCtx, row.ID, files)
 	}
@@ -231,49 +248,183 @@ func (s *Service) collectJob(ctx context.Context, row registry.Job) bool {
 	if item.machine != nil {
 		limit = furnishLimit // It costs something while it is open.
 	}
-	if err != nil && time.Since(row.ChangedAt) < limit {
-		return !protocol.Transient(err)
+	if err != nil {
+		if ctx.Err() != nil {
+			return false // serve is stopping, and this was no attempt.
+		}
+		if record.Saving = record.Saving.Add(start); !record.Saving.Over(limit) {
+			_, _ = s.moveJob(ctx, row, registry.Finished, record)
+			return !later(err)
+		}
 	}
 	record.Left = len(large) > 0 || err != nil
-	for id, job := range record.Final {
-		if err != nil { // What the job left may be incomplete: say so.
-			job.NativeDiagnostic = map[string]any{"error": asData(err)}
-			record.Final[id] = job
-		}
+	if err != nil {
+		record.incomplete(err)
 	}
 	_, _ = s.moveJob(ctx, row, registry.Ended, record)
 	return true
 }
 
+// machineLost says what became of the machine of a job.
+func machineLost(machine registry.Machine) error {
+	context := map[string]any{}
+	if machine.Reason != "" {
+		context["reason"] = machine.Reason
+	}
+	return protocol.Fail("TRANSPORT_UNAVAILABLE", "The machine closed before the output of the job was saved", context)
+}
+
+// incomplete says in the end of a job why its output may be missing.
+func (r *jobRecord) incomplete(reason error) {
+	for id, job := range r.Final {
+		diagnostic := cloneMap(job.NativeDiagnostic)
+		diagnostic["error"] = asData(reason)
+		job.NativeDiagnostic = diagnostic
+		r.Final[id] = job
+	}
+}
+
+// lostOutput returns what incomplete wrote about one member, or nil.
+func (r jobRecord) lostOutput(id string) map[string]any {
+	return mapValue(r.Final[id].NativeDiagnostic["error"])
+}
+
 // prune deletes the records of jobs that ended long ago, with their output and
-// what is left of their files.
+// what is left of their files. It asks their hosts in the background, so that no
+// waiting job waits for one that is gone.
 func (q *jobQueue) prune(ctx context.Context) {
-	if time.Since(q.pruned) < pruneInterval {
+	if time.Since(q.pruned) < pruneInterval || !q.pruning.TryLock() {
 		return
 	}
 	q.pruned = time.Now()
-	s := q.service
-	rows, err := s.Registry.EndedJobs(ctx, time.Now().Add(-jobRetention))
+	q.calls.Go(func() {
+		defer q.pruning.Unlock()
+		defer recovered("deleting old records", nil)
+		unreachable := map[string]bool{}
+		for last := int64(0); ctx.Err() == nil; {
+			rows, err := q.service.Registry.EndedJobs(ctx, time.Now().Add(-jobRetention), last)
+			if err != nil || len(rows) == 0 {
+				return
+			}
+			last = rows[len(rows)-1].Seq
+			q.service.pruneJobs(ctx, rows, unreachable)
+		}
+	})
+}
+
+// pruneJobs asks no Cluster again that did not answer; unreachable has those.
+func (s *Service) pruneJobs(ctx context.Context, rows []registry.Job, unreachable map[string]bool) {
+	needed, err := s.dependedOn(ctx)
 	if err != nil {
 		return
 	}
 	var ids []string
+	groups, clusters := map[string][]registry.Job{}, []string{}
 	for _, row := range rows {
 		record, err := readJobRecord(row)
-		if err == nil && record.Left {
-			if _, item, err := s.cluster(row.ClusterID); err == nil {
-				if release, err := s.acquire(ctx, row.ClusterID); err == nil {
-					err = item.removeFiles(ctx, row, record, nil)
-					release()
-					if protocol.Transient(err) && time.Since(row.ChangedAt) < 2*jobRetention {
-						continue // Out of reach now; tried again for as long as it was kept.
-					}
-				}
+		switch {
+		case needed[row.ID]:
+		case err != nil || !record.Left:
+			ids = append(ids, row.ID)
+		default:
+			if groups[row.ClusterID] == nil {
+				clusters = append(clusters, row.ClusterID)
+			}
+			groups[row.ClusterID] = append(groups[row.ClusterID], row)
+		}
+	}
+	var mu sync.Mutex
+	runBatches(len(clusters), func(i int) {
+		mu.Lock()
+		silent := unreachable[clusters[i]]
+		mu.Unlock()
+		var done []string
+		for _, row := range groups[clusters[i]] {
+			over := false
+			if !silent {
+				record, _ := readJobRecord(row)
+				over, silent = s.clearLeft(ctx, row, record)
+			}
+			// A host out of reach has as long again as the record was kept.
+			if over || (silent && ctx.Err() == nil && time.Since(row.ChangedAt) >= 2*jobRetention) {
+				done = append(done, row.ID)
 			}
 		}
-		ids = append(ids, row.ID)
-	}
+		mu.Lock()
+		defer mu.Unlock()
+		unreachable[clusters[i]] = silent
+		ids = append(ids, done...)
+	})
 	_ = s.Registry.DropJobs(ctx, ids...)
+}
+
+// dependedOn returns the jobs that unfinished ones name: a waiting job still has
+// to learn the native ID of those from their records.
+func (s *Service) dependedOn(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.Registry.OpenJobs(ctx)
+	out := map[string]bool{}
+	for _, row := range rows {
+		record, _ := readJobRecord(row)
+		for _, id := range record.dependencies() {
+			out[id] = true
+		}
+	}
+	return out, err
+}
+
+// clearLeft removes the files that stayed where a job ran. It reports whether
+// that is done, so that the record may go, and whether the target is out of
+// reach. Neither holds when the job turned out not to be over.
+func (s *Service) clearLeft(ctx context.Context, row registry.Job, record jobRecord) (done, silent bool) {
+	_, item, err := s.cluster(row.ClusterID)
+	if err != nil {
+		return clusterGone(err), false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	release, err := s.acquire(ctx, row.ClusterID)
+	if err != nil {
+		return false, true
+	}
+	defer release()
+	followed, err := item.followAgain(ctx, row, record)
+	if followed {
+		return false, false
+	}
+	if err == nil {
+		err = item.removeFiles(ctx, row, record, nil)
+	}
+	return !later(err), later(err)
+}
+
+// followAgain takes up a job that its Scheduler had stopped reporting, if it
+// does report it now.
+func (b *tracked) followAgain(ctx context.Context, row registry.Job, record jobRecord) (bool, error) {
+	var natives []string
+	for public, native := range record.Natives {
+		if _, ended := record.Final[public]; !ended {
+			natives = append(natives, native.ID)
+		}
+	}
+	if len(natives) == 0 {
+		return false, nil
+	}
+	project, _ := scheduler.RunLocation(row.Directory)
+	jobs, err := b.at(row, record).QueryMany(ctx, natives, project)
+	if err != nil {
+		return false, err
+	}
+	state := registry.Active
+	live, missing, _ := record.observe(jobs, b.Receipts())
+	if !live {
+		if missing {
+			return false, nil
+		}
+		state = registry.Finished // It ended meanwhile, and its output is there.
+	}
+	record.Lost, record.Left = false, false
+	_, err = b.service.moveJob(ctx, row, state, record)
+	return true, err
 }
 
 // recorded returns the job of this registry behind an observed one.

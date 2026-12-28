@@ -11,7 +11,7 @@ A cluster definition runs it as its lifecycle::
 
 A job that names an image gets a devbox of its own. Each devbox is found again by
 a label with the ID molq gave it, so nothing is stored here. Lavas gives each
-devbox a login password; it is used once, to put an SSH key there.
+devbox a login password; it is used to put an SSH key there.
 """
 
 from __future__ import annotations
@@ -19,22 +19,27 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from molq.errors import MolqError
 from molq.lavas.config import LavasConfig, invalid
+from molq.lavas.files import locked
 from molq.lavas.harbor import PIPELINE_PREFIX, Harbor, Refused, parse, run_tag
 from molq.lavas.http import (
+    PAGE,
     HTTPFailure,
     LavasHTTP,
     MissingCredential,
     NotSent,
+    RequestFailure,
     ReturnFailure,
     Uncertain,
+    every,
 )
 from molq.lifecycle import Lifecycle, closed, main, opened, opening
 from molq.protocol.types import Capacity, Connection
@@ -52,6 +57,16 @@ ENDED = {
 }
 GIB = 1024**3
 SSH_SECONDS = 20
+LOCK = ".molq-lavas.lock"  # beside the key, while one is made
+
+Login = Literal["ok", "refused", "silent"]
+
+# Add the public key on stdin as a line of its own, unless it is there.
+INSTALL = """umask 077; cd && mkdir -p .ssh && touch .ssh/authorized_keys || exit
+key=$(cat)
+grep -qxF -- "$key" .ssh/authorized_keys && exit
+[ -z "$(tail -c 1 .ssh/authorized_keys)" ] || echo >> .ssh/authorized_keys
+printf '%s\\n' "$key" >> .ssh/authorized_keys"""
 
 
 class Devbox(Lifecycle):
@@ -65,11 +80,18 @@ class Devbox(Lifecycle):
     def open(self, id: str, capacity: Capacity, image: str | None) -> None:
         settings = self.settings
         image = self._pull_name(image) if image else settings.image
-        if not image or not settings.machine_type:
-            raise invalid("image and machine_type are required to open a devbox")
+        needed = {
+            "image": image,
+            "machine_type": settings.machine_type,
+            "user_group": settings.user_group,
+        }
+        missing = [name for name, value in needed.items() if not value]
+        if missing:
+            raise invalid("a devbox needs " + ", ".join(missing), fields=missing)
         if "memory_bytes" not in capacity:
             raise invalid("the cluster's capacity needs memory_bytes")
-        self._check_owner()
+        _public(self._key())  # Not only once a devbox runs and waits for it.
+        self._call("VERIFY", {})
         if any(_state(box) not in ENDED for box in self._boxes(id)):
             return
         self._call(
@@ -104,8 +126,11 @@ class Devbox(Lifecycle):
         boxes = self._boxes(id)
         live = [box for box in boxes if _state(box) not in ENDED]
         if not live:
-            return closed(f"Lavas state {_state(boxes[0])}" if boxes else "")
-        box = live[0]
+            # Another account is shown no devboxes, or others.
+            self._call("VERIFY", {})
+            return closed(f"Lavas state {_state(boxes[-1])}" if boxes else "")
+        box, *extra = live
+        self._drop(extra)
         address = urlsplit((box.get("Uris") or {}).get("Ssh") or "")
         if _state(box) != "RUNNING" or not address.hostname:
             return opening()
@@ -115,38 +140,62 @@ class Devbox(Lifecycle):
             "user": address.username or "root",
             "identity_file": str(self._key()),
         }
-        if not _login(connection):
+        if _login(connection) == "refused":
             self._install_key(box, connection)
-        return opened(connection)  # molq checks that it answers.
+        # It may still be starting. molq tries to log in, and gives up in the end.
+        return opened(connection)
 
     def close(self, id: str) -> None:
-        self._check_owner()
+        self._call("VERIFY", {})
+        failures = []
         for box in self._boxes(id):
-            if _state(box) not in ENDED:
-                self._call("POST", {"Action": "CancelLLMDevBox", "id": box["Id"]})
-            self._call("POST", {"Action": "DeleteLLMDevBox", "id": box["Id"]})
+            try:
+                self._delete(box)
+            except MolqError as error:
+                failures.append(error)
+        if failures:
+            raise failures[0]
 
     # -- Lavas ------------------------------------------------------------------
 
+    def _delete(self, box: dict[str, Any]) -> None:
+        if _state(box) == "DELETED":  # Lavas goes on listing it.
+            return
+        if _state(box) not in ENDED:
+            self._call("POST", {"Action": "CancelLLMDevBox", "id": box["Id"]})
+        self._call("POST", {"Action": "DeleteLLMDevBox", "id": box["Id"]})
+
+    def _drop(self, boxes: list[dict[str, Any]]) -> None:
+        """Delete what a creation without an answer made beside the machine."""
+        if not boxes:
+            return
+        try:
+            self._call("VERIFY", {})
+            for box in boxes:
+                self._delete(box)
+        except MolqError as error:  # The next status and ``close`` try again.
+            print(f"cannot delete an extra devbox: {error}", file=sys.stderr)
+
     def _boxes(self, id: str) -> list[dict[str, Any]]:
-        """The devboxes with this ID, newest first."""
-        result = self._call(
-            "GET",
-            {
-                "Action": "ListLLMDevBoxs",
-                "filter": json.dumps({"Label": f"{LABEL}={id}"}),
-                "page": 1,
-                "pageSize": 100,
-            },
+        """All devboxes with this ID, oldest first."""
+        query = {
+            "Action": "ListLLMDevBoxs",
+            "filter": json.dumps({"Label": f"{LABEL}={id}"}),
+            "pageSize": PAGE,
+        }
+        items = self._ask(
+            query["Action"],
+            lambda: every(
+                lambda page: self.http.get({**query, "page": page}), "LLMDevBoxs"
+            ),
         )
-        items = (result or {}).get("LLMDevBoxs") or []
         own = [
             item
             for item in items
             if (item.get("Labels") or {}).get(LABEL) == id
             and item.get("Creator") == self.settings.owner
         ]
-        return sorted(own, key=lambda item: str(item.get("CreateTime")), reverse=True)
+        return sorted(own, key=lambda item: (str(item.get("CreateTime")), item["Id"]))
 
     def _pull_name(self, reference: str) -> str:
         """The ``repo:tag`` Lavas pulls for an image a job named.
@@ -170,6 +219,11 @@ class Devbox(Lifecycle):
                     PIPELINE_PREFIX
                 ):
                     raise
+                print(
+                    f"{reference}: Harbor does not show this project, so the "
+                    "digest is not checked and Lavas pulls the tag",
+                    file=sys.stderr,
+                )
                 return wanted.tagged(str(tag))
             if not tag or found != wanted.digest:
                 raise Refused("no tag in Harbor names this digest")
@@ -192,41 +246,31 @@ class Devbox(Lifecycle):
                 "SCHEDULER_UNAVAILABLE", "Harbor did not answer", detail=str(error)
             ) from None
 
-    def _check_owner(self) -> None:
-        answer = self._call("VERIFY", {})
-        if answer.get("valid") is not True or (
-            answer.get("username") != self.settings.owner
-        ):
-            raise MolqError(
-                "PERMISSION_DENIED",
-                "The Lavas API key does not belong to the configured owner",
-                owner=self.settings.owner,
-            )
-
     def _call(self, method: str, body: dict[str, Any]) -> Any:
-        action = str(body.get("Action", "whoami"))
+        if method == "VERIFY":
+            return self._ask("whoami", self.http.check_owner)
+        send = self.http.get if method == "GET" else self.http.post
+        return self._ask(str(body["Action"]), lambda: send(body))
+
+    def _ask(self, action: str, call: Callable[[], Any]) -> Any:
         try:
-            if method == "VERIFY":
-                return self.http.verify_key()
-            return self.http.get(body) if method == "GET" else self.http.post(body)
+            return call()
         except MissingCredential as error:
             raise MolqError(
                 "AUTH_REQUIRED",
                 "The Lavas API key variable is not set where molq serve runs",
                 variable=str(error),
             ) from None
-        except ReturnFailure as error:
-            kind = "SCHEDULER_UNAVAILABLE"
-            if error.rejected():
-                kind = "INVALID_INPUT" if error.code == 20001 else "AUTH_REQUIRED"
+        except RequestFailure as error:
+            kinds = {"denied": "AUTH_REQUIRED", "refused": "INVALID_INPUT"}
+            context: dict[str, Any] = {"detail": str(error)[:500]}
+            if isinstance(error, ReturnFailure):
+                context = {"code": error.code, "detail": error.message}
+            verb = "refused" if error.verdict in kinds else "did not answer"
             raise MolqError(
-                kind, f"Lavas refused {action}", code=error.code, detail=error.message
-            ) from None
-        except (NotSent, Uncertain, HTTPFailure) as error:
-            raise MolqError(
-                "SCHEDULER_UNAVAILABLE",
-                f"Lavas did not answer {action}",
-                detail=str(error)[:500],
+                kinds.get(error.verdict, "SCHEDULER_UNAVAILABLE"),
+                f"Lavas {verb} {action}",
+                **context,
             ) from None
 
     # -- SSH --------------------------------------------------------------------
@@ -239,8 +283,12 @@ class Devbox(Lifecycle):
                 raise invalid("identity_file does not exist", path=str(key))
             return key
         key = Path.home() / ".ssh" / "molq-lavas"
-        if not key.is_file():
-            key.parent.mkdir(mode=0o700, exist_ok=True)
+        if key.is_file():
+            return key
+        key.parent.mkdir(mode=0o700, exist_ok=True)
+        with locked(key.parent / LOCK):
+            if key.is_file():  # Another program made it meanwhile.
+                return key
             with tempfile.TemporaryDirectory(dir=key.parent) as work:
                 made = Path(work) / key.name
                 command = ["ssh-keygen", "-q", "-t", "ed25519", "-N", ""]
@@ -254,6 +302,8 @@ class Devbox(Lifecycle):
         return key
 
     def _install_key(self, box: dict[str, Any], connection: Connection) -> None:
+        """Add the public key to the devbox, once, with the password from Lavas."""
+        public = _public(Path(connection["identity_file"])).read_bytes()
         secret = box.get("Secret")
         if not secret:
             box = self._call("GET", {"Action": "GetLLMDevBox", "id": box["Id"]})
@@ -263,7 +313,6 @@ class Devbox(Lifecycle):
                 "AUTH_REQUIRED",
                 "Lavas gave no password for the devbox and its image has no key",
             )
-        public = Path(connection["identity_file"] + ".pub").read_bytes()
         with tempfile.TemporaryDirectory() as work:
             askpass = Path(work) / "askpass"
             askpass.write_text('#!/bin/sh\nprintf "%s\\n" "$MOLQ_DEVBOX_PASSWORD"\n')
@@ -275,19 +324,25 @@ class Devbox(Lifecycle):
                 "SSH_ASKPASS_REQUIRE": "force",
                 "DISPLAY": ":0",
             }
-            script = "umask 077; mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys"
             options = [
                 *("-o", "PreferredAuthentications=password"),
                 *("-o", "NumberOfPasswordPrompts=1"),
             ]
-            _ssh(connection, options, script, public, environment)
+            _ssh(connection, options, INSTALL, public, environment)
 
 
 def _state(box: Mapping[str, Any]) -> str:
     return str(box.get("State") or "").rpartition("LLM_DEVBOX_STATE_")[2]
 
 
-def _login(connection: Connection) -> bool:
+def _public(key: Path) -> Path:
+    public = Path(f"{key}.pub")
+    if not public.is_file():
+        raise invalid("the public key beside the SSH key is missing", path=str(public))
+    return public
+
+
+def _login(connection: Connection) -> Login:
     options = ["-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes"]
     return _ssh(connection, [*options, "-i", connection["identity_file"]], "true")
 
@@ -298,8 +353,8 @@ def _ssh(
     script: str,
     stdin: bytes = b"",
     environment: dict[str, str] | None = None,
-) -> bool:
-    """Run ``script`` on the devbox; ``False`` if it cannot be reached or refuses."""
+) -> Login:
+    """Run ``script`` on the devbox: ``silent`` if nothing there answers."""
     command = [
         *("ssh", "-T", "-o", "StrictHostKeyChecking=accept-new"),
         *("-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=10"),
@@ -316,8 +371,12 @@ def _ssh(
             timeout=SSH_SECONDS,
         )
     except subprocess.TimeoutExpired:
-        return False
-    return done.returncode == 0
+        return "silent"
+    if done.returncode == 0:
+        return "ok"
+    # ssh itself ends with 255; any other code comes from the script.
+    denied = b"Permission denied" in done.stderr
+    return "refused" if denied or done.returncode != 255 else "silent"
 
 
 if __name__ == "__main__":

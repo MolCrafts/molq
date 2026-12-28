@@ -6,8 +6,8 @@ import (
 )
 
 func TestSubmissionGPUWatchdogFlag(t *testing.T) {
-	flags, positionals := splitArgs([]string{"hpc", "--project-root", "/p", "--gpu-watchdog", `{"action":"terminate"}`, "--", "train"})
-	params, err := jobSubmission("submit", positionals, flags)
+	flags, positionals := parsed(t, "job", []string{"submit", "hpc", "--project-root", "/p", "--gpu-watchdog", `{"action":"terminate"}`, "--", "train"})
+	params, err := jobSubmission("submit", positionals[1:], flags)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -15,8 +15,8 @@ func TestSubmissionGPUWatchdogFlag(t *testing.T) {
 	if want := map[string]any{"gpu": map[string]any{"action": "terminate"}}; !reflect.DeepEqual(execution["watchdog"], want) {
 		t.Fatalf("watchdog = %v", execution["watchdog"])
 	}
-	flags, positionals = splitArgs([]string{"hpc", "--project-root", "/p", "--gpu-watchdog", "{}", "--spec", `{"execution":{"units":[]}}`})
-	if _, err := jobSubmission("submit", positionals, flags); err == nil {
+	flags, positionals = parsed(t, "job", []string{"submit", "hpc", "--project-root", "/p", "--gpu-watchdog", "{}", "--spec", `{"execution":{"units":[]}}`})
+	if _, err := jobSubmission("submit", positionals[1:], flags); err == nil {
 		t.Fatal("accepted --gpu-watchdog with --spec")
 	}
 }

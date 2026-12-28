@@ -9,6 +9,7 @@ recursive-include architecture *.go
 recursive-include client *.go
 recursive-include cmd *.go
 recursive-include config *.go
+recursive-include lifecycle *.go
 recursive-include protocol *.go
 recursive-include registry *.go
 recursive-include rpc *.go
@@ -19,6 +20,7 @@ recursive-include watch *.go
 include zensical.toml
 recursive-include docs *.md
 recursive-include src/molq py.typed
+prune src/molq/_bin
 recursive-include tests *.py
 
 recursive-include tools *.py

@@ -91,6 +91,6 @@ def test_contract_and_runtime_have_no_independent_protocol_version(tmp_path):
     assert not contract()["$id"].endswith(("/v1", "/v2"))
     with Molq(registry=tmp_path / "registry.db") as mq:
         hello = mq.rpc("molq.hello")
-        assert hello["release"] == "0.9.0"
+        assert hello["release"] == contract()["release"]
         assert hello["registry_id"]
         assert not {"version", "protocol_version", "schema_version"} & hello.keys()

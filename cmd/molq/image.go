@@ -67,25 +67,30 @@ func runImageProgram(argv []string, request map[string]any, prepared bool) (any,
 	if err != nil && !errors.As(err, &exit) {
 		return nil, protocol.Fail("IMAGE_BACKEND_UNAVAILABLE", "Cannot start the image program", map[string]any{"command": argv[0], "detail": err.Error()})
 	}
-	var document any
-	if err := json.Unmarshal(output.Bytes(), &document); err != nil {
-		return nil, protocol.Fail("IMAGE_BACKEND_UNAVAILABLE", "The image program gave no answer", map[string]any{"command": argv[0], "returncode": command.ProcessState.ExitCode()})
+	var answer map[string]any
+	var result json.RawMessage
+	failure, err := protocol.ReadReply(output.Bytes(), "ImageReply", &result)
+	if err == nil && failure == nil {
+		err = protocol.Unmarshal(result, &answer)
 	}
-	if err := protocol.Current().ValidateDocument(document, "#/$defs/ImageReply"); err != nil {
-		return nil, protocol.Fail("IMAGE_REFERENCE_INVALID", "The image program must name an image by repo@sha256:<digest>", map[string]any{"command": argv[0], "detail": err.Error()})
-	}
-	var reply struct {
-		Result map[string]any  `json:"result"`
-		Error  *protocol.Error `json:"error"`
-	}
-	if err := json.Unmarshal(output.Bytes(), &reply); err != nil {
-		return nil, err
-	}
-	if reply.Error != nil {
-		return nil, protocol.FailOutcome(reply.Error.Kind, reply.Error.Message, reply.Error.Outcome, reply.Error.Context)
-	}
-	if prepared && reply.Result["reference"] == nil {
+	switch {
+	case failure != nil:
+		return nil, failure
+	case err == nil && prepared && answer["reference"] == nil:
 		return nil, protocol.Fail("IMAGE_REFERENCE_INVALID", "The image program named no image", map[string]any{"command": argv[0]})
+	case err != nil && badReference(output.Bytes()):
+		return nil, protocol.Fail("IMAGE_REFERENCE_INVALID", "The image program must name an image by repo@sha256:<digest>", map[string]any{"command": argv[0]})
+	case err != nil:
+		return nil, protocol.Fail("IMAGE_BACKEND_UNAVAILABLE", "The image program gave no valid answer", map[string]any{
+			"command": argv[0], "returncode": command.ProcessState.ExitCode(), "detail": err.Error()})
 	}
-	return reply.Result, nil
+	return answer, nil
+}
+
+// badReference tells an answer that names an image, but not by its digest, from
+// one that is no answer at all.
+func badReference(output []byte) bool {
+	var reply struct{ Result struct{ Reference any } }
+	return json.Unmarshal(output, &reply) == nil && reply.Result.Reference != nil &&
+		protocol.Current().ValidateDocument(reply.Result.Reference, "#/$defs/ImageReference") != nil
 }

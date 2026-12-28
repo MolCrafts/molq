@@ -1,6 +1,7 @@
 /** Destination decorators over the public RPC client. */
 import { Cluster, type Job, type JobCollection, Molq, MolqError } from "./index.js";
-import type { ClusterDefinition, JobSpec, SchedulerName } from "./types.js";
+import { type ClusterDefinition, destinationFields, type JobSpec, type SchedulerName } from "./types.js";
+import { encodeRequest, invalidInput } from "./wire.js";
 export type SubmitOptions = Partial<Omit<ClusterDefinition, "name" | "scheduler">> & {
     endpoint?: string;
     token?: string;
@@ -13,21 +14,18 @@ export type Destination = Cluster & {
     <Args extends unknown[], Result>(builder: (...args: Args) => Generator<JobSpec, Result, Job | JobCollection>): (...args: Args) => Promise<Result>;
     <Args extends unknown[], Result>(builder: (...args: Args) => Result): (...args: Args) => Promise<Awaited<Result>>;
 };
-function invalid(message: string): MolqError {
-    return new MolqError({ kind: "INVALID_INPUT", message, outcome: "not_applied", context: {} });
-}
 /** Bind or select a destination; registration is explicit and never resent. */
 export async function bindDestination(mq: Molq, name: string, kind?: SchedulerName | "local", options: SubmitOptions = {}): Promise<Destination> {
     let cluster = mq.cluster(name, options.projectRoot);
     const { endpoint, token, timeout, registryId, projectRoot, ...definition } = options;
     try {
-        const allowed = new Set(["transport", "defaults", "launcher", "pbs_dialect"]);
-        if (Object.keys(definition).some(key => !allowed.has(key)))
-            throw invalid("Unknown destination fields");
+        const allowed: readonly string[] = destinationFields;
+        if (Object.keys(definition).some(key => !allowed.includes(key)))
+            throw invalidInput("Unknown destination fields");
         if (Object.hasOwn(definition, "transport") && (!definition.transport || typeof definition.transport !== "object" || Array.isArray(definition.transport)))
-            throw invalid("Destination transport must be an object");
+            throw invalidInput("Destination transport must be an object");
         if (!kind && Object.keys(definition).length)
-            throw invalid("Destination fields require cluster_type");
+            throw invalidInput("Destination fields require cluster_type");
         if (kind) {
             const scheduler = kind === "local" ? "shell" : kind;
             const expected = { ...definition, scheduler, ...(kind === "local" && !definition.transport ? { transport: { kind: "local" as const } } : {}) };
@@ -40,9 +38,10 @@ export async function bindDestination(mq: Molq, name: string, kind?: SchedulerNa
                     throw error;
             }
             if (existing) {
-                for (const [key, value] of Object.entries(expected)) {
+                // As it would be sent, without fields that are undefined.
+                for (const [key, value] of Object.entries(JSON.parse(encodeRequest(0, "clusters.register", expected)).params)) {
                     if (!equal(existing[key], value))
-                        throw invalid(`Existing destination binding differs: ${key}`);
+                        throw invalidInput(`Existing destination binding differs: ${key}`);
                 }
             }
             else {
@@ -83,6 +82,7 @@ export async function bindDestination(mq: Molq, name: string, kind?: SchedulerNa
         };
         // The callable keeps Cluster's methods and one connection, without job state.
         return new Proxy(decorate, {
+            getPrototypeOf: () => Cluster.prototype, // So it is one for `instanceof` too.
             get(target, property, receiver) {
                 if (property in cluster) {
                     const value = Reflect.get(cluster, property);

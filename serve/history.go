@@ -1,6 +1,9 @@
 package serve
 
 import (
+	"errors"
+	"fmt"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -64,9 +67,8 @@ func filterSnapshots(values []map[string]any, params map[string]any) []map[strin
 	return out
 }
 
-func historyResult(jobs []scheduler.Job, refOf func(scheduler.Job) (map[string]any, error), params map[string]any, since, until time.Time) map[string]any {
+func historyResult(jobs []scheduler.Job, refOf func(scheduler.Job) (map[string]any, error), params map[string]any, since, until time.Time, failures ...map[string]any) map[string]any {
 	var values []map[string]any
-	var failures []map[string]any
 	for _, job := range jobs {
 		if !scheduler.Terminal(job.State) {
 			if completing(job) {
@@ -166,9 +168,20 @@ func contains(values []any, want any) bool {
 	return false
 }
 
-func asData(err error) map[string]any {
-	if item, ok := err.(*protocol.Error); ok {
-		return item.Data()
+// Failure is an error as clients get it. The text of an unexpected one goes to
+// the diagnostics of serve; clients learn that there was one, and that nobody
+// can say what it left undone.
+func Failure(err error) *protocol.Error {
+	var failure *protocol.Error
+	if errors.As(err, &failure) {
+		return failure
 	}
-	return protocol.Fail("INTERNAL_ERROR", err.Error(), nil).Data()
+	fmt.Fprintf(os.Stderr, "molq serve: unexpected error: %v\n", err)
+	return unexpected()
 }
+
+func unexpected() *protocol.Error {
+	return protocol.FailOutcome("INTERNAL_ERROR", "Serve operation failed; consult serve diagnostics", "unknown", nil)
+}
+
+func asData(err error) map[string]any { return Failure(err).Data() }

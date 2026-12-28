@@ -106,12 +106,14 @@ backward compatibility.
   JSON object. `--help` is text. A transport failure keeps its own kind and
   diagnostic.
 - **Generated code is never edited directly.** Edit `tools/build_contract.py`
-  for schemas and the mutation list, and `src/molq/client/objects.py`,
+  for schemas and the mutation list, `tools/contract_results.py` for results and
+  error kinds, and `src/molq/client/objects.py`,
   `jobs.py` and `preferences.py` for the Python projection, then regenerate
   `protocol/contract.json`, `protocol/types.py`, the async projection and
   the TypeScript types. The TypeScript build compiles the SDK only.
 - **The contract owns the mutation list.** Every client reads which methods
-  are mutations from the contract; do not keep a separate list.
+  are mutations from the contract; do not keep a separate list. The same holds
+  for the error kinds and their exit codes.
 
 ### Code and failure rules
 

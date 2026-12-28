@@ -33,13 +33,6 @@ import (
 // directory gets one more receipt, allocation: submission time, start time and CPU list ("-" while
 // waiting) and the job name.
 const capacityFunctions = `molq_ticket= molq_limit_pid=
-molq_ticks() {
-  local line
-  { IFS= read -r line < "/proc/$1/stat"; } 2>/dev/null || return 1
-  line=${line##*) }
-  set -- $line
-  molq_started=${20}
-}
 molq_alive() { molq_ticks "$1" && [ "$molq_started" = "$2" ]; }
 molq_refuse() {
   printf 'molq: %s\n' "$1" >&2
@@ -90,11 +83,12 @@ molq_allocate() {
     flock 9
     number=0
     [ ! -f "$state/next" ] || read -r number < "$state/next"
-    printf '%s\n' "$((number + 1))" > "$state/next"
+    printf '%s\n' "$((number + 1))" > "$state/.next" && mv -f -- "$state/.next" "$state/next"
     printf -v number '%07d%012d' "$rank" "$number"
     mkfifo -- "$state/p.$number"
     molq_ticket=$state/w.$number
-    printf '%s %s %s %s %s\n' "$$" "$ticks" "$want" "$memory" "$PWD" > "$molq_ticket"
+    # Whoever finds a ticket finds it complete: one without a live process is removed.
+    printf '%s %s %s %s %s\n' "$$" "$ticks" "$want" "$memory" "$PWD" > "$state/.w.$number" && mv -f -- "$state/.w.$number" "$molq_ticket"
   } 9>> "$state/lock" && exec 8<> "$state/p.$number" || molq_refuse "cannot take a ticket in $state"
   while :; do
     # Only the first waiting job looks at the machine; the others look at it.
@@ -155,15 +149,13 @@ molq_release() {
 }
 molq_limit() {
   # Outlives the TERM it sends, to stop what ignores it; the job script itself is left to write its receipt.
-  local pid self=$BASHPID
+  local before self=$BASHPID
   trap '' TERM
   sleep "$1" || return
   : > timeout
+  before=$(molq_members "$$")
   kill -TERM -- -"$$"
-  sleep 10
-  for pid in $(ps -A -o pid=,pgid= | awk -v group="$$" -v self="$self" '$2 == group && $1 != group && $1 != self { print $1 }'); do
-    kill -KILL "$pid" 2>/dev/null
-  done
+  molq_kill_rest "$$" "$self" "$before"
 }
 `
 
@@ -227,6 +219,9 @@ func request(spec map[string]any) (cpus int, memory *big.Int, seconds int) {
 
 // validateCapacity accepts what one shared machine can represent exactly.
 func (s *Shell) validateCapacity(spec map[string]any) error {
+	if err := layout(spec); err != nil {
+		return err
+	}
 	limit, memoryLimit, _ := s.capacity()
 	for key, value := range mapAny(spec["resources"]) {
 		switch key {
@@ -289,6 +284,16 @@ func (s *Shell) allocationLines(spec map[string]any) string {
 		lines = append(lines, "molq_limit "+strconv.Itoa(seconds)+" & molq_limit_pid=$!; disown")
 	}
 	return strings.Join(lines, "\n") + "\n"
+}
+
+// keepTickets are the script lines that touch the state while jobs use it, so
+// that a cleanup of /tmp by age does not take the tickets of a long job.
+func (s *Shell) keepTickets() string {
+	if _, _, shared := s.capacity(); !shared {
+		return ""
+	}
+	return `( cd -- "` + s.state + `" && touch -c lock next topology [rwg].* ) 2>/dev/null
+`
 }
 
 // listAll returns the unfinished jobs of every project sharing the target.

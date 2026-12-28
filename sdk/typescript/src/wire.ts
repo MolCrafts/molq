@@ -2,9 +2,27 @@
 import type { ErrorData } from "./types.js";
 import { mutations } from "./types.js";
 export type { ErrorData } from "./types.js";
+export const MAX_FRAME = 1048576;
 const mutationSet: ReadonlySet<string> = new Set(mutations);
 export function isMutation(method: string): boolean { return mutationSet.has(method); }
 export function invalidInput(message: string): MolqError { return new MolqError({ kind: "INVALID_INPUT", message, outcome: "not_applied", context: {} }); }
+/** What a call with a time limit of its own gets on top of it, so that serve ends the operation, and says how, first. */
+const MARGIN = 15;
+/** Milliseconds for one call; `timeout_seconds` may ask for more than the connection allows. */
+export function callLimit(timeout: number, params: Record<string, unknown>): number {
+    const own = params.timeout_seconds;
+    const seconds = typeof own === "number" ? Math.max(timeout, own + MARGIN) : timeout;
+    return Math.min(seconds * 1000, 2 ** 31 - 1); // A longer timer would fire at once.
+}
+/** The error for a call without an answer; `detail` says why. */
+export function connectionError(cause: unknown, uncertain: boolean): MolqError {
+    let reason = cause;
+    if (cause instanceof Error && cause.cause instanceof Error)
+        reason = cause.cause; // fetch says only that it failed.
+    const code = (reason as { code?: unknown } | undefined)?.code;
+    const text = reason instanceof Error ? reason.message || String(code ?? reason.name) : String(reason);
+    return new MolqError({ kind: uncertain ? "OUTCOME_UNKNOWN" : "RUNTIME_UNAVAILABLE", message: "RPC connection failed", outcome: uncertain ? "unknown" : "not_applied", context: { detail: text.slice(0, 512) } });
+}
 /** Encode strict JSON values; optional undefined object properties are omitted. */
 export function encodeRequest(id: number, method: string, params: Record<string, unknown>): string {
     if (typeof method !== "string" || !method || !params || typeof params !== "object" || Array.isArray(params))
@@ -60,7 +78,9 @@ export class HttpWire implements Wire {
     private sequence = 0;
     private active = new Set<AbortController>();
     private subscriptions = new Set<WebSocket>();
-    constructor(public endpoint: string, public token = "", public timeout = 130) {
+    /** Private to the language as well, so that logging a client does not print it. */
+    readonly #token: string;
+    constructor(public endpoint: string, token = "", public timeout = 130) {
         if (typeof endpoint !== "string" || !endpoint || /[\s\u0000-\u001f\u0085]/u.test(endpoint)) throw invalidInput("Endpoint must be a nonempty HTTP(S) URL");
         let parsed: URL;
         try { parsed = new URL(endpoint); } catch { throw invalidInput("Endpoint must be a valid HTTP(S) URL"); }
@@ -68,18 +88,19 @@ export class HttpWire implements Wire {
         if (typeof token !== "string" || /[\u0000-\u001f\u007f]/u.test(token)) throw invalidInput("Token must be a string");
         if (!Number.isFinite(timeout) || timeout <= 0)
             throw invalidInput("RPC timeout must be finite positive seconds");
+        this.#token = token;
     }
     async call<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
         const id = ++this.sequence;
         const data = encodeRequest(id, method, params);
-        if (new TextEncoder().encode(data).length > 1048576)
+        if (new TextEncoder().encode(data).length > MAX_FRAME)
             throw invalidInput("RPC frame exceeds 1 MiB");
         const mutation = isMutation(method);
         const controller = new AbortController();
         this.active.add(controller);
-        const timer = setTimeout(() => controller.abort(), this.timeout * 1000);
+        const timer = setTimeout(() => controller.abort(new Error("No answer in time")), callLimit(this.timeout, params));
         try {
-            const response = await fetch(this.endpoint.replace(/\/$/, "") + "/rpc", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + this.token }, body: data, signal: controller.signal });
+            const response = await fetch(this.endpoint.replace(/\/$/, "") + "/rpc", { method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer " + this.#token }, body: data, signal: controller.signal });
             if (!response.body)
                 throw new Error("Empty RPC response");
             const reader = response.body.getReader();
@@ -91,7 +112,7 @@ export class HttpWire implements Wire {
                     if (done)
                         break;
                     size += value.length;
-                    if (size > 1048576)
+                    if (size > MAX_FRAME)
                         throw new Error("RPC response exceeds 1 MiB");
                     parts.push(value);
                 }
@@ -113,7 +134,7 @@ export class HttpWire implements Wire {
         catch (error) {
             if (error instanceof MolqError)
                 throw error;
-            throw new MolqError({ kind: mutation ? "OUTCOME_UNKNOWN" : "RUNTIME_UNAVAILABLE", message: "RPC connection failed", outcome: mutation ? "unknown" : "not_applied", context: {} });
+            throw connectionError(error, mutation);
         }
         finally {
             clearTimeout(timer);
@@ -121,16 +142,16 @@ export class HttpWire implements Wire {
         }
     }
     async close(): Promise<void> { for (const controller of this.active)
-        controller.abort(); for (const socket of this.subscriptions)
+        controller.abort(new Error("The connection was closed")); for (const socket of this.subscriptions)
         socket.close(); this.subscriptions.clear(); }
     subscribe(callback: (event: unknown) => void, cursor?: string): WebSocket {
         const url = this.endpoint.replace(/^http/, "ws").replace(/\/$/, "") + "/rpc";
         const socket = new WebSocket(url);
         this.subscriptions.add(socket);
         socket.addEventListener("close", () => this.subscriptions.delete(socket));
-        socket.addEventListener("open", () => { socket.send(JSON.stringify({ token: this.token })); socket.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "events.subscribe", params: cursor ? { cursor } : {} })); });
+        socket.addEventListener("open", () => { socket.send(JSON.stringify({ token: this.#token })); socket.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "events.subscribe", params: cursor ? { cursor } : {} })); });
         socket.addEventListener("message", event => {
-            if (typeof event.data !== "string" || new TextEncoder().encode(event.data).length > 1048576) {
+            if (typeof event.data !== "string" || new TextEncoder().encode(event.data).length > MAX_FRAME) {
                 socket.close(1009, "Invalid RPC frame");
                 return;
             }

@@ -303,7 +303,7 @@ class ErrorData(TypedDict):
 class Freshness(TypedDict):
     """Canonical wire shape."""
 
-    status: Literal["live", "cached", "stale", "unavailable"]
+    status: Literal["live", "cached", "unavailable"]
     age_seconds: float
 
 
@@ -312,6 +312,18 @@ class Completion(TypedDict):
 
     all_confirmed_terminal: bool
     successful: bool | None
+
+
+FailureReason = Literal[
+    "out_of_memory",
+    "node_failure",
+    "preempted",
+    "timeout",
+    "cancelled",
+    "boot_failure",
+    "deadline",
+    "failed",
+]
 
 
 class JobSnapshot(TypedDict):
@@ -327,18 +339,7 @@ class JobSnapshot(TypedDict):
     source: Literal["queue", "accounting", "shell_receipt", "absent", "unavailable"]
     raw_state: str
     native_diagnostic: NotRequired[dict[str, Any]]
-    failure_reason: NotRequired[
-        Literal[
-            "out_of_memory",
-            "node_failure",
-            "preempted",
-            "timeout",
-            "cancelled",
-            "boot_failure",
-            "deadline",
-            "failed",
-        ]
-    ]
+    failure_reason: NotRequired[FailureReason]
     exit_code: int | None
     name: NotRequired[str | None]
     comment: NotRequired[str | None]
@@ -350,7 +351,6 @@ class JobSnapshot(TypedDict):
     account: NotRequired[str | None]
     qos: NotRequired[str | None]
     error: NotRequired[ErrorData]
-    last_known: NotRequired[JobSnapshot]
 
 
 class Coverage(TypedDict):
@@ -378,7 +378,7 @@ class ObservationResultquery(TypedDict):
     until: str
     time_field: Literal["ended_at"]
     account_scope: Literal["current_target_user"]
-    source: Literal["accounting"]
+    source: Literal["accounting", "registry"]
     observed_at: str
     freshness: Freshness
     limit: int
@@ -394,6 +394,16 @@ class ObservationResult(TypedDict):
     changes: NotRequired[list[ObservedChange]]
     cursor: NotRequired[str]
     resync: NotRequired[bool]
+    next_after: NotRequired[str | None]
+
+
+class ClusterRecordmachinejobsItem(TypedDict):
+    """Canonical wire shape."""
+
+    job: str
+    state: Literal["opening", "open", "closing", "closed"]
+    since: NotRequired[str]
+    error: NotRequired[ErrorData]
 
 
 class ClusterRecordmachine(TypedDict):
@@ -402,6 +412,7 @@ class ClusterRecordmachine(TypedDict):
     state: Literal["opening", "open", "closing", "closed"]
     since: NotRequired[str]
     error: NotRequired[ErrorData]
+    jobs: NotRequired[list[ClusterRecordmachinejobsItem]]
 
 
 class ClusterRecord(TypedDict):
@@ -453,11 +464,13 @@ class LifecycleReply1(TypedDict):
 
 LifecycleReply = LifecycleReply0 | LifecycleReply1
 
+ImageReference = str
+
 
 class ImageReply0result(TypedDict):
     """Canonical wire shape."""
 
-    reference: NotRequired[str]
+    reference: NotRequired[ImageReference]
     details: NotRequired[dict[str, Any]]
 
 
@@ -520,7 +533,7 @@ class ProgramJob(TypedDict):
     ]
     raw_state: NotRequired[str]
     exit_code: NotRequired[int]
-    failure_reason: NotRequired[str]
+    failure_reason: NotRequired[FailureReason]
     workdir: NotRequired[str]
     submitted_at: NotRequired[str]
     started_at: NotRequired[str]
@@ -573,6 +586,7 @@ class ClustersCloseParams(TypedDict):
     """Canonical wire shape."""
 
     cluster: str
+    force: NotRequired[bool]
 
 
 class JobsValidateParams(TypedDict):
@@ -628,6 +642,7 @@ class JobsObserveParams(TypedDict):
     max_age: NotRequired[float]
     cluster: NotRequired[str]
     cursor: NotRequired[str]
+    changes_only: NotRequired[bool]
     project_root: NotRequired[str]
     project_scope: NotRequired[str]
 
@@ -652,6 +667,8 @@ class JobsListParams(TypedDict):
         ]
     ]
     name: NotRequired[str]
+    limit: NotRequired[int]
+    after: NotRequired[str]
 
 
 class JobsHistoryParams0(TypedDict):
@@ -787,6 +804,7 @@ class FilesTouchParams(TypedDict):
     cluster: str
     path: str
     exist_ok: NotRequired[bool]
+    mode: NotRequired[int]
     root: NotRequired[str]
 
 
@@ -904,3 +922,390 @@ class ConnectionsAuthenticateParams(TypedDict):
 
     cluster: str
     code: str
+
+
+class MolqHelloResultlimits(TypedDict):
+    """Canonical wire shape."""
+
+    max_frame_bytes: int
+    batch_size: int
+
+
+class MolqHelloResult(TypedDict):
+    """Canonical wire shape."""
+
+    release: str
+    registry_id: str
+    runtime_instance_id: str
+    methods: list[str]
+    limits: MolqHelloResultlimits
+
+
+SchemaDiscoverResult = dict[str, Any]
+
+ClustersListResult = list[ClusterRecord]
+
+ClustersGetResult = ClusterRecord
+
+ClustersRegisterResult = ClusterRecord
+
+ClustersUpdateResult = ClusterRecord
+
+ClustersCloseResult = ClusterRecord
+
+
+class ClustersRemoveResult(TypedDict):
+    """Canonical wire shape."""
+
+    removed: str
+
+
+class ConnectionsAuthenticateResult(TypedDict):
+    """Canonical wire shape."""
+
+    authenticated: bool
+
+
+class JobsValidateResultapplied(TypedDict):
+    """Canonical wire shape."""
+
+    project: str | None
+    presets: list[str]
+
+
+class JobsValidateResult(TypedDict):
+    """Canonical wire shape."""
+
+    spec: JobSpec
+    cluster_revision: int
+    applied: JobsValidateResultapplied
+
+
+class JobsPreviewResultapplied(TypedDict):
+    """Canonical wire shape."""
+
+    project: str | None
+    presets: list[str]
+
+
+class JobsPreviewResult(TypedDict):
+    """Canonical wire shape."""
+
+    spec: JobSpec
+    cluster_revision: int
+    applied: JobsPreviewResultapplied
+    script: str
+
+
+class JobsSubmitResult0(TypedDict):
+    """Canonical wire shape."""
+
+    ref: JobRef
+    snapshot: JobSnapshot
+    cluster_revision: int
+    outcome: Literal["accepted"]
+
+
+class JobsSubmitResult1(TypedDict):
+    """Canonical wire shape."""
+
+    array_id: str
+    refs: list[JobRef]
+    snapshots: list[JobSnapshot]
+    cluster_revision: int
+    outcome: Literal["accepted"]
+
+
+JobsSubmitResult = JobsSubmitResult0 | JobsSubmitResult1
+
+JobsGetResult = ObservationResult
+
+JobsGet_ManyResult = ObservationResult
+
+JobsObserveResult = ObservationResult
+
+JobsListResult = ObservationResult
+
+JobsHistoryResult = ObservationResult
+
+
+class JobsCancelResult(TypedDict):
+    """Canonical wire shape."""
+
+    ref: JobRef
+    outcome: Literal["accepted", "already_terminal"]
+
+
+class JobsRequeueResult(TypedDict):
+    """Canonical wire shape."""
+
+    ref: JobRef
+    outcome: Literal["accepted"]
+
+
+class JobsCancel_ManyResultresultsItem0(TypedDict):
+    """Canonical wire shape."""
+
+    ref: JobRef
+    outcome: Literal["accepted", "already_terminal"]
+
+
+class JobsCancel_ManyResultresultsItem1(TypedDict):
+    """Canonical wire shape."""
+
+    ref: JobRef
+    error: ErrorData
+
+
+class JobsCancel_ManyResult(TypedDict):
+    """Canonical wire shape."""
+
+    results: list[JobsCancel_ManyResultresultsItem0 | JobsCancel_ManyResultresultsItem1]
+    partial_failure: bool
+
+
+class JobsQueue_WaitResultgroupsItemwait_seconds(TypedDict):
+    """Canonical wire shape."""
+
+    median: float
+    p90: float
+    max: float
+
+
+class JobsQueue_WaitResultgroupsItem(TypedDict):
+    """Canonical wire shape."""
+
+    partition: str | None
+    account: str | None
+    qos: str | None
+    started: int
+    wait_seconds: JobsQueue_WaitResultgroupsItemwait_seconds | None
+    pending: int
+    pending_wait_seconds_max: float | None
+    next_estimated_start_at: str | None
+
+
+class JobsQueue_WaitResult(TypedDict):
+    """Canonical wire shape."""
+
+    since: str
+    until: str
+    account_scope: Literal["current_target_user"]
+    observed_at: str
+    groups: list[JobsQueue_WaitResultgroupsItem]
+    coverage: Coverage
+
+
+class LogsReadResult(TypedDict):
+    """Canonical wire shape."""
+
+    text: str
+    next_offset: int
+    bytes_read: int
+
+
+class FilesTransferResult(TypedDict):
+    """Canonical wire shape."""
+
+    outcome: Literal["applied"]
+    output: str
+
+
+class FilesResolveResult(TypedDict):
+    """Canonical wire shape."""
+
+    path: str
+
+
+class FilesStatResult0(TypedDict):
+    """Canonical wire shape."""
+
+    exists: Literal[False]
+    is_symlink: bool
+
+
+class FilesStatResult1(TypedDict):
+    """Canonical wire shape."""
+
+    exists: Literal[True]
+    kind: Literal["directory", "file", "other"]
+    is_symlink: bool
+    mode: int
+    uid: int
+    gid: int
+    size: int
+    mtime: int
+
+
+FilesStatResult = FilesStatResult0 | FilesStatResult1
+
+
+class FilesListResultentriesItem(TypedDict):
+    """Canonical wire shape."""
+
+    name: str
+    kind: Literal["directory", "file", "other", "missing"]
+    is_symlink: bool
+    size: NotRequired[int]
+    mtime: NotRequired[int]
+
+
+class FilesListResult(TypedDict):
+    """Canonical wire shape."""
+
+    entries: list[FilesListResultentriesItem]
+    next_after: str | None
+
+
+class FilesReadResult(TypedDict):
+    """Canonical wire shape."""
+
+    data: str
+    bytes_read: int
+    next_offset: int
+
+
+class FilesRead_ManyResultitemsItem0(TypedDict):
+    """Canonical wire shape."""
+
+    path: str
+    data: str
+
+
+class FilesRead_ManyResultitemsItem1(TypedDict):
+    """Canonical wire shape."""
+
+    path: str
+    error: ErrorData
+
+
+class FilesRead_ManyResult(TypedDict):
+    """Canonical wire shape."""
+
+    items: list[FilesRead_ManyResultitemsItem0 | FilesRead_ManyResultitemsItem1]
+
+
+class FilesWriteResult(TypedDict):
+    """Canonical wire shape."""
+
+    outcome: Literal["applied"]
+    bytes_written: int
+
+
+class FilesMkdirResult(TypedDict):
+    """Canonical wire shape."""
+
+    outcome: Literal["applied"]
+
+
+class FilesRemoveResult(TypedDict):
+    """Canonical wire shape."""
+
+    outcome: Literal["applied"]
+
+
+class FilesRenameResult(TypedDict):
+    """Canonical wire shape."""
+
+    outcome: Literal["applied"]
+
+
+class FilesTouchResult(TypedDict):
+    """Canonical wire shape."""
+
+    outcome: Literal["applied"]
+
+
+class FilesChmodResult(TypedDict):
+    """Canonical wire shape."""
+
+    outcome: Literal["applied"]
+
+
+class FilesSymlinkResult(TypedDict):
+    """Canonical wire shape."""
+
+    outcome: Literal["applied"]
+
+
+class ConfigGetResult(TypedDict):
+    """Canonical wire shape."""
+
+    key: str
+    value: Any
+
+
+class ConfigSetResult(TypedDict):
+    """Canonical wire shape."""
+
+    key: str
+    value: Any
+
+
+class PresetsListResultItem(TypedDict):
+    """Canonical wire shape."""
+
+    key: str
+    value: Preset
+
+
+PresetsListResult = list[PresetsListResultItem]
+
+
+class PresetsGetResult(TypedDict):
+    """Canonical wire shape."""
+
+    key: str
+    value: Preset | None
+
+
+class PresetsSetResult(TypedDict):
+    """Canonical wire shape."""
+
+    key: str
+    value: Preset
+
+
+class PresetsRemoveResult(TypedDict):
+    """Canonical wire shape."""
+
+    key: str
+    removed: bool
+
+
+class ProjectsListResultItem(TypedDict):
+    """Canonical wire shape."""
+
+    cluster: str
+    path: str
+    defaults: Defaults
+    cluster_name: str | None
+    note: NotRequired[str]
+
+
+ProjectsListResult = list[ProjectsListResultItem]
+
+
+class ProjectsSetResult(TypedDict):
+    """Canonical wire shape."""
+
+    cluster: str
+    path: str
+    defaults: Defaults
+    note: NotRequired[str]
+
+
+class ProjectsRemoveResult(TypedDict):
+    """Canonical wire shape."""
+
+    cluster: str
+    path: str
+    removed: bool
+
+
+class EventsSubscribeResult(TypedDict):
+    """Canonical wire shape."""
+
+    events: list[ObservedChange]
+    cursor: str
+    resync: bool

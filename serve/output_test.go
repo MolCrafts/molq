@@ -78,6 +78,7 @@ func TestAJobLeavesOnlyItsOwnFiles(t *testing.T) {
 	defer func() { jobRetention = retention }()
 	service.queue.pruned = time.Time{}
 	service.queue.prune(t.Context())
+	service.queue.calls.Wait()
 	if left, _ := filepath.Glob(filepath.Join(root, ".molq/jobs/*/*")); len(left) != 1 || !strings.HasSuffix(left[0], "response.json") {
 		t.Fatalf("files after the record: %v", left)
 	}
@@ -89,10 +90,10 @@ func TestAJobLeavesOnlyItsOwnFiles(t *testing.T) {
 func TestAKilledJobEndsAndAMissingOneKeepsItsFiles(t *testing.T) {
 	row := registry.Job{ID: "molq-a", Directory: "/p/.molq/jobs/" + strings.Repeat("a", 32)}
 	record := jobRecord{Natives: map[string]nativeIdentity{"7": {ID: "7", Incarnation: "then"}}}
-	if live, missing := record.observe(nil); live || !missing || len(record.Final) != 0 {
+	if live, missing, _ := record.observe(nil, false); live || !missing || len(record.Final) != 0 {
 		t.Fatalf("live %v, missing %v", live, missing)
 	}
-	record.giveUp(row, "failed")
+	record.giveUp(row, "failed", "failed")
 	if job := record.Final["7"]; job.State != "failed" || job.Incarnation != "then" || job.RawState != "MOLQ_LOST" {
 		t.Fatalf("final = %+v", record.Final)
 	}

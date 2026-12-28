@@ -3,9 +3,10 @@
 package lifecycle
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -79,30 +80,23 @@ func (c Command) call(ctx context.Context, verb string, request map[string]any) 
 	if err != nil {
 		return Status{}, err
 	}
-	var document any
-	decoder := json.NewDecoder(bytes.NewReader(result.Stdout))
-	if err = decoder.Decode(&document); err == nil {
-		err = protocol.Current().ValidateDocument(document, "#/$defs/LifecycleReply")
-	}
-	if err != nil {
+	var status Status
+	failure, err := protocol.ReadReply(result.Stdout, "LifecycleReply", &status)
+	switch {
+	case err != nil:
 		// The end of stderr names a broken installation; it also is all there is.
-		stderr := strings.TrimSpace(strings.ToValidUTF8(string(result.Stderr), "\uFFFD"))
+		stderr := strings.TrimSpace(protocol.Text(result.Stderr))
 		return Status{}, protocol.Fail("TRANSPORT_UNAVAILABLE", "The lifecycle command gave no valid answer", map[string]any{
 			"command": c.argv[0], "call": verb, "returncode": result.ReturnCode, "stderr": stderr[max(0, len(stderr)-1024):],
 		})
-	}
-	var reply struct {
-		Result Status
-		Error  *protocol.Error
-	}
-	if err := json.Unmarshal(result.Stdout, &reply); err != nil {
-		return Status{}, err
-	}
-	if reply.Error != nil {
-		return Status{}, protocol.Fail(reply.Error.Kind, reply.Error.Message, reply.Error.Context)
-	}
-	if verb == "status" && reply.Result.State == "" {
+	case failure != nil:
+		return Status{}, failure
+	case verb == "status" && status.State == "":
 		return Status{}, protocol.Fail("TRANSPORT_UNAVAILABLE", "The lifecycle command reported no state", map[string]any{"command": c.argv[0]})
 	}
-	return reply.Result, nil
+	if note := strings.TrimSpace(protocol.Text(result.Stderr)); note != "" && verb == "open" {
+		// What the program has to say although it did what it was asked.
+		fmt.Fprintf(os.Stderr, "molq serve: %s open: %s\n", c.argv[0], note[max(0, len(note)-1024):])
+	}
+	return status, nil
 }

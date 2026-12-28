@@ -3,7 +3,9 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,7 +21,10 @@ type PBS struct{ core }
 
 // NewPBS binds one PBS destination.
 func NewPBS(target transport.Transport, cluster map[string]any) *PBS {
-	return &PBS{core{transport: target, cluster: cluster}}
+	return &PBS{core{
+		transport: target, cluster: cluster, unclear: []string{"Batch protocol error"},
+		hint: "OpenPBS forgets a job when it ends unless the site sets the server attribute job_history_enable to True",
+	}}
 }
 
 func (p *PBS) Validate(spec map[string]any) error {
@@ -37,21 +42,11 @@ func (p *PBS) Validate(spec map[string]any) error {
 		return err
 	}
 	nodes, tasks := defaultInt(resources["nodes"], 1), defaultInt(resources["tasks"], 1)
-	cpus := defaultInt(resources["cpus_per_task"], 1)
-	units, _ := mapAny(spec["execution"])["units"].([]any)
-	for _, item := range units {
-		launch := mapAny(mapAny(item)["launch"])
-		if defaultInt(launch["ranks"], 1) > tasks || defaultInt(launch["threads"], 1) > cpus {
-			return protocol.Fail("EXECUTION_RESOURCE_CONFLICT", "MPI launch exceeds allocation layout", nil)
-		}
+	if err := layout(spec); err != nil {
+		return err
 	}
 	if tasks%nodes != 0 {
 		return unsupported("OpenPBS requires evenly distributed tasks across requested nodes")
-	}
-	if len(units) > 1 {
-		if _, ok := protocol.Int(resources["tasks"]); !ok {
-			return protocol.Fail("RESOURCE_REQUEST_INVALID", "Multi-unit batch execution requires explicit tasks", nil)
-		}
 	}
 	for _, key := range []string{"qos", "reservation", "exclusive"} {
 		if _, ok := scheduling[key]; ok {
@@ -91,7 +86,11 @@ func (p *PBS) Render(spec map[string]any, directory string) (string, error) {
 	for _, item := range anySlice(resources["accelerators"]) {
 		chunk += ":ngpus=" + strconv.Itoa(defaultInt(mapAny(item)["quantity"], 0))
 	}
-	directives := []string{"-l " + chunk, "-o " + quote(path.Join(directory, "stdout")), "-e " + quote(path.Join(directory, "stderr"))}
+	directives := []string{"-l " + chunk, "-j oe", "-o " + quote(path.Join(directory, schedulerLog)), "-r n"}
+	if nodes > 1 {
+		// Without it PBS may put several chunks on one host.
+		directives = append(directives, "-l place=scatter")
+	}
 	if seconds, ok := protocol.Int(resources["time_limit_seconds"]); ok {
 		directives = append(directives, "-l walltime="+strconv.Itoa(seconds/3600)+":"+two(seconds%3600/60)+":"+two(seconds%60))
 	}
@@ -100,7 +99,7 @@ func (p *PBS) Render(spec map[string]any, directory string) (string, error) {
 			directives = append(directives, "-"+pair.flag+" "+value)
 		}
 	}
-	if priority, ok := protocol.Int(scheduling["priority"]); ok {
+	if priority, _ := protocol.Int(scheduling["priority"]); priority > 0 {
 		directives = append(directives, "-p "+strconv.Itoa(priority))
 	}
 	if edges := anySlice(scheduling["dependencies"]); len(edges) > 0 {
@@ -115,7 +114,7 @@ func (p *PBS) Render(spec map[string]any, directory string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return "#!/usr/bin/env bash\n" + prefix("#PBS ", directives) + "cd -- " + quote(directory) + " || exit 126\n" + body, nil
+	return "#!/usr/bin/env bash\n" + prefix("#PBS ", directives) + ownOutput(directory) + body, nil
 }
 
 func (p *PBS) Submit(ctx context.Context, spec map[string]any, directory string) (Job, error) {
@@ -126,7 +125,7 @@ func (p *PBS) Submit(ctx context.Context, spec map[string]any, directory string)
 	if err != nil {
 		return Job{}, err
 	}
-	text, err := p.nativeWithLabel(ctx, []string{"sh", "-c", stageScript + `qsub "$script"`, "sh", strconv.Itoa(len(script))}, "qsub", true, []byte(script), true)
+	text, err := p.submitScript(ctx, "qsub", `qsub "$molq_script"`, script)
 	if err != nil {
 		return Job{}, err
 	}
@@ -138,109 +137,186 @@ func (p *PBS) Submit(ctx context.Context, spec map[string]any, directory string)
 }
 
 func (p *PBS) QueryMany(ctx context.Context, ids []string, _ string) (map[string]Job, error) {
-	if len(ids) == 0 {
-		return map[string]Job{}, nil
-	}
-	text, err := p.native(ctx, append([]string{"qstat", "-x", "-f", "-F", "json"}, ids...), false, nil, false)
+	return inChunks(ids, queryChunk, func(ids []string) (map[string]Job, error) {
+		jobs, ended, err := p.qstat(ctx, ids, "queue")
+		if len(ended) > 0 {
+			history, _, historyErr := p.qstat(ctx, ended, "accounting", "-x")
+			maps.Copy(jobs, history)
+			if err == nil || oversized(historyErr) {
+				err = historyErr
+			}
+		}
+		return jobs, err
+	})
+}
+
+// qstat asks about single jobs and returns also the ones that only the job
+// history can answer for. It ends with the error of one job and answers for the
+// others all the same. Its dates are texts in the time zone of the caller.
+func (p *PBS) qstat(ctx context.Context, ids []string, source string, options ...string) (jobs map[string]Job, ended []string, err error) {
+	argv := slices.Concat([]string{"env", "TZ=UTC", "qstat"}, options, []string{"-f", "-F", "json"}, ids)
+	result, err := p.run(ctx, argv, "qstat", false, nil, false)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return parsePBS(text, "accounting")
+	jobs, err = parsePBS(result.Text(), source)
+	if result.ReturnCode == 0 && err != nil {
+		return nil, nil, err
+	}
+	err = nil
+	for _, id := range lacking(ids, jobs) {
+		reason := explained(string(result.Stderr), id)
+		switch {
+		case strings.Contains(reason, "unknown job id"):
+		case result.ReturnCode == 0 || strings.Contains(reason, "has finished"):
+			ended = append(ended, id)
+		default:
+			err = p.failed(result, "qstat", false)
+		}
+	}
+	return jobs, ended, err
+}
+
+// own returns the IDs of this user's jobs, also of the ended ones that the
+// server remembers.
+func (p *PBS) own(ctx context.Context, ended bool) ([]string, error) {
+	argv := []string{"sh", "-c", `qselect "$@" -u "$(id -un)"`, "sh"}
+	if ended {
+		text, err := p.nativeWithLabel(ctx, append(argv, "-x"), "qselect", false, nil, false)
+		failure, ok := err.(*protocol.Error)
+		if !ok || !containsAny(stringField(failure.Context["stderr"]), []string{"not configured to maintain job history"}) {
+			return strings.Fields(text), err
+		}
+	}
+	text, err := p.nativeWithLabel(ctx, argv, "qselect", false, nil, false)
+	return strings.Fields(text), err
 }
 
 func (p *PBS) List(ctx context.Context, _ string) ([]Job, error) {
-	text, err := p.native(ctx, []string{"sh", "-c", `qstat -f -F json -u "$(id -un)"`}, false, nil, false)
+	ids, err := p.own(ctx, false)
 	if err != nil {
 		return nil, err
 	}
-	jobs, err := parsePBS(text, "queue")
-	if err != nil {
-		return nil, err
-	}
-	out := make([]Job, 0, len(jobs))
-	for _, job := range jobs {
-		out = append(out, job)
-	}
-	return out, nil
+	jobs, err := p.QueryMany(ctx, ids, "")
+	return unfinished(jobs), err
 }
 
 func (p *PBS) History(ctx context.Context, ids []string) (map[string]Job, error) {
 	return p.QueryMany(ctx, ids, "")
 }
 
-func (p *PBS) HistoryRange(context.Context, time.Time, time.Time) ([]Job, error) {
-	return nil, unsupported("This Scheduler does not support historical range queries")
+func (p *PBS) Cancel(ctx context.Context, job Job) (map[string]any, error) {
+	return p.cancel(ctx, job, "qdel")
 }
 
-func (p *PBS) Cancel(ctx context.Context, job Job) (map[string]any, error) {
-	if Terminal(job.State) {
-		return map[string]any{"outcome": "already_terminal"}, nil
+var pbsStates = map[string]string{"Q": "queued", "H": "queued", "W": "queued", "T": "queued", "R": "running", "E": "running", "S": "running", "B": "running"}
+
+// Substates of an ended job, and the statuses OpenPBS gives to a job that it
+// stopped itself. A status from 256 is a signal.
+const (
+	pbsTerminated    = 91
+	pbsFailed        = 93
+	pbsKilledVmem    = -26
+	pbsKilledMem     = -27
+	pbsKilledCPUTime = -28
+	pbsKilledTime    = -29
+	pbsSignal        = 256
+	pbsSIGTERM       = pbsSignal + 15
+)
+
+// pbsEnd explains how an ended job ended. One that was deleted before it ran, or
+// that PBS could not run, has no exit status.
+func pbsEnd(row map[string]any) (state, reason string, code *int) {
+	status, ran := protocol.Int(row["Exit_status"])
+	substate, _ := protocol.Int(row["substate"])
+	switch {
+	case !ran && substate == pbsFailed:
+		return "failed", "failed", nil
+	case !ran:
+		return "cancelled", "cancelled", nil
+	case status >= pbsSignal:
+		signal := 128 + status - pbsSignal
+		code = &signal
+	case status >= 0:
+		code = &status
 	}
-	_, err := p.native(ctx, []string{"qdel", job.NativeID}, true, nil, false)
-	if item, ok := err.(*protocol.Error); ok && item.Kind == "SUBMISSION_REJECTED" {
-		return nil, protocol.Fail("CANCEL_REJECTED", "PBS cancellation rejected", item.Context)
+	switch {
+	case status == 0:
+		return "succeeded", "", code
+	case status == pbsKilledTime || status == pbsKilledCPUTime:
+		return "timed_out", "timeout", code
+	case status == pbsKilledMem || status == pbsKilledVmem:
+		return "failed", "out_of_memory", code
+	case status == pbsSIGTERM || substate == pbsTerminated:
+		return "cancelled", "cancelled", code
 	}
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{"outcome": "accepted"}, nil
+	return "failed", "failed", code
 }
 
 func parsePBS(text, source string) (map[string]Job, error) {
 	var data struct {
-		Jobs map[string]map[string]any `json:"Jobs"`
+		Timestamp any                       `json:"timestamp"`
+		Jobs      map[string]map[string]any `json:"Jobs"`
 	}
-	if err := json.Unmarshal([]byte(text), &data); err != nil || data.Jobs == nil {
-		return nil, protocol.Fail("SCHEDULER_UNAVAILABLE", "Invalid PBS JSON response", nil)
+	// An answer about no job is an envelope without Jobs.
+	if err := json.Unmarshal([]byte(text), &data); err != nil || (data.Jobs == nil && data.Timestamp == nil) {
+		return map[string]Job{}, protocol.Fail("SCHEDULER_UNAVAILABLE", "Invalid PBS JSON response", nil)
 	}
 	jobs := map[string]Job{}
 	for identity, row := range data.Jobs {
 		raw := stringField(row["job_state"])
+		state, reason := pbsStates[raw], ""
 		var code *int
-		if value, ok := protocol.Int(row["Exit_status"]); ok {
-			code = &value
-		}
-		state := map[string]string{"Q": "queued", "H": "queued", "W": "queued", "T": "queued", "R": "running", "E": "running", "S": "running", "B": "running"}[raw]
-		if state == "" {
+		var diagnostic map[string]any
+		switch {
+		case raw == "F" || raw == "C":
+			state, reason, code = pbsEnd(row)
+			if status, ok := protocol.Int(row["Exit_status"]); ok {
+				diagnostic = map[string]any{"exit_status": status}
+			}
+		case state == "":
 			state = "unknown"
 		}
-		if (raw == "F" || raw == "C") && code != nil {
-			switch *code {
-			case 0:
-				state = "succeeded"
-			case 271:
-				state = "cancelled"
-			default:
-				state = "failed"
-			}
-		}
-		output := strings.SplitN(stringField(row["Output_Path"]), ":", 2)
-		outputPath := output[len(output)-1]
-		errorPath := strings.SplitN(stringField(row["Error_Path"]), ":", 2)
+		output, errorFile := pbsPath(row["Output_Path"]), pbsPath(row["Error_Path"])
 		workdir := ""
-		if outputPath != "" {
-			workdir = path.Dir(outputPath)
-			if path.Base(workdir) == ".molq-control" {
-				workdir = path.Dir(workdir)
-			}
+		if output != "" {
+			workdir = path.Dir(output)
 		}
-		ctime := stringField(row["ctime"])
-		jobs[identity] = Job{
-			NativeID: identity, Incarnation: ctime, State: state, Source: source, RawState: raw,
-			ExitCode: code, Workdir: strPtr(workdir), Name: strPtr(stringField(row["Job_Name"])),
-			StdoutPath: strPtr(outputPath), StderrPath: strPtr(errorPath[len(errorPath)-1]),
-			SubmittedAt: unixStamp(row["ctime"]), StartedAt: unixStamp(row["stime"]),
-			EndedAt:   endedStamp(row["obittime"], state),
+		job := Job{
+			NativeID: identity, Incarnation: stringField(row["ctime"]), State: state, Source: source, RawState: raw,
+			ExitCode: code, FailureReason: reason, NativeDiagnostic: diagnostic,
+			Workdir: strPtr(workdir), Name: strPtr(stringField(row["Job_Name"])),
+			SubmittedAt: pbsTime(row["ctime"]), StartedAt: pbsTime(row["stime"]),
 			Partition: strPtr(stringField(row["queue"])), Account: strPtr(stringField(row["Account_Name"])),
 		}
-		if state == "queued" {
-			job := jobs[identity]
-			job.StartedAt = nil
-			job.EstimatedStartAt = unixStamp(mapAny(row["estimated"])["start_time"])
-			jobs[identity] = job
+		job.StdoutPath, job.StderrPath = outputPaths(output, errorFile)
+		if Terminal(state) {
+			job.EndedAt = pbsTime(row["obittime"])
 		}
+		if state == "queued" {
+			job.StartedAt = nil
+			job.EstimatedStartAt = pbsTime(mapAny(row["estimated"])["start_time"])
+		}
+		jobs[identity] = job
 	}
 	return jobs, nil
+}
+
+// pbsPath cuts the host off the name of an output file.
+func pbsPath(value any) string {
+	text := stringField(value)
+	if _, name, ok := strings.Cut(text, ":"); ok {
+		return name
+	}
+	return text
+}
+
+// pbsTime reads the text of ctime(3), or the seconds that other releases print.
+func pbsTime(value any) *string {
+	if stamp, err := time.Parse(time.ANSIC, stringField(value)); err == nil {
+		return strPtr(stamp.Format(time.RFC3339))
+	}
+	return slurmTime(value)
 }
 
 func defaultInt(value any, fallback int) int {
@@ -248,20 +324,4 @@ func defaultInt(value any, fallback int) int {
 		return number
 	}
 	return fallback
-}
-
-func unixStamp(value any) *string {
-	number, ok := protocol.Int(value)
-	if !ok || number == 0 {
-		return nil
-	}
-	text := time.Unix(int64(number), 0).UTC().Format(time.RFC3339)
-	return &text
-}
-
-func endedStamp(value any, state string) *string {
-	if !Terminal(state) {
-		return nil
-	}
-	return unixStamp(value)
 }

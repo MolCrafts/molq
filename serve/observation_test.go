@@ -213,3 +213,5 @@ func TestConcurrentFirstServiceCalls(t *testing.T) {
 	close(start)
 	calls.Wait()
 }
+
+func (*observationScheduler) Receipts() bool { return true }

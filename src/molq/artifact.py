@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from molq.client.path import Path
+    from molq.protocol.types import FilesTransferResult
 
 __all__ = ["Artifact", "ArtifactDelivery", "CopyArtifact", "SharedPathArtifact"]
 
@@ -16,7 +17,7 @@ class ArtifactDelivery:
     """The delivered location and optional raw transfer response."""
 
     location: "Path"
-    transfer_result: dict | None = None
+    transfer_result: "FilesTransferResult | None" = None
 
 
 class Artifact(ABC):

@@ -127,7 +127,6 @@ func (s *Service) configure(method string, params map[string]any) (any, error) {
 	}
 	if kind == runtimeSettings {
 		s.applySettings()
-		s.obs.Clear()
 	}
 	s.Notify()
 	return map[string]any{"key": key, "value": value}, nil
