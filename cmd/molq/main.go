@@ -1,20 +1,14 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
-	"flag"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
-	"time"
 
 	"github.com/mattn/go-isatty"
 
-	"github.com/MolCrafts/molq/watch"
-
-	"github.com/MolCrafts/molq/config"
 	"github.com/MolCrafts/molq/protocol"
 )
 
@@ -25,10 +19,10 @@ func main() {
 		}
 		if item, ok := err.(*protocol.Error); ok {
 			emit(item)
-			os.Exit(exitCode(item.Kind))
+			os.Exit(protocol.Current().ExitCode(item.Kind))
 		}
-		emit(protocol.Fail("INVALID_INPUT", err.Error(), nil))
-		os.Exit(2)
+		emit(protocol.Fail("INTERNAL_ERROR", err.Error(), nil))
+		os.Exit(protocol.Current().ExitCode("INTERNAL_ERROR"))
 	}
 }
 
@@ -63,8 +57,7 @@ func run(args []string) error {
 		return nil
 	}
 	if len(args) > 0 && (args[0] == "--version" || args[0] == "version") {
-		fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","id":1,"result":{"version":"0.9.0"}}`)
-		return nil
+		return printJSON(map[string]any{"version": protocol.Current().Release()})
 	}
 	if len(args) == 0 {
 		printHelp(nil)
@@ -90,67 +83,9 @@ func run(args []string) error {
 	return runServe(args[1:])
 }
 
-func runWatch(args []string) error {
-	flags := flag.NewFlagSet("watch", flag.ContinueOnError)
-	flags.SetOutput(os.Stderr)
-	configPath := flags.String("config", "", "configuration file")
-	registryPath := flags.String("registry", "", "registry database")
-	endpoint := flags.String("endpoint", "", "explicit RPC endpoint")
-	token := flags.String("token", "", "RPC bearer token")
-	interval := flags.Float64("interval", 0, "seconds between observations")
-	projectRoot := flags.String("project-root", "", "target project directory for Shell observations")
-	once := flags.Bool("once", false, "observe once and exit")
-	var clusters stringsFlag
-	flags.Var(&clusters, "cluster", "cluster to observe")
-	if err := flags.Parse(args); err != nil {
-		return protocol.Fail("INVALID_INPUT", err.Error(), nil)
-	}
-	file, _, err := resolveConfig(*configPath)
-	if err != nil {
-		return err
-	}
-	wire, err := newCaller(map[string][]string{
-		"--config": {*configPath}, "--registry": {*registryPath},
-		"--endpoint": {*endpoint}, "--token": {*token},
-	}, 0)
-	if err != nil {
-		return err
-	}
-	defer wire.Close()
-	names := file.Client.Watch.Clusters
-	if len(clusters) > 0 {
-		names = clusters
-	}
-	every := time.Duration(file.Client.Watch.Interval * float64(time.Second))
-	if *interval > 0 {
-		every = time.Duration(*interval * float64(time.Second))
-	}
-	err = watch.Run(context.Background(), wire, watch.Options{
-		Interval: every, Clusters: names, ProjectRoot: *projectRoot, NerveEndpoint: file.Client.Watch.NerveEndpoint,
-		Once: *once, Out: os.Stdout,
-	})
-	var reported *watch.ReportedError
-	if errors.As(err, &reported) {
-		var failure *protocol.Error
-		if errors.As(reported.Err, &failure) {
-			return commandExit{exitCode(failure.Kind)}
-		}
-		return commandExit{1}
-	}
-	return err
-}
-
-type stringsFlag []string
-
-func (s *stringsFlag) String() string { return strings.Join(*s, ",") }
-
-func (s *stringsFlag) Set(value string) error {
-	*s = append(*s, value)
-	return nil
-}
-
+// peelGlobals moves the connection options in front of the words of a command, so
+// that they may stand anywhere, also among the options of rsync.
 func peelGlobals(args []string) []string {
-	globals := map[string]bool{"--registry": true, "--config": true, "--endpoint": true, "--token": true}
 	var flags []string
 	var positionals []string
 	for i := 0; i < len(args); i++ {
@@ -158,11 +93,18 @@ func peelGlobals(args []string) []string {
 			positionals = append(positionals, args[i:]...)
 			break
 		}
-		transferOption := args[i] == "--transfer-deadline" && len(positionals) > 0 && positionals[0] == "transfer"
-		if (globals[args[i]] || transferOption) && i+1 < len(args) {
-			flags = append(flags, args[i], args[i+1])
-			i++
-			continue
+		name, _, attached := strings.Cut(args[i], "=")
+		_, global := connectionOptions[name]
+		if global || (name == transferDeadlineOption && len(positionals) > 0 && positionals[0] == "transfer") {
+			if attached {
+				flags = append(flags, args[i])
+				continue
+			}
+			if i+1 < len(args) {
+				flags = append(flags, args[i], args[i+1])
+				i++
+				continue
+			}
 		}
 		positionals = append(positionals, args[i])
 	}
@@ -173,18 +115,15 @@ func peelGlobals(args []string) []string {
 }
 
 func callRPC(args []string) error {
-	flags, positionals := splitArgs(args)
+	flags, positionals, err := parseOptions("rpc", args)
+	if err != nil {
+		return err
+	}
 	if len(positionals) != 1 {
 		return protocol.Fail("INVALID_INPUT", "usage: molq rpc METHOD", nil)
 	}
 	method := positionals[0]
-	known := false
-	for _, name := range protocol.Current().Methods() {
-		if name == method {
-			known = true
-		}
-	}
-	if !known {
+	if !slices.Contains(protocol.Current().Methods(), method) {
 		return protocol.Fail("METHOD_NOT_FOUND", "Unknown RPC method", map[string]any{"method": method})
 	}
 	paramsText := first(flags["--params"])
@@ -199,7 +138,7 @@ func callRPC(args []string) error {
 	if !ok {
 		return protocol.Fail("INVALID_INPUT", "Named RPC params must be an object", nil)
 	}
-	wire, err := newCaller(flags, 0)
+	wire, err := newCaller(flags)
 	if err != nil {
 		return err
 	}
@@ -208,11 +147,9 @@ func callRPC(args []string) error {
 	if err != nil {
 		return err
 	}
-	encoded, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "result": result})
-	if err != nil {
+	if err := printJSON(result); err != nil {
 		return err
 	}
-	fmt.Fprintln(os.Stdout, string(encoded))
 	if hasCoverageErrors(result) {
 		return commandExit{8}
 	}
@@ -241,21 +178,6 @@ func hasCoverageErrors(result any) bool {
 	}
 }
 
-// resolveConfig loads --config, or ~/.molcrafts/molq/config.json.
-// A missing file starts empty and can be written through RPC. An invalid file
-// is an error. The returned path is what serve should validate.
-func resolveConfig(explicit string) (config.File, string, error) {
-	path := explicit
-	if path == "" {
-		path = config.DefaultPath()
-	}
-	file, err := config.Load(path)
-	if err != nil {
-		return config.File{}, path, err
-	}
-	return file, path, nil
-}
-
 func emit(err *protocol.Error) {
 	if !forceJSON && isatty.IsTerminal(os.Stdout.Fd()) {
 		fmt.Fprint(os.Stdout, formatError(err))
@@ -268,23 +190,4 @@ func emit(err *protocol.Error) {
 	}
 	encoded, _ := json.Marshal(payload)
 	fmt.Fprintln(os.Stdout, string(encoded))
-}
-
-func exitCode(kind string) int {
-	codes := map[string]int{
-		"INVALID_INPUT": 2, "METHOD_NOT_FOUND": 2,
-		"CLUSTER_NOT_FOUND": 3, "CACHE_MISS": 3, "FILE_UNAVAILABLE": 3,
-		"RUNTIME_UNAVAILABLE": 4, "SCHEDULER_UNAVAILABLE": 4, "TRANSPORT_UNAVAILABLE": 4,
-		"SCHEDULER_UNSUPPORTED": 5, "TRANSFER_UNSUPPORTED": 5, "RESOURCE_REQUEST_INVALID": 5,
-		"EXECUTION_RESOURCE_CONFLICT": 5, "RPC_CHANNEL_UNSUPPORTED": 5,
-		"STATE_SCHEMA_INCOMPATIBLE": 5,
-		"WAIT_TIMEOUT":              6,
-		"AUTH_REQUIRED":             7, "PERMISSION_DENIED": 7, "SUBMISSION_REJECTED": 7, "CANCEL_REJECTED": 7, "REQUEUE_REJECTED": 7,
-		"PARTIAL_FAILURE": 8, "CONFLICT": 10, "STATE_BUSY": 10, "OUTCOME_UNKNOWN": 10,
-		"REGISTRY_MISMATCH": 10, "JOB_IDENTITY_MISMATCH": 10, "JOB_IDENTITY_UNVERIFIABLE": 10,
-	}
-	if code, ok := codes[kind]; ok {
-		return code
-	}
-	return 1
 }

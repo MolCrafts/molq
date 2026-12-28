@@ -40,6 +40,36 @@ func (l location) operand(remote bool) string {
 	return l.path
 }
 
+// resolved returns the location with the path that rsync gets: "~" spelled out,
+// and with a root the path that was checked against it. What the end of a path
+// means to rsync stays: "dir" names the entry, "dir/" what is in it.
+func (l location) resolved(ctx context.Context) (location, error) {
+	contents := l.path == "" || l.path == "." || l.path == ".."
+	for _, end := range []string{"/", "/.", "/.."} {
+		contents = contents || strings.HasSuffix(l.path, end)
+	}
+	if l.root != "" && strings.Contains(l.path, "/./") {
+		return l, protocol.Fail("INVALID_INPUT", "A transfer path with a root cannot contain /./", map[string]any{"path": l.path})
+	}
+	target := transport.Create(l.transport)
+	at, err := scopedPath(ctx, target, l.path, l.root, !contents)
+	if err != nil {
+		return l, err
+	}
+	if l.root == "" {
+		l.path = at
+		return l, checkRoot(at)
+	}
+	if err := validateScopedTransfer(ctx, target, at, l.root); err != nil {
+		return l, err
+	}
+	if contents {
+		at = strings.TrimSuffix(at, "/") + "/"
+	}
+	l.path = at
+	return l, checkRoot(at)
+}
+
 func (s *Service) transfer(ctx context.Context, params map[string]any) (any, error) {
 	var sources []location
 	for _, item := range anySlice(params["sources"]) {
@@ -56,10 +86,16 @@ func (s *Service) transfer(ctx context.Context, params map[string]any) (any, err
 	if err != nil {
 		return nil, err
 	}
+	check := protocol.CheckRsyncOption
+	for _, item := range append(sources[:len(sources):len(sources)], destination) {
+		if item.root != "" {
+			check = protocol.CheckScopedRsyncOption
+		}
+	}
 	args := []string{"rsync"}
 	for _, option := range anySlice(params["options"]) {
 		word, _ := option.(string)
-		if err := protocol.CheckRsyncOption(word); err != nil {
+		if err := check(word); err != nil {
 			return nil, err
 		}
 		args = append(args, word)
@@ -69,28 +105,30 @@ func (s *Service) transfer(ctx context.Context, params map[string]any) (any, err
 			return nil, protocol.Fail("INVALID_INPUT", "All transfer sources must be on one host", nil)
 		}
 	}
-	runner, rsh, operands, err := transferRoute(sources, destination)
-	if err != nil {
-		return nil, err
-	}
-	args = append(append(append(args, rsh...), "--"), operands...)
 	release, err := s.acquireTransfer(ctx, sources[0], destination)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	for _, item := range append(append([]location{}, sources...), destination) {
-		if item.root != "" {
-			if err := validateScopedTransfer(ctx, transport.Create(item.transport), item.path, item.root); err != nil {
-				return nil, err
-			}
+	for i := range sources {
+		if sources[i], err = sources[i].resolved(ctx); err != nil {
+			return nil, err
 		}
 	}
+	if destination, err = destination.resolved(ctx); err != nil {
+		return nil, err
+	}
+	runner, rsh, operands, err := transferRoute(sources, destination)
+	if err != nil {
+		return nil, err
+	}
+	args = append(append(append(args, rsh...), "--"), operands...)
 	deadline := transferTimeout
 	if seconds, ok := protocol.Int(params["timeout_seconds"]); ok {
 		deadline = time.Duration(seconds) * time.Second
 	}
-	result, err := runner.Run(ctx, args, deadline, nil, false)
+	// rsync -v names every file. A long list must not stop the copy.
+	result, err := runner.Run(transport.Abridge(ctx), args, deadline, nil, false)
 	if err != nil {
 		if failure, ok := err.(*protocol.Error); ok && failure.Context["dispatched"] == true {
 			return nil, protocol.FailOutcome("OUTCOME_UNKNOWN", "Target transfer outcome is uncertain", "unknown", failure.Context)
@@ -144,7 +182,7 @@ func transferRoute(sources []location, destination location) (transport.Transpor
 	}
 	quoted := make([]string, len(shell))
 	for i, word := range shell {
-		quoted[i] = "'" + strings.ReplaceAll(word, "'", "'\"'\"'") + "'"
+		quoted[i] = transport.Quote(word)
 	}
 	return transport.Local{}, []string{"--rsh=" + strings.Join(quoted, " ")}, operands, nil
 }
@@ -213,15 +251,18 @@ func checkRoot(requested string) error {
 	return nil
 }
 
-// acquireTransfer takes the concurrency slot of the first cluster involved.
-// Serve-host-only copies touch no cluster and take none.
+// acquireTransfer takes one of the few places for long copies: one at a time for
+// each cluster. The queries and mutations of that cluster go on meanwhile.
 func (s *Service) acquireTransfer(ctx context.Context, source, destination location) (func(), error) {
-	for _, id := range []string{source.clusterID, destination.clusterID} {
-		if id != "" {
-			return s.acquire(ctx, id)
-		}
+	id := source.clusterID
+	if id == "" {
+		id = destination.clusterID
 	}
-	return func() {}, nil
+	key := ""
+	if id != "" {
+		key = "transfer " + id
+	}
+	return s.enter(ctx, id, key, s.copySlots)
 }
 
 // clusterTransport is the Transport a Cluster is registered with. A lifecycle

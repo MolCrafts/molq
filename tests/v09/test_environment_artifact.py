@@ -31,7 +31,6 @@ def test_environments_keep_literal_arguments_and_prepared_resources():
         "run",
         "--no-capture-output",
         "--prefix=/shared/prepared env",
-        "--",
         *command,
     ]
     assert uv.wrap(command) == [
@@ -72,6 +71,12 @@ def test_environments_keep_literal_arguments_and_prepared_resources():
         JobSpec.argv(wrapped).to_wire()["execution"]["units"][0]["command"]["argv"]
         == wrapped
     )
+
+
+@pytest.mark.parametrize("command", ["echo hi", b"echo hi", [], ["-c", "x"]])
+def test_environments_take_argv_and_not_text(command):
+    with pytest.raises(ValueError, match="argv"):
+        CondaEnvironment(name="prepared").wrap(command)
 
 
 def test_apptainer_wraps_explicit_sif_and_preserves_literal_arguments():
@@ -196,7 +201,11 @@ def test_stage_once_run_twice_and_deliver_separately(tmp_path):
         "import pathlib, sys\npathlib.Path(sys.argv[1]).write_text(sys.argv[2])\n"
     )
     launcher = tmp_path / "prepared conda"
-    launcher.write_text('#!/bin/sh\nshift 4\nexec "$@"\n')
+    # Like conda, it runs whatever follows its options, also a "--".
+    launcher.write_text(
+        '#!/bin/sh\n[ "$1 $2 $3" = "run --no-capture-output --name=prepared" ] '
+        '|| exit 2\nshift 3\nexec "$@"\n'
+    )
     launcher.chmod(0o700)
     env = CondaEnvironment(name="prepared", executable=str(launcher))
     with Molq(registry=tmp_path / "registry.db") as client:

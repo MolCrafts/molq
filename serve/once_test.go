@@ -139,3 +139,5 @@ func (s *lostSubmissionScheduler) RecoverSubmission(_ context.Context, lookup sc
 	}
 	return scheduler.Job{NativeID: "42", Incarnation: "fixture", State: "queued", Source: "queue"}, nil
 }
+
+func (*lostSubmissionScheduler) Receipts() bool { return false }

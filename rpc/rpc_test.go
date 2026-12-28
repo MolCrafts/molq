@@ -110,3 +110,14 @@ func open(t *testing.T) *serve.Service {
 	t.Cleanup(func() { _ = service.Close() })
 	return service
 }
+
+func TestWholeNumbersArriveAsTheyWereSent(t *testing.T) {
+	payload, err := decode([]byte(`{"a":9007199254740993,"b":[123456789012345678901234567890],"c":1.5}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := marshal(payload)
+	if want := `{"a":9007199254740993,"b":[123456789012345678901234567890],"c":1.5}`; err != nil || string(out) != want {
+		t.Fatalf("%s, %v", out, err)
+	}
+}

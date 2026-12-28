@@ -6,8 +6,10 @@ import (
 	"errors"
 	"os"
 	"path"
+	"reflect"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/MolCrafts/molq/protocol"
 	"github.com/MolCrafts/molq/registry"
@@ -21,6 +23,7 @@ func (s *Service) ensure() {
 		s.schedulers = map[string]*tracked{}
 		s.locks = map[string]chan struct{}{}
 		s.nativeSlots = make(chan struct{}, batchConcurrency)
+		s.copySlots = make(chan struct{}, transferConcurrency)
 	})
 }
 
@@ -34,7 +37,11 @@ func (s *Service) cluster(name string) (map[string]any, *tracked, error) {
 	}
 	id, _ := cluster["id"].(string)
 	item := s.schedulers[id]
-	if item == nil {
+	// Another process may have changed the definition in the same registry.
+	if item == nil || !reflect.DeepEqual(item.definition["revision"], cluster["revision"]) {
+		if item != nil {
+			s.obs.Forget(id)
+		}
 		native, err := scheduler.Create(cluster, s.runner(cluster))
 		if err != nil {
 			return nil, nil, err
@@ -81,7 +88,7 @@ func (s *Service) dispatch(method string, params map[string]any) (any, error) {
 		}
 		return s.describe(ctx, cluster)
 	case "clusters.close":
-		return s.closeCluster(ctx, stringField(params["cluster"]))
+		return s.closeCluster(ctx, stringField(params["cluster"]), params["force"] == true)
 	case "clusters.register", "clusters.update", "clusters.remove":
 		return s.mutateCluster(method, params)
 	case "jobs.validate", "jobs.preview", "jobs.submit":
@@ -105,11 +112,11 @@ func (s *Service) dispatch(method string, params map[string]any) (any, error) {
 		}
 		return result, nil
 	case "jobs.list":
-		_, values, err := s.listCluster(ctx, stringField(params["cluster"]), stringField(params["project_root"]), stringField(params["project_scope"]))
+		_, values, failures, err := s.listCluster(ctx, stringField(params["cluster"]), stringField(params["project_root"]), stringField(params["project_scope"]))
 		if err != nil {
 			return nil, err
 		}
-		return Collection(filterSnapshots(values, params), nil), nil
+		return listPage(filterSnapshots(values, params), failures, params), nil
 	case "jobs.observe", "jobs.history":
 		return s.query(ctx, method, params)
 	case "jobs.requeue":
@@ -189,7 +196,7 @@ func (s *Service) mutateCluster(method string, params map[string]any) (any, erro
 	}
 	delete(s.schedulers, id)
 	s.mu.Unlock()
-	s.obs.Clear()
+	s.obs.Forget(id)
 	s.Notify()
 	return result, nil
 }
@@ -234,10 +241,11 @@ func (s *Service) submit(ctx context.Context, method string, params map[string]a
 	if _, err := Normalize(mapValue(params["spec"]), nil); err != nil {
 		return nil, err
 	}
-	if _, _, err := s.defaultsFor(cluster, anySlice(params["presets"])); err != nil {
+	defaults, _, err := s.defaultsFor(cluster, anySlice(params["presets"]))
+	if err != nil {
 		return nil, err
 	}
-	if method == "jobs.submit" && s.budget() != (budgets{}) {
+	if method == "jobs.submit" && s.short(ctx, item, mapValue(params["spec"]), defaults) {
 		// Before this Cluster is locked: places may be held on any Cluster.
 		s.releasePlaces(ctx)
 	}
@@ -291,6 +299,25 @@ func (s *Service) submit(ctx context.Context, method string, params map[string]a
 		return nil, protocol.Fail("CONFLICT", "Cluster changed before native submission", nil)
 	}
 	return item.submit(ctx, params, spec, directory, revision)
+}
+
+// short reports that a submission may lack room, so that it is worth asking
+// which of the counted jobs have ended. The jobs of a machine wait in any case.
+func (s *Service) short(ctx context.Context, item *tracked, spec, defaults map[string]any) bool {
+	budget := s.budget()
+	if budget == (budgets{}) || item.machine != nil {
+		return false
+	}
+	rows, err := s.Registry.OpenJobs(ctx)
+	if err != nil {
+		return true
+	}
+	machines, err := s.Registry.Machines(ctx)
+	if err != nil {
+		return true
+	}
+	planned, err := Normalize(spec, defaults)
+	return err != nil || !budget.fits(held(rows, machines), item.demand(planned))
 }
 
 // plan layers preferences under the request, then checks the allocation.
@@ -400,10 +427,9 @@ func (s *Service) identity(ctx context.Context, item *tracked, ref map[string]an
 	job, ok := s.onRecord(ctx, []map[string]any{ref})[id]
 	if !ok {
 		jobs, err := item.QueryMany(ctx, []string{id}, stringField(ref["project_root"]))
-		if err != nil {
+		if job, ok = jobs[id]; !ok && err != nil {
 			return scheduler.Job{}, err
 		}
-		job, ok = jobs[id]
 	}
 	if !ok || job.Incarnation == "" {
 		return scheduler.Job{}, protocol.Fail("JOB_IDENTITY_UNVERIFIABLE", "Cannot confirm native allocation identity", nil)
@@ -478,24 +504,49 @@ func (s *Service) logs(ctx context.Context, params map[string]any) (any, error) 
 	if err != nil { // Not submitted by this molq: the files are all there is.
 		row = registry.Job{ClusterID: item.cluster, Machine: item.cluster}
 	}
+	wanted := limit
+	limit = max(limit, utf8.UTFMax) // Room for one character at least.
 	_, name, _ := strings.Cut(location, "/"+stringField(ref["run_id"])+"/")
 	data, err := s.Registry.Output(ctx, row.ID, name, offset, limit)
+	final := err == nil
 	if errors.Is(err, os.ErrNotExist) {
+		final = scheduler.Terminal(job.State)
 		if data, err = s.readLog(ctx, item.runner(row), row.Machine, location, project, offset, limit); err != nil {
 			// It may have been brought in while this call looked for it.
 			if stored, storedErr := s.Registry.Output(ctx, row.ID, name, offset, limit); storedErr == nil {
 				data, err = stored, nil
+			} else if cause := record.lostOutput(job.NativeID); len(cause) > 0 {
+				err = protocol.Fail("FILE_UNAVAILABLE", "The output of this job could not be saved", map[string]any{"cause": cause})
 			}
 		}
 	}
-	return logChunk(offset, data, err)
-}
-
-func logChunk(offset int, data []byte, err error) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"text": string(data), "next_offset": offset + len(data), "bytes_read": len(data)}, nil
+	// Less than was asked for is all there is.
+	return logChunk(offset, wanted, data, final && len(data) < limit), nil
+}
+
+// logChunk cuts a log where a character ends, so that the texts of all chunks
+// make up the whole. It holds at least one character, however small wanted is.
+// The bytes of an unfinished last character wait for the next chunk, unless the
+// log ends with them. Escaped as JSON the text fits into a frame.
+func logChunk(offset, wanted int, data []byte, end bool) map[string]any {
+	size, escaped := 0, 0
+	for size < len(data) && (end || utf8.FullRune(data[size:])) {
+		char, width := utf8.DecodeRune(data[size:])
+		cost := width
+		if char < ' ' || char == utf8.RuneError && width == 1 || char == '\u2028' || char == '\u2029' {
+			cost = 6
+		} else if char == '"' || char == '\\' {
+			cost = 2
+		}
+		if size > 0 && (size+width > wanted || escaped+cost > answerBytes) {
+			break
+		}
+		size, escaped = size+width, escaped+cost
+	}
+	return map[string]any{"text": string(data[:size]), "next_offset": offset + size, "bytes_read": size}
 }
 
 func (s *Service) readLog(ctx context.Context, runner transport.Transport, machine, location, project string, offset, limit int) ([]byte, error) {

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from molq.lavas.http import PAGE
+
 BUILD_STATES = (
     "UNSPECIFIED",
     "ACCEPTED",
@@ -53,12 +55,12 @@ def create_image_build(
     }
 
 
-def list_image_builds(name: str) -> dict[str, Any]:
-    """``ListImageBuilds`` body filtered by exact build name (willmat page)."""
+def list_image_builds(name: str, page: int) -> dict[str, Any]:
+    """``ListImageBuilds`` body filtered by exact build name."""
     return {
         "Action": "ListImageBuilds",
-        "Page": 1,
-        "PageSize": 100,
+        "Page": page,
+        "PageSize": PAGE,
         "Sort": None,
         "Name": name,
     }

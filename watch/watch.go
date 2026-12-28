@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"time"
 
@@ -23,8 +24,7 @@ type Options struct {
 	Out           io.Writer
 }
 
-// Run calls jobs.observe on the serve process. Notification failure does not
-// change submitted work.
+// Caller is the public RPC client that watch asks through.
 type Caller interface {
 	CallContext(context.Context, string, map[string]any) (any, error)
 }
@@ -36,6 +36,8 @@ type ReportedError struct{ Err error }
 func (e *ReportedError) Error() string { return e.Err.Error() }
 func (e *ReportedError) Unwrap() error { return e.Err }
 
+// Run calls jobs.observe on the serve process at every interval. Notification
+// failure does not change submitted work.
 func Run(ctx context.Context, service Caller, options Options) error {
 	if options.Interval <= 0 {
 		options.Interval = 5 * time.Second
@@ -43,77 +45,27 @@ func Run(ctx context.Context, service Caller, options Options) error {
 	if options.Out == nil {
 		options.Out = io.Discard
 	}
+	send, stop := notifications(ctx, options.NerveEndpoint)
+	defer stop()
+	w := &watcher{service: service, options: options, send: send, clusters: map[string]*cluster{}}
 	backoff := options.Interval
-	sendNotification, stopNotifications := notifications(ctx, options.NerveEndpoint)
-	defer stopNotifications()
-	cursors := map[string]string{}
-	reported := map[string]string{}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		names := options.Clusters
-		if len(names) == 0 {
-			listed, err := service.CallContext(ctx, "clusters.list", map[string]any{})
-			if err != nil {
-				if writeErr := reportError(options.Out, reported, "", err); writeErr != nil {
-					return writeErr
-				}
-				if options.Once {
-					return &ReportedError{Err: err}
-				}
-				if !sleep(ctx, backoff) {
-					return ctx.Err()
-				}
-				backoff = nextBackoff(backoff, options.Interval)
-				continue
-			}
-			for _, item := range mapList(listed) {
-				names = append(names, stringField(item["name"]))
-			}
-		}
-		failed := false
-		var firstError error
-		for _, name := range names {
-			params := map[string]any{"cluster": name}
-			if options.ProjectRoot != "" {
-				params["project_root"] = options.ProjectRoot
-			}
-			if cursor := cursors[name]; cursor != "" {
-				params["cursor"] = cursor
-			}
-			observed, err := service.CallContext(ctx, "jobs.observe", params)
-			if err != nil {
-				failed = true
-				if firstError == nil {
-					firstError = err
-				}
-				if writeErr := reportError(options.Out, reported, name, err); writeErr != nil {
-					return writeErr
-				}
-				continue
-			}
-			delete(reported, name)
-			body := observed.(map[string]any)
-			cursors[name] = stringField(body["cursor"])
-			for _, change := range mapList(body["changes"]) {
-				if err := writeEvent(options.Out, change); err != nil {
-					return err
-				}
-				sendNotification(change)
-			}
-
+		failure, err := w.sample(ctx)
+		if err != nil {
+			return err
 		}
 		if options.Once {
-			if firstError != nil {
-				return &ReportedError{Err: firstError}
+			if failure != nil {
+				return &ReportedError{Err: failure}
 			}
 			return nil
 		}
 		wait := options.Interval
-		if failed {
-			wait = backoff
-			backoff = nextBackoff(backoff, options.Interval)
+		if failure != nil {
+			wait, backoff = backoff, nextBackoff(backoff, options.Interval)
 		} else {
 			backoff = options.Interval
 		}
@@ -121,6 +73,130 @@ func Run(ctx context.Context, service Caller, options Options) error {
 			return ctx.Err()
 		}
 	}
+}
+
+// watcher keeps between two samples what has been said already, so that every
+// condition is printed when it changes and not at every sample.
+type watcher struct {
+	service  Caller
+	options  Options
+	send     func(map[string]any)
+	listing  string // The failure of clusters.list that was printed last.
+	clusters map[string]*cluster
+}
+
+// maxParts bounds the answers about one cluster in one sample.
+const maxParts = 8
+
+type cluster struct {
+	cursor   string
+	failure  string
+	resync   bool
+	coverage string
+}
+
+// sample asks about every cluster once. failure is the first error of a call; it
+// is printed already. err means that nothing can be printed any more.
+func (w *watcher) sample(ctx context.Context) (failure, err error) {
+	names := w.options.Clusters
+	if len(names) == 0 {
+		listed, failure := w.service.CallContext(ctx, "clusters.list", map[string]any{})
+		if failure != nil {
+			return failure, reportError(w.options.Out, &w.listing, failure)
+		}
+		w.listing = ""
+		for _, item := range mapList(listed) {
+			names = append(names, stringField(item["name"]))
+		}
+	}
+	for _, name := range names {
+		known := w.clusters[name]
+		if known == nil {
+			known = &cluster{}
+			w.clusters[name] = known
+		}
+		failed, err := w.observe(ctx, name, known)
+		if err != nil {
+			return nil, err
+		}
+		if failure == nil {
+			failure = failed
+		}
+	}
+	return failure, nil
+}
+
+// observe samples one cluster and prints what changed. A long list of changes
+// comes in parts, and the next cursor confirms the last one, so it asks on while
+// there are any. What is left after maxParts waits for the next sample: on a
+// cluster that never rests, the interval still counts.
+func (w *watcher) observe(ctx context.Context, name string, known *cluster) (failure, err error) {
+	for part := 0; part < maxParts; part++ {
+		params := map[string]any{"cluster": name, "changes_only": true}
+		if w.options.ProjectRoot != "" {
+			params["project_root"] = w.options.ProjectRoot
+		}
+		if known.cursor != "" {
+			params["cursor"] = known.cursor
+		}
+		observed, failure := w.service.CallContext(ctx, "jobs.observe", params)
+		if failure != nil {
+			return failure, reportError(w.options.Out, &known.failure, failure)
+		}
+		known.failure = ""
+		body, _ := observed.(map[string]any)
+		changes := mapList(body["changes"])
+		if err := w.report(name, known, body, changes); err != nil {
+			return nil, err
+		}
+		if len(changes) == 0 {
+			break
+		}
+	}
+	return nil, nil
+}
+
+// report prints one answer.
+func (w *watcher) report(name string, known *cluster, body map[string]any, changes []map[string]any) error {
+	// The first baseline is no news. A later one hides what happened before it.
+	resync := body["resync"] == true && known.cursor != ""
+	if resync && !known.resync {
+		if err := writeEvent(w.options.Out, "watch.resync", map[string]any{"cluster": name}); err != nil {
+			return err
+		}
+	}
+	known.resync, known.cursor = resync, stringField(body["cursor"])
+	if err := w.reportCoverage(name, known, body["coverage"]); err != nil {
+		return err
+	}
+	for _, change := range changes {
+		if err := writeEvent(w.options.Out, "events", change); err != nil {
+			return err
+		}
+		w.send(change)
+	}
+	return nil
+}
+
+// reportCoverage says when a part of the cluster stops answering, because no
+// change is reported meanwhile, and when all of it answers again.
+func (w *watcher) reportCoverage(name string, known *cluster, value any) error {
+	coverage, _ := value.(map[string]any)
+	failures := mapList(coverage["errors"])
+	signature := ""
+	if coverage["complete"] == false {
+		signature = "incomplete"
+		for _, failure := range failures {
+			signature += "\n" + signatureOf(failure)
+		}
+	}
+	if signature == known.coverage {
+		return nil
+	}
+	known.coverage = signature
+	return writeEvent(w.options.Out, "watch.coverage", map[string]any{
+		"cluster": name, "complete": signature == "", "errors": append([]map[string]any{}, failures...),
+	})
 }
 
 // Notifications run independently of sampling. A slow recipient may lose
@@ -182,8 +258,8 @@ func mapList(value any) []map[string]any {
 	}
 }
 
-func writeEvent(out io.Writer, event map[string]any) error {
-	encoded, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "events", "params": event})
+func writeEvent(out io.Writer, method string, params map[string]any) error {
+	encoded, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
 	if err != nil {
 		return err
 	}
@@ -191,24 +267,30 @@ func writeEvent(out io.Writer, event map[string]any) error {
 	return err
 }
 
-func reportError(out io.Writer, reported map[string]string, cluster string, err error) error {
-	signature := errorSignature(err)
-	if reported[cluster] == signature {
+// reportError prints an error unless it is the one printed last.
+func reportError(out io.Writer, last *string, err error) error {
+	data := map[string]any{"message": err.Error()}
+	if item, ok := err.(*protocol.Error); ok {
+		data = item.Data()
+	}
+	signature := signatureOf(data)
+	if *last == signature {
 		return nil
 	}
-	if writeErr := writeError(out, err); writeErr != nil {
-		return writeErr
-	}
-	reported[cluster] = signature
-	return nil
+	*last = signature
+	return writeError(out, err)
 }
 
-func errorSignature(err error) string {
-	item, ok := err.(*protocol.Error)
-	if !ok {
-		return err.Error()
+// signatureOf tells two errors apart. The detail does not count: it can name a
+// port or a time that differs at every attempt.
+func signatureOf(data map[string]any) string {
+	data = maps.Clone(data)
+	if context, ok := data["context"].(map[string]any); ok {
+		context = maps.Clone(context)
+		delete(context, "detail")
+		data["context"] = context
 	}
-	encoded, _ := json.Marshal(item.Data())
+	encoded, _ := json.Marshal(data)
 	return string(encoded)
 }
 

@@ -13,12 +13,14 @@ describes the order.
 
 ## Steps
 
-1. **Edit the source only.** Schemas live in `tools/build_contract.py`; the
-   Python projection lives in `src/molq/client/objects.py` and
-   `src/molq/client/jobs.py`. Never edit `src/molq/protocol/contract.json`,
-   `protocol/contract.json`, `src/molq/protocol/types.py`,
-   `src/molq/client/async_objects.py`, `src/molq/client/async_jobs.py` or
-   `sdk/typescript/src/types.ts` by hand.
+1. **Edit the source only.** Requests live in `tools/build_contract.py`, answers
+   and error kinds with their exit codes in `tools/contract_results.py`, and what
+   programs of a site print in `tools/contract_programs.py`. The Python projection
+   lives in `src/molq/client/objects.py`, `src/molq/client/jobs.py` and
+   `src/molq/client/preferences.py`. Never edit
+   `src/molq/protocol/contract.json`, `protocol/contract.json`,
+   `src/molq/protocol/types.py`, `src/molq/client/async_*.py` made from these
+   three, or `sdk/typescript/src/types.ts` by hand.
 2. **Implement the serve side in Go.** The method's behavior belongs to the
    Go serve process (`serve/`, `scheduler/`, `registry/`); clients stay
    peers over public RPC.
@@ -33,6 +35,8 @@ describes the order.
 
 4. **Test every peer.** Add or update Go, `tests/v09` and
    `sdk/typescript/test` coverage (see the `molq-test` skill).
+   `serve/result_test.go` checks real answers against `results`; add new methods
+   there.
 5. **Update the docs that describe the surface.** The reference pages under
    `docs/reference/` and `docs/cli.md`; `docs/spec/` when the normative
    contract changes (see the `molq-docs` skill).

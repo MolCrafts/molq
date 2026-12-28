@@ -210,3 +210,5 @@ func TestQueryFlightsHaveBoundedAdmission(t *testing.T) {
 		t.Fatalf("bounded admission = %#v, calls = %d", err, item.calls.Load())
 	}
 }
+
+func (*sharedScheduler) Receipts() bool { return true }

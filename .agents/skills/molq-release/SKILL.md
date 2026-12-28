@@ -12,11 +12,10 @@ explicit release.
 
 ## Steps
 
-1. **Bump every version together.** `version` in `pyproject.toml`,
-   `__version__` in `src/molq/__init__.py`, the binary version in
-   `cmd/molq/main.go`, the protocol `release` in `tools/build_contract.py`,
-   the expected version in `tools/check_wheel.py`, and
-   `sdk/typescript/package.json` plus `sdk/typescript/package-lock.json`.
+1. **Bump the version.** `version` in `pyproject.toml`, and
+   `npm version --no-git-tag-version VERSION` in `sdk/typescript`. The binary,
+   `molq.__version__` and `tools/check_wheel.py` read it from the contract or the
+   installed package.
 2. **Regenerate the contract and client types.**
    `uv run python tools/build_contract.py` and
    `uv run python tools/generate_clients.py`.
@@ -40,6 +39,6 @@ explicit release.
 
 ## Done when
 
-- All version locations agree and `tools/check_generated.py` passes.
+- `tests/v09/test_packaging.py` and `tools/check_generated.py` pass.
 - The wheel check passes outside the checkout.
 - The `v<version>` tag is pushed and the release workflow is green.

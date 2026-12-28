@@ -1,51 +1,43 @@
 package main
 
 import (
-	"github.com/MolCrafts/molq/config"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/MolCrafts/molq/protocol"
 )
 
-func TestResolveConfigUsesDefaultFile(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	path := filepath.Join(home, ".molcrafts", "molq", "config.json")
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+func TestConnectionOptionsGoBeforeTheFile(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	path := filepath.Join(t.TempDir(), "config.json")
+	body := `{"client":{"endpoint":"http://file","token":"file","registry":"/file.db","executable":"/file/molq"}}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	body := []byte(`{"client":{"watch":{"interval":30,"clusters":["Arrhenius"]}}}`)
-	if err := os.WriteFile(path, body, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	file, resolved, err := resolveConfig("")
+	options, _, err := connect(map[string][]string{"--config": {path}, "--endpoint": {"http://flag"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resolved != path || file.Client.Watch.Interval != 30 || len(file.Client.Watch.Clusters) != 1 || file.Client.Watch.Clusters[0] != "Arrhenius" {
-		t.Fatalf("resolved=%s file=%+v", resolved, file.Client.Watch)
+	if options.Endpoint != "http://flag" || options.Token != "file" || options.Registry != "/file.db" ||
+		options.Executable != "/file/molq" || options.Config != path {
+		t.Fatalf("%+v", options)
+	}
+	// The default file may be absent, so its name is not passed on.
+	options, _, err = connect(nil)
+	if bundled, _ := clientExecutable(); err != nil || options.Config != "" || options.Executable != bundled {
+		t.Fatalf("%+v, %v", options, err)
 	}
 }
 
-func TestResolveConfigMissingDefaultIsEmpty(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	file, resolved, err := resolveConfig("")
-	if err != nil || resolved != config.DefaultPath() || file.Client.Watch.Interval != 0 {
-		t.Fatalf("resolved=%q err=%v interval=%v", resolved, err, file.Client.Watch.Interval)
-	}
-}
-
-func TestResolveConfigInvalidDefaultErrors(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	path := filepath.Join(home, ".molcrafts", "molq", "config.json")
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte("{"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := resolveConfig(""); err == nil {
-		t.Fatal("expected invalid configuration to fail")
+func TestAMissingConfigurationIsAnErrorForEveryCommand(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "config.json")
+	for _, args := range [][]string{
+		{"cluster", "list"}, {"serve", "--stdio"}, {"watch", "--once"}, {"ping"}, {"rpc", "clusters.list"},
+	} {
+		err := run(append(args, "--config", missing))
+		if failure, ok := err.(*protocol.Error); !ok || failure.Kind != "INVALID_INPUT" || failure.Context["path"] != missing {
+			t.Errorf("%v: %v", args, err)
+		}
 	}
 }

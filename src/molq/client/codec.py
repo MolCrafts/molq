@@ -2,16 +2,80 @@
 
 import json
 import math
+from ipaddress import ip_address
+from os import PathLike
 from typing import Any
 from urllib.parse import urlsplit
+from urllib.request import getproxies, proxy_bypass
 
 from molq.errors import MolqError
 
 MAX_FRAME = 1048576
 
 
-def validate_connection(endpoint: Any, token: Any, registry_id: Any) -> None:
+# What a call with a time limit of its own gets on top of it, so that serve ends
+# the operation, and says how, before the client gives up on it.
+_MARGIN = 15
+# How long a client that was interrupted waits for a mutation it has sent.
+GRACE = 10
+
+
+def given(**params: Any) -> dict[str, Any]:
+    """Return the parameters that are not None: the optional ones a caller left out."""
+    return {name: value for name, value in params.items() if value is not None}
+
+
+def call_limit(timeout: float, params: dict[str, Any]) -> float:
+    """Return how long one call may take; timeout_seconds may ask for more."""
+    seconds = params.get("timeout_seconds")
+    if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
+        return max(timeout, seconds + _MARGIN)
+    return timeout
+
+
+def is_loopback(endpoint: str) -> bool:
+    """Tell whether an endpoint is on this computer. No proxy may see its token."""
+    host = urlsplit(endpoint).hostname or ""
+    if host == "localhost":
+        return True
+    try:
+        return ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def proxy_for(endpoint: str) -> str | None:
+    """Return the proxy that the environment names for an endpoint, if any."""
+    parts = urlsplit(endpoint)
+    if is_loopback(endpoint) or proxy_bypass(parts.hostname or ""):
+        return None
+    return getproxies().get(parts.scheme)
+
+
+def connection_error(cause: BaseException, *, uncertain: bool) -> MolqError:
+    """Return the error for a call without an answer; ``detail`` says why.
+
+    Args:
+        cause: What went wrong.
+        uncertain: The peer may have applied a mutation.
+    """
+    return MolqError(
+        "OUTCOME_UNKNOWN" if uncertain else "RUNTIME_UNAVAILABLE",
+        "RPC connection failed",
+        outcome="unknown" if uncertain else "not_applied",
+        detail=(str(cause) or type(cause).__name__)[:512],
+    )
+
+
+def validate_connection(
+    endpoint: Any, token: Any, registry_id: Any, config: Any, registry: Any
+) -> None:
     """Reject malformed explicit connection settings without opening a session."""
+    for name, path in (("config", config), ("registry", registry)):
+        if path is not None and (
+            not isinstance(path, (str, PathLike)) or not str(path)
+        ):
+            raise MolqError("INVALID_INPUT", "Expected a nonempty path", field=name)
     if endpoint is not None:
         try:
             if (

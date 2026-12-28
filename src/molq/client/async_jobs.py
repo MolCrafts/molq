@@ -8,10 +8,12 @@ import math
 import time
 from typing import TYPE_CHECKING
 
+from molq.client.codec import given
 from molq.errors import MolqError
 
 if TYPE_CHECKING:
     from molq.client.async_objects import AsyncMolq
+    from molq.protocol import types as wire
 
 
 class AsyncJob:
@@ -25,7 +27,9 @@ class AsyncJob:
     def __init__(self, molq: AsyncMolq, ref: dict):
         self.molq, self.ref = (molq, dict(ref))
 
-    async def status(self, *, consistency: str = "live", max_age: float = 5) -> dict:
+    async def status(
+        self, *, consistency: str = "live", max_age: float = 5
+    ) -> wire.ObservationResult:
         """Read canonical allocation observations through the runtime.
 
         Args:
@@ -45,7 +49,7 @@ class AsyncJob:
             "jobs.get", ref=self.ref, consistency=consistency, max_age=max_age
         )
 
-    async def requeue(self) -> dict:
+    async def requeue(self) -> wire.JobsRequeueResult:
         """Ask Slurm to restart this incomplete job or array element.
 
         Returns:
@@ -53,8 +57,11 @@ class AsyncJob:
         """
         return await self.molq.rpc("jobs.requeue", ref=self.ref)
 
-    async def cancel(self, *, request_key: str | None = None) -> dict:
+    async def cancel(self, *, request_key: str | None = None) -> wire.JobsCancelResult:
         """Request cancellation and return the native request outcome.
+
+        A job with a machine of its own that does not answer is ended, and its
+        machine closed.
 
         Args:
             request_key (str | None): Optional bounded deduplication key within
@@ -67,9 +74,13 @@ class AsyncJob:
             MolqError: The reference is invalid, native cancellation fails, or the
                 RPC fails with a potentially unknown mutation outcome.
         """
-        return await self.molq.rpc("jobs.cancel", ref=self.ref, request_key=request_key)
+        return await self.molq.rpc(
+            "jobs.cancel", ref=self.ref, **given(request_key=request_key)
+        )
 
-    async def wait(self, *, timeout: float = 3600, interval: float = 1) -> dict:
+    async def wait(
+        self, *, timeout: float = 3600, interval: float = 1
+    ) -> wire.ObservationResult:
         """Sample until the runtime confirms this allocation is terminal.
 
         Args:
@@ -88,7 +99,7 @@ class AsyncJob:
 
     async def logs(
         self, *, stream: str = "stdout", offset: int = 0, limit: int = 262144
-    ) -> dict:
+    ) -> wire.LogsReadResult:
         """Read a finite target log chunk through the runtime.
 
         Args:
@@ -120,7 +131,9 @@ class AsyncJobCollection:
     def __init__(self, molq: AsyncMolq, refs: builtins.list[dict]):
         self.molq, self.refs = (molq, [dict(ref) for ref in refs])
 
-    async def status(self, *, consistency: str = "live", max_age: float = 5) -> dict:
+    async def status(
+        self, *, consistency: str = "live", max_age: float = 5
+    ) -> wire.ObservationResult:
         """Read canonical allocation observations through the runtime.
 
         Args:
@@ -141,7 +154,7 @@ class AsyncJobCollection:
             "jobs.get_many", refs=self.refs, consistency=consistency, max_age=max_age
         )
 
-    async def cancel(self) -> dict:
+    async def cancel(self) -> wire.JobsCancel_ManyResult:
         """Request cancellation of this collection in cluster batches.
 
         Returns:
@@ -154,12 +167,15 @@ class AsyncJobCollection:
         """
         return await self.molq.rpc("jobs.cancel_many", refs=self.refs)
 
-    async def observe(self, *, cursor: str | None = None) -> dict:
+    async def observe(
+        self, *, cursor: str | None = None, changes_only: bool = False
+    ) -> wire.ObservationResult:
         """Request one runtime-owned diff and collection completion result.
 
         Args:
             cursor (str | None): Cursor from a previous observation of these refs;
                 None establishes a baseline.
+            changes_only (bool): Leave the snapshots out of the answer.
 
         Returns:
             dict: Snapshots, changes, runtime completion and the next cursor.
@@ -168,9 +184,16 @@ class AsyncJobCollection:
         Raises:
             MolqError: The batch request is invalid or the RPC fails.
         """
-        return await self.molq.rpc("jobs.observe", refs=self.refs, cursor=cursor)
+        return await self.molq.rpc(
+            "jobs.observe",
+            refs=self.refs,
+            changes_only=changes_only,
+            **given(cursor=cursor),
+        )
 
-    async def wait(self, *, timeout: float = 3600, interval: float = 1) -> dict:
+    async def wait(
+        self, *, timeout: float = 3600, interval: float = 1
+    ) -> wire.ObservationResult:
         """Sample until every reference has confirmed terminal state.
 
         Args:

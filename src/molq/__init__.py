@@ -31,7 +31,7 @@ from molq.environment import (
 )
 from molq.errors import MolqError
 
-__version__ = "0.9.0"
+__version__: str
 __all__ = [
     "submit",
     "asubmit",
@@ -80,6 +80,10 @@ __all__ = [
 
 def __getattr__(name: str):
     """Load client façades without importing Runtime or its dependencies."""
+    if name == "__version__":
+        from molq.protocol import contract
+
+        return contract()["release"]
     if name in {"submit", "Molq", "Cluster", "Job", "JobCollection"}:
         from molq.client import objects
 

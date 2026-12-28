@@ -941,7 +941,6 @@
           "enum": [
             "live",
             "cached",
-            "stale",
             "unavailable"
           ]
         },
@@ -974,6 +973,18 @@
         "successful"
       ],
       "additionalProperties": false
+    },
+    "FailureReason": {
+      "enum": [
+        "out_of_memory",
+        "node_failure",
+        "preempted",
+        "timeout",
+        "cancelled",
+        "boot_failure",
+        "deadline",
+        "failed"
+      ]
     },
     "JobSnapshot": {
       "type": "object",
@@ -1020,16 +1031,7 @@
           "additionalProperties": true
         },
         "failure_reason": {
-          "enum": [
-            "out_of_memory",
-            "node_failure",
-            "preempted",
-            "timeout",
-            "cancelled",
-            "boot_failure",
-            "deadline",
-            "failed"
-          ]
+          "$ref": "#/$defs/FailureReason"
         },
         "exit_code": {
           "type": [
@@ -1093,9 +1095,6 @@
         },
         "error": {
           "$ref": "#/$defs/ErrorData"
-        },
-        "last_known": {
-          "$ref": "#/$defs/JobSnapshot"
         }
       },
       "required": [
@@ -1193,7 +1192,10 @@
               "const": "current_target_user"
             },
             "source": {
-              "const": "accounting"
+              "enum": [
+                "accounting",
+                "registry"
+              ]
             },
             "observed_at": {
               "type": "string",
@@ -1244,6 +1246,12 @@
         },
         "resync": {
           "type": "boolean"
+        },
+        "next_after": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -1325,6 +1333,40 @@
             },
             "error": {
               "$ref": "#/$defs/ErrorData"
+            },
+            "jobs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "job": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4096
+                  },
+                  "state": {
+                    "enum": [
+                      "opening",
+                      "open",
+                      "closing",
+                      "closed"
+                    ]
+                  },
+                  "since": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4096
+                  },
+                  "error": {
+                    "$ref": "#/$defs/ErrorData"
+                  }
+                },
+                "required": [
+                  "job",
+                  "state"
+                ],
+                "additionalProperties": false
+              }
             }
           },
           "required": [
@@ -1436,6 +1478,11 @@
         }
       ]
     },
+    "ImageReference": {
+      "type": "string",
+      "maxLength": 512,
+      "pattern": "^[^\\s@]+/[^\\s@]+@sha256:[0-9a-f]{64}$"
+    },
     "ImageReply": {
       "oneOf": [
         {
@@ -1445,9 +1492,7 @@
               "type": "object",
               "properties": {
                 "reference": {
-                  "type": "string",
-                  "maxLength": 512,
-                  "pattern": "^[^\\s@]+/[^\\s@]+@sha256:[0-9a-f]{64}$"
+                  "$ref": "#/$defs/ImageReference"
                 },
                 "details": {
                   "type": "object"
@@ -1576,9 +1621,7 @@
           "type": "integer"
         },
         "failure_reason": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 4096
+          "$ref": "#/$defs/FailureReason"
         },
         "workdir": {
           "type": "string",
@@ -1694,6 +1737,9 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
+        },
+        "force": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -1890,6 +1936,9 @@
           "minLength": 1,
           "maxLength": 4096
         },
+        "changes_only": {
+          "type": "boolean"
+        },
         "project_root": {
           "type": "string",
           "maxLength": 4096
@@ -1935,6 +1984,16 @@
           "uniqueItems": true
         },
         "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1024
+        },
+        "after": {
           "type": "string",
           "minLength": 1,
           "maxLength": 4096
@@ -2358,6 +2417,11 @@
         "exist_ok": {
           "type": "boolean"
         },
+        "mode": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4095
+        },
         "root": {
           "type": "string",
           "maxLength": 4096
@@ -2674,6 +2738,1082 @@
       ],
       "additionalProperties": false
     }
+  },
+  "results": {
+    "molq.hello": {
+      "type": "object",
+      "properties": {
+        "release": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "registry_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "runtime_instance_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "methods": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          }
+        },
+        "limits": {
+          "type": "object",
+          "properties": {
+            "max_frame_bytes": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "batch_size": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "max_frame_bytes",
+            "batch_size"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "release",
+        "registry_id",
+        "runtime_instance_id",
+        "methods",
+        "limits"
+      ],
+      "additionalProperties": false
+    },
+    "schema.discover": {
+      "type": "object"
+    },
+    "clusters.list": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ClusterRecord"
+      }
+    },
+    "clusters.get": {
+      "$ref": "#/$defs/ClusterRecord"
+    },
+    "clusters.register": {
+      "$ref": "#/$defs/ClusterRecord"
+    },
+    "clusters.update": {
+      "$ref": "#/$defs/ClusterRecord"
+    },
+    "clusters.close": {
+      "$ref": "#/$defs/ClusterRecord"
+    },
+    "clusters.remove": {
+      "type": "object",
+      "properties": {
+        "removed": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "removed"
+      ],
+      "additionalProperties": false
+    },
+    "connections.authenticate": {
+      "type": "object",
+      "properties": {
+        "authenticated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "authenticated"
+      ],
+      "additionalProperties": false
+    },
+    "jobs.validate": {
+      "type": "object",
+      "properties": {
+        "spec": {
+          "$ref": "#/$defs/JobSpec"
+        },
+        "cluster_revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "applied": {
+          "type": "object",
+          "properties": {
+            "project": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "presets": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              }
+            }
+          },
+          "required": [
+            "project",
+            "presets"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "spec",
+        "cluster_revision",
+        "applied"
+      ],
+      "additionalProperties": false
+    },
+    "jobs.preview": {
+      "type": "object",
+      "properties": {
+        "spec": {
+          "$ref": "#/$defs/JobSpec"
+        },
+        "cluster_revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "applied": {
+          "type": "object",
+          "properties": {
+            "project": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "presets": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              }
+            }
+          },
+          "required": [
+            "project",
+            "presets"
+          ],
+          "additionalProperties": false
+        },
+        "script": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "spec",
+        "cluster_revision",
+        "applied",
+        "script"
+      ],
+      "additionalProperties": false
+    },
+    "jobs.submit": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "ref": {
+              "$ref": "#/$defs/JobRef"
+            },
+            "snapshot": {
+              "$ref": "#/$defs/JobSnapshot"
+            },
+            "cluster_revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "outcome": {
+              "const": "accepted"
+            }
+          },
+          "required": [
+            "ref",
+            "snapshot",
+            "cluster_revision",
+            "outcome"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "array_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "refs": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/JobRef"
+              }
+            },
+            "snapshots": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/JobSnapshot"
+              }
+            },
+            "cluster_revision": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "outcome": {
+              "const": "accepted"
+            }
+          },
+          "required": [
+            "array_id",
+            "refs",
+            "snapshots",
+            "cluster_revision",
+            "outcome"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "jobs.get": {
+      "$ref": "#/$defs/ObservationResult"
+    },
+    "jobs.get_many": {
+      "$ref": "#/$defs/ObservationResult"
+    },
+    "jobs.observe": {
+      "$ref": "#/$defs/ObservationResult"
+    },
+    "jobs.list": {
+      "$ref": "#/$defs/ObservationResult"
+    },
+    "jobs.history": {
+      "$ref": "#/$defs/ObservationResult"
+    },
+    "jobs.cancel": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "$ref": "#/$defs/JobRef"
+        },
+        "outcome": {
+          "enum": [
+            "accepted",
+            "already_terminal"
+          ]
+        }
+      },
+      "required": [
+        "ref",
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "jobs.requeue": {
+      "type": "object",
+      "properties": {
+        "ref": {
+          "$ref": "#/$defs/JobRef"
+        },
+        "outcome": {
+          "const": "accepted"
+        }
+      },
+      "required": [
+        "ref",
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "jobs.cancel_many": {
+      "type": "object",
+      "properties": {
+        "results": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "ref": {
+                    "$ref": "#/$defs/JobRef"
+                  },
+                  "outcome": {
+                    "enum": [
+                      "accepted",
+                      "already_terminal"
+                    ]
+                  }
+                },
+                "required": [
+                  "ref",
+                  "outcome"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "ref": {
+                    "$ref": "#/$defs/JobRef"
+                  },
+                  "error": {
+                    "$ref": "#/$defs/ErrorData"
+                  }
+                },
+                "required": [
+                  "ref",
+                  "error"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "partial_failure": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "results",
+        "partial_failure"
+      ],
+      "additionalProperties": false
+    },
+    "jobs.queue_wait": {
+      "type": "object",
+      "properties": {
+        "since": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "until": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "account_scope": {
+          "const": "current_target_user"
+        },
+        "observed_at": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "groups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "partition": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "account": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "qos": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "started": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "wait_seconds": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "properties": {
+                  "median": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "p90": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "max": {
+                    "type": "number",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "median",
+                  "p90",
+                  "max"
+                ],
+                "additionalProperties": false
+              },
+              "pending": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "pending_wait_seconds_max": {
+                "type": [
+                  "number",
+                  "null"
+                ]
+              },
+              "next_estimated_start_at": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "partition",
+              "account",
+              "qos",
+              "started",
+              "wait_seconds",
+              "pending",
+              "pending_wait_seconds_max",
+              "next_estimated_start_at"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "coverage": {
+          "$ref": "#/$defs/Coverage"
+        }
+      },
+      "required": [
+        "since",
+        "until",
+        "account_scope",
+        "observed_at",
+        "groups",
+        "coverage"
+      ],
+      "additionalProperties": false
+    },
+    "logs.read": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "next_offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bytes_read": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "text",
+        "next_offset",
+        "bytes_read"
+      ],
+      "additionalProperties": false
+    },
+    "files.transfer": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "applied"
+        },
+        "output": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "outcome",
+        "output"
+      ],
+      "additionalProperties": false
+    },
+    "files.resolve": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "files.stat": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "exists": {
+              "const": false
+            },
+            "is_symlink": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "exists",
+            "is_symlink"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "exists": {
+              "const": true
+            },
+            "kind": {
+              "enum": [
+                "directory",
+                "file",
+                "other"
+              ]
+            },
+            "is_symlink": {
+              "type": "boolean"
+            },
+            "mode": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "uid": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "gid": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "size": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "mtime": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "exists",
+            "kind",
+            "is_symlink",
+            "mode",
+            "uid",
+            "gid",
+            "size",
+            "mtime"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "files.list": {
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              },
+              "kind": {
+                "enum": [
+                  "directory",
+                  "file",
+                  "other",
+                  "missing"
+                ]
+              },
+              "is_symlink": {
+                "type": "boolean"
+              },
+              "size": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "mtime": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "name",
+              "kind",
+              "is_symlink"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "next_after": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "entries",
+        "next_after"
+      ],
+      "additionalProperties": false
+    },
+    "files.read": {
+      "type": "object",
+      "properties": {
+        "data": {
+          "type": "string"
+        },
+        "bytes_read": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "next_offset": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "data",
+        "bytes_read",
+        "next_offset"
+      ],
+      "additionalProperties": false
+    },
+    "files.read_many": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "maxLength": 4096
+                  },
+                  "data": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "path",
+                  "data"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "maxLength": 4096
+                  },
+                  "error": {
+                    "$ref": "#/$defs/ErrorData"
+                  }
+                },
+                "required": [
+                  "path",
+                  "error"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          }
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "additionalProperties": false
+    },
+    "files.write": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "applied"
+        },
+        "bytes_written": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "outcome",
+        "bytes_written"
+      ],
+      "additionalProperties": false
+    },
+    "files.mkdir": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "applied"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "files.remove": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "applied"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "files.rename": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "applied"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "files.touch": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "applied"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "files.chmod": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "applied"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "files.symlink": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "applied"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "config.get": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "value": {}
+      },
+      "required": [
+        "key",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "config.set": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "value": {}
+      },
+      "required": [
+        "key",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "presets.list": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+          },
+          "value": {
+            "$ref": "#/$defs/Preset"
+          }
+        },
+        "required": [
+          "key",
+          "value"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "presets.get": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "value": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Preset"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "key",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "presets.set": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "value": {
+          "$ref": "#/$defs/Preset"
+        }
+      },
+      "required": [
+        "key",
+        "value"
+      ],
+      "additionalProperties": false
+    },
+    "presets.remove": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "removed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "key",
+        "removed"
+      ],
+      "additionalProperties": false
+    },
+    "projects.list": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "cluster": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "path": {
+            "type": "string",
+            "maxLength": 4096
+          },
+          "defaults": {
+            "$ref": "#/$defs/Defaults"
+          },
+          "cluster_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "note": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          }
+        },
+        "required": [
+          "cluster",
+          "path",
+          "defaults",
+          "cluster_name"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "projects.set": {
+      "type": "object",
+      "properties": {
+        "cluster": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "path": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "defaults": {
+          "$ref": "#/$defs/Defaults"
+        },
+        "note": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "cluster",
+        "path",
+        "defaults"
+      ],
+      "additionalProperties": false
+    },
+    "projects.remove": {
+      "type": "object",
+      "properties": {
+        "cluster": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "path": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "removed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "cluster",
+        "path",
+        "removed"
+      ],
+      "additionalProperties": false
+    },
+    "events.subscribe": {
+      "type": "object",
+      "properties": {
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ObservedChange"
+          }
+        },
+        "cursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "resync": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "events",
+        "cursor",
+        "resync"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "errors": {
+    "INTERNAL_ERROR": 1,
+    "INVALID_INPUT": 2,
+    "METHOD_NOT_FOUND": 2,
+    "CLUSTER_NOT_FOUND": 3,
+    "CACHE_MISS": 3,
+    "FILE_UNAVAILABLE": 3,
+    "RUNTIME_UNAVAILABLE": 4,
+    "SCHEDULER_UNAVAILABLE": 4,
+    "TRANSPORT_UNAVAILABLE": 4,
+    "CONNECTION_TIMEOUT": 4,
+    "IMAGE_BACKEND_UNAVAILABLE": 4,
+    "SCHEDULER_UNSUPPORTED": 5,
+    "TRANSFER_UNSUPPORTED": 5,
+    "RESOURCE_REQUEST_INVALID": 5,
+    "EXECUTION_RESOURCE_CONFLICT": 5,
+    "RPC_CHANNEL_UNSUPPORTED": 5,
+    "STATE_SCHEMA_INCOMPATIBLE": 5,
+    "IMAGE_REFERENCE_INVALID": 5,
+    "IMAGE_RESOLVE_UNSUPPORTED": 5,
+    "WAIT_TIMEOUT": 6,
+    "IMAGE_BUILD_TIMEOUT": 6,
+    "AUTH_REQUIRED": 7,
+    "PERMISSION_DENIED": 7,
+    "SUBMISSION_REJECTED": 7,
+    "CANCEL_REJECTED": 7,
+    "REQUEUE_REJECTED": 7,
+    "IMAGE_BUILD_REJECTED": 7,
+    "PARTIAL_FAILURE": 8,
+    "IMAGE_BUILD_FAILED": 9,
+    "CONFLICT": 10,
+    "STATE_BUSY": 10,
+    "OUTCOME_UNKNOWN": 10,
+    "REGISTRY_MISMATCH": 10,
+    "JOB_IDENTITY_MISMATCH": 10,
+    "JOB_IDENTITY_UNVERIFIABLE": 10,
+    "IMAGE_BASE_CHANGED": 10,
+    "IMAGE_DIGEST_UNVERIFIED": 10,
+    "IMAGE_TARGET_CHANGED": 10
   },
   "mutations": [
     "clusters.register",

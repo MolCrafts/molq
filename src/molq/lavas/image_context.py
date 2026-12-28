@@ -1,4 +1,4 @@
-"""Build context, mirrors, errors and receipt files of the ``lavas`` image preparer.
+"""Build context and mirrors of the Lavas image program.
 
 willmat-pipeline ``images/build.py`` ``prepare`` (context rules) and
 ``images/mirrors.py`` (verified mirror map), without importing willmat.
@@ -6,40 +6,17 @@ willmat-pipeline ``images/build.py`` ``prepare`` (context rules) and
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import re
-import uuid
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from molq.errors import MolqError
+from molq.lavas.failures import detail, refused
 from molq.lavas.harbor import Harbor
 
-_PIN = re.compile(r".+@sha256:[0-9a-f]{64}")
 _PRIVATE = {"private", ".git", ".env", "auth.json", "credentials.json"}
-
-
-def refused(message: str, **context: Any) -> MolqError:
-    """The request cannot be built as given; nothing was sent."""
-    return MolqError("INVALID_INPUT", message, **context)
-
-
-def unavailable(message: str, **context: Any) -> MolqError:
-    """Lavas or Harbor could not answer a read; nothing was changed."""
-    return MolqError("IMAGE_BACKEND_UNAVAILABLE", message, **context)
-
-
-def base_changed(message: str, **context: Any) -> MolqError:
-    """A base's transport tag no longer names its pinned digest."""
-    return MolqError("IMAGE_BASE_CHANGED", message, **context)
-
-
-def detail(error: Exception) -> str:
-    return f"{type(error).__name__}: {error}"[:500]
 
 
 # -- build context (willmat ``prepare``) -----------------------------------------
@@ -71,52 +48,6 @@ def context_digest(files: Mapping[str, str]) -> str:
     return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
 
 
-def _instructions(text: str) -> Iterator[str]:
-    """Logical Dockerfile lines (continuations joined, comments dropped)."""
-    current = ""
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not current and (not stripped or stripped.startswith("#")):
-            continue
-        if stripped.endswith("\\"):
-            current += stripped[:-1] + " "
-            continue
-        yield current + stripped
-        current = ""
-    if current:
-        yield current
-
-
-def check_dockerfile(text: str) -> None:
-    """Pinned external bases only, and nothing read from a local context."""
-    bases = re.findall(r"^FROM\s+(\S+)", text, re.I | re.M)
-    aliases = re.findall(r"^FROM\s+\S+\s+AS\s+(\S+)", text, re.I | re.M)
-    if not bases or any(
-        not _PIN.fullmatch(base) and base not in aliases for base in bases
-    ):
-        raise refused("all external FROM images must be digest pinned", bases=bases)
-    for line in _instructions(text):
-        words = line.split()
-        verb = words[0].upper()
-        if verb not in {"COPY", "ADD"}:
-            continue
-        flags = [w for w in words[1:] if w.startswith("--")]
-        if any(flag.startswith("--from=") for flag in flags):
-            continue
-        sources = [w for w in words[1:] if not w.startswith("--")][:-1]
-        remote = (
-            verb == "ADD"
-            and sources
-            and all(re.match(r"^(https?://|git@)", s) for s in sources)
-        )
-        if not remote and not all(s.startswith("<<") for s in sources):
-            raise refused(
-                "Lavas ImageBuild receives only the Dockerfile text, so "
-                f"{verb} cannot read the local build context",
-                instruction=line[:200],
-            )
-
-
 # -- willmat mirrors (``images/mirrors.py``) ---------------------------------------
 
 
@@ -126,8 +57,10 @@ def load_mirrors(path: str | None, harbor: Harbor) -> dict[str, dict[str, Any]]:
         return {}
     try:
         records = json.loads(Path(path).read_text())
-    except OSError:
-        return {}
+    except OSError as error:
+        raise refused(
+            "image mirror map is unreadable", path=path, detail=detail(error)
+        ) from None
     except ValueError:
         raise refused("image mirror map is not JSON", path=path) from None
     if not isinstance(records, dict) or records.get("schema_version") != 1:
@@ -183,32 +116,3 @@ def preferred_entry(
         mirrored_from=entry["image"],
         mirror_receipt=mirror["receipt"],
     )
-
-
-# -- receipt files -----------------------------------------------------------------
-
-
-def read_json(path: Path) -> dict[str, Any] | None:
-    try:
-        value = json.loads(path.read_text())
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError) as error:
-        raise refused("build receipt is unreadable", path=str(path)) from error
-    return value if isinstance(value, dict) else None
-
-
-def write_json(path: Path, value: Any) -> None:
-    temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        temp.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
-        temp.replace(path)
-    finally:
-        temp.unlink(missing_ok=True)
-
-
-@contextmanager
-def locked(path: Path) -> Iterator[None]:
-    with path.open("a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        yield

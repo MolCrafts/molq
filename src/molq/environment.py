@@ -24,7 +24,12 @@ class Environment(ABC):
 
 
 def _command(argv: Sequence[str]) -> list[str]:
-    if isinstance(argv, str) or not argv or not argv[0] or argv[0].startswith("-"):
+    if (
+        isinstance(argv, str | bytes)
+        or not argv
+        or not argv[0]
+        or argv[0].startswith("-")
+    ):
         raise ValueError("Expected argv with a non-option executable")
     return list(argv)
 
@@ -47,8 +52,7 @@ class CondaEnvironment(Environment):
             "run",
             "--no-capture-output",
             selection,
-            "--",
-            *_command(argv),
+            *_command(argv),  # conda would run a "--" as the command.
         ]
 
 

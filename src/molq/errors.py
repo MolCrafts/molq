@@ -32,6 +32,10 @@ class MolqError(Exception):
             "context": self.context,
         }
 
+    def __reduce__(self) -> tuple[Any, ...]:
+        # Exception would call the class with the message alone.
+        return (type(self).from_wire, (self.to_wire(),), self.__dict__)
+
     @classmethod
     def from_wire(cls, data: dict[str, Any]) -> MolqError:
         """Construct a language façade error from runtime ErrorData."""

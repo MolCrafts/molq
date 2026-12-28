@@ -57,6 +57,20 @@ func TestSSHByAddressKeepsHostKeysPerOpening(t *testing.T) {
 	}
 }
 
+func TestControlPathFitsASocket(t *testing.T) {
+	requirePOSIX(t)
+	for _, dir := range []string{"/var/folders/vb/9xk2l5p93qn8w3s0c4t7y6mr0000gn/T/", "/" + strings.Repeat("long/", 40)} {
+		t.Setenv("TMPDIR", dir)
+		path := filepath.Join(controlDirectory(), destinationKey("host")[:socketNameLength]) + ".0123456789abcdef"
+		if len(path) > 103 {
+			t.Errorf("%d bytes: %s", len(path), path)
+		}
+		if strings.HasPrefix(dir, "/var") != strings.HasPrefix(path, dir) {
+			t.Errorf("%s for TMPDIR=%s", path, dir)
+		}
+	}
+}
+
 func TestUnknownTransportIsNeverThisHost(t *testing.T) {
 	for _, definition := range []map[string]any{nil, {"kind": "lifecycle"}} {
 		if _, err := Create(definition).Run(context.Background(), []string{"true"}, time.Second, nil, false); err == nil {
@@ -88,6 +102,7 @@ func TestAuthenticateUsesPrivateHelperAndSharedConnection(t *testing.T) {
 	requirePOSIX(t)
 	dir := t.TempDir()
 	t.Setenv("TMPDIR", dir)
+	t.Setenv("SSH_ASKPASS", "") // The fake ssh takes one for the helper of molq.
 	bin := filepath.Join(dir, "bin")
 	if err := os.Mkdir(bin, 0o700); err != nil {
 		t.Fatal(err)

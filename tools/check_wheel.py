@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib
+import importlib.metadata
 import importlib.resources
 import importlib.util
 import json
@@ -17,7 +18,8 @@ from molq import JobSpec, Molq, asubmit, submit
 
 source = Path(__file__).resolve().parents[1] / "src"
 assert not Path(molq.__file__).resolve().is_relative_to(source)
-assert molq.__version__ == "0.9.0"
+version = importlib.metadata.version("molcrafts-molq")
+assert molq.__version__ == version
 for item in pkgutil.walk_packages(molq.__path__, prefix="molq."):
     importlib.import_module(item.name)
 for name in molq.__all__:
@@ -42,14 +44,12 @@ with tempfile.TemporaryDirectory() as temp:
         )
         if args == ["--version"]:
             envelope = json.loads(command.stdout)
-            assert (
-                envelope["jsonrpc"] == "2.0"
-                and envelope["result"]["version"] == "0.9.0"
-            )
+            assert envelope["jsonrpc"] == "2.0"
+            assert envelope["result"]["version"] == version
         else:
             assert "molq job" in command.stdout
             assert "jsonrpc" not in command.stdout
-    with Molq(registry=root / "registry.db", config=root / "config.json") as mq:
+    with Molq(registry=root / "registry.db") as mq:
         if os.name != "nt":
             mq.clusters.register(name="local", scheduler="shell")
             job = mq.cluster("local").submit(

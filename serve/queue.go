@@ -42,6 +42,7 @@ type jobQueue struct {
 	calls   sync.WaitGroup // to the lifecycles of machines, and for output
 	// collecting lets one caller at a time bring output in.
 	collecting sync.Mutex
+	pruning    sync.Mutex
 	pruned     time.Time
 }
 
@@ -145,7 +146,7 @@ func (s *Service) startQueued(ctx context.Context, row registry.Job, budget budg
 	if err == nil || (ok && failure.Outcome != "not_applied") {
 		return true // Started, or searched for by releasePlaces.
 	}
-	if protocol.Transient(err) {
+	if later(err) {
 		// Nothing was submitted: keep the place in the queue.
 		record.Failure = asData(err)
 		_, _ = s.moveJob(ctx, row, registry.Waiting, record)
@@ -170,7 +171,21 @@ func (s *Service) moveJob(ctx context.Context, row registry.Job, to string, reco
 	}
 	storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	return s.Registry.MoveJob(storeCtx, row.ID, row.State, to, body)
+	for {
+		moved, err := s.Registry.MoveJob(storeCtx, row.ID, row.State, to, body)
+		if !registry.Busy(err) || storeCtx.Err() != nil {
+			return moved, err
+		}
+		time.Sleep(20 * time.Millisecond) // Nobody else would write this down.
+	}
+}
+
+// later reports that a job may wait for the target: it is out of reach, or it
+// asks for a login that only the user can renew. Neither says anything about
+// the job.
+func later(err error) bool {
+	failure, ok := err.(*protocol.Error)
+	return ok && (protocol.Transient(err) || failure.Kind == "AUTH_REQUIRED")
 }
 
 // releasePlaces asks the Schedulers about the jobs that hold a place and frees
@@ -204,12 +219,18 @@ func adrift(row registry.Job) bool {
 	return err == nil && record.Adrift
 }
 
+// clusterGone reports that a Cluster was removed. Any other error passes.
+func clusterGone(err error) bool {
+	failure, ok := err.(*protocol.Error)
+	return ok && failure.Kind == "CLUSTER_NOT_FOUND"
+}
+
 // releaseMachine asks about the jobs of one Cluster, or of one machine.
 func (s *Service) releaseMachine(ctx context.Context, id string, rows []registry.Job) {
 	queryCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
 	_, item, err := s.cluster(rows[0].ClusterID)
-	if failure, ok := err.(*protocol.Error); ok && failure.Kind == "CLUSTER_NOT_FOUND" {
+	if clusterGone(err) {
 		for _, row := range rows {
 			record, _ := readJobRecord(row)
 			if len(record.Natives) == 0 {
@@ -236,7 +257,10 @@ func (s *Service) releaseMachine(ctx context.Context, id string, rows []registry
 			// A machine closes only without jobs, so this one was lost with them.
 			for _, row := range rows {
 				record, _ := readJobRecord(row)
-				record.giveUp(row, "node_failure")
+				record.giveUp(row, "failed", "node_failure")
+				if machine.Reason != "" {
+					record.incomplete(machineLost(machine))
+				}
 				_, _ = s.moveJob(ctx, row, registry.Ended, record)
 			}
 			return
@@ -271,26 +295,29 @@ func (s *Service) releaseMachine(ctx context.Context, id string, rows []registry
 	}
 	for project, rows := range projects {
 		jobs, err := item.at(rows[0], records[rows[0].ID]).QueryMany(queryCtx, natives[project], project)
-		if err != nil {
-			return
+		if err != nil && len(jobs) == 0 && later(err) {
+			return // The target is out of reach, for the other projects too.
 		}
 		for _, row := range rows {
 			record := records[row.ID]
-			before := len(record.Final)
-			live, missing := record.observe(jobs)
+			live, missing, changed := record.observe(jobs, item.Receipts())
 			lost := missing && !live
 			switch {
 			case !live && !missing:
 				_, _ = s.moveJob(ctx, row, registry.Finished, record)
+			case err != nil && missing:
+				if changed { // Nobody said that the other members are gone.
+					_, _ = s.moveJob(ctx, row, registry.Active, record)
+				}
 			case lost && record.Lost && time.Since(row.ChangedAt) >= queueAbsentLimit:
 				next := registry.Finished
-				if item.receipts() {
-					record.giveUp(row, "failed")
+				if item.Receipts() {
+					record.giveUp(row, "failed", "failed")
 				} else { // It may still run, so its files stay.
 					next, record.Left = registry.Ended, true
 				}
 				_, _ = s.moveJob(ctx, row, next, record)
-			case lost != record.Lost || len(record.Final) != before:
+			case lost != record.Lost || changed:
 				record.Lost = lost
 				_, _ = s.moveJob(ctx, row, registry.Active, record)
 			}
@@ -298,18 +325,21 @@ func (s *Service) releaseMachine(ctx context.Context, id string, rows []registry
 	}
 }
 
-// receipts reports that jobs say themselves how they ended, so one that has no
-// process and said nothing was killed.
-func (b *tracked) receipts() bool { return b.definition["scheduler"] == "shell" }
-
 // observe keeps the end of every member that has ended. It reports whether some
-// member still runs, and whether nothing is known about some other one.
-func (r *jobRecord) observe(jobs map[string]scheduler.Job) (live, missing bool) {
+// member still runs, whether nothing is known about some other one, and whether
+// the record changed. With receipts, a job in an unknown state has no process,
+// unless another host would have to tell.
+func (r *jobRecord) observe(jobs map[string]scheduler.Job, receipts bool) (live, missing, changed bool) {
 	for public, native := range r.Natives {
 		if _, ok := r.Final[public]; ok {
 			continue
 		}
 		job, known := jobs[native.ID]
+		if known && job.Incarnation != native.Incarnation && r.runs(job) {
+			// Requeued: the same job began again.
+			native.Incarnation, changed = job.Incarnation, true
+			r.Natives[public] = native
+		}
 		// A reused native ID says as much as a missing one: the job is gone.
 		known = known && job.Incarnation == native.Incarnation
 		switch {
@@ -320,18 +350,29 @@ func (r *jobRecord) observe(jobs map[string]scheduler.Job) (live, missing bool) 
 			if len(r.Lookup.Indices) == 0 {
 				job = job.In(r.Lookup.Directory)
 			}
-			r.Final[public] = publicJob(job, public, native.Incarnation)
-		case known && (job.State != "unknown" || job.Source != "shell_receipt"):
+			r.Final[public], changed = publicJob(job, public, native.Incarnation), true
+		case known && (job.State != "unknown" || !receipts || job.RawState == scheduler.OtherHost):
 			live = true
 		default:
 			missing = true
 		}
 	}
-	return live, missing
+	return live, missing, changed
 }
 
-// giveUp records that the members nobody can tell about have failed.
-func (r *jobRecord) giveUp(row registry.Job, reason string) {
+// runs reports that a native job works in the run directory of this record. No
+// other job ever does.
+func (r *jobRecord) runs(job scheduler.Job) bool {
+	if job.Workdir == nil || job.Incarnation == "" {
+		return false
+	}
+	_, run := scheduler.RunLocation(*job.Workdir)
+	_, own := scheduler.RunLocation(r.Lookup.Directory)
+	return run != "" && run == own
+}
+
+// giveUp records the end of the members nobody can tell about.
+func (r *jobRecord) giveUp(row registry.Job, state, reason string) {
 	row.State = registry.Ended
 	if r.Final == nil {
 		r.Final = map[string]scheduler.Job{}
@@ -344,7 +385,7 @@ func (r *jobRecord) giveUp(row registry.Job, reason string) {
 			}
 		}
 		if _, ok := r.Final[job.NativeID]; !ok {
-			job.State, job.RawState, job.FailureReason, job.EndedAt = "failed", "MOLQ_LOST", reason, &now
+			job.State, job.RawState, job.FailureReason, job.EndedAt = state, "MOLQ_LOST", reason, &now
 			r.Final[job.NativeID] = job
 		}
 	}

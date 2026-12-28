@@ -25,7 +25,7 @@ func TestSlurmEmptyQueueWarningQueriesAccounting(t *testing.T) {
 		t.Fatalf("job=%+v", job)
 	}
 	want := [][]string{
-		{"squeue", "--array", "--json", "--jobs", "42"},
+		squeue("--array", "--json", "--jobs", "42"),
 		{"sacct", "--json", "--duplicates", "--jobs", "42"},
 	}
 	if !reflect.DeepEqual(fake.calls, want) {
@@ -33,13 +33,13 @@ func TestSlurmEmptyQueueWarningQueriesAccounting(t *testing.T) {
 	}
 }
 
-func TestSlurmListEmptyQueueWarning(t *testing.T) {
-	fake := script(slurmEmptyQueue)
+func TestSlurmListOfAnEmptyQueue(t *testing.T) {
+	fake := script("")
 	jobs, err := NewSlurm(fake, map[string]any{}).List(context.Background(), "")
 	if err != nil || jobs == nil || len(jobs) != 0 {
 		t.Fatalf("jobs=%v err=%v", jobs, err)
 	}
-	if !reflect.DeepEqual(fake.calls, [][]string{{"squeue", "--me", "--array", "--json"}}) {
+	if !reflect.DeepEqual(fake.calls, [][]string{squeue("--me", "--noheader", "--format=%i")}) {
 		t.Fatalf("calls=%v", fake.calls)
 	}
 }
@@ -85,7 +85,7 @@ func TestSlurmEmptyQueueWarningDoesNotHidePartialResponses(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = parseSlurmJobs(string(body), test.source)
+			_, err = parseSlurmJobs(string(body), test.source, everyElement)
 			failure, ok := err.(*protocol.Error)
 			if !ok || failure.Kind != "SCHEDULER_UNAVAILABLE" {
 				t.Fatalf("err=%v", err)
@@ -113,7 +113,7 @@ func TestSlurmGroupedPendingArrayAndAccountingIdentity(t *testing.T) {
 
 func TestSlurmRecoveryMatchesUniqueWorkdirAcrossQueueAndAccounting(t *testing.T) {
 	fake := script(
-		`{"jobs":[]}`,
+		"",
 		`{"jobs":[{"job_id":42,"state":{"current":["COMPLETED"]},"time":{"submission":1710000000,"end":1710000010},"working_directory":"/target/job"},{"job_id":43,"state":{"current":["COMPLETED"]},"time":{"submission":1710000000,"end":1710000010},"working_directory":"/target/other"}]}`,
 	)
 	job, err := NewSlurm(fake, nil).RecoverSubmission(context.Background(), SubmissionLookup{Directory: "/target/job", Since: time.Unix(1710000000, 0)})
@@ -133,7 +133,7 @@ func TestSlurmRequeueOnlyIncompleteMember(t *testing.T) {
 	if err := native.Requeue(t.Context(), active); err != nil {
 		t.Fatal(err)
 	}
-	want := [][]string{{"scontrol", "requeue", "Incomplete", "42_3"}}
+	want := [][]string{guarded("scontrol", "requeue", "Incomplete", "42_3")}
 	if !reflect.DeepEqual(fake.calls, want) {
 		t.Fatalf("calls = %v", fake.calls)
 	}
@@ -165,7 +165,11 @@ func TestSlurmHistorySelectsNewerVerifiedRestart(t *testing.T) {
 	{"job_id":42,"state":{"current":["REQUEUED"]},"time":{"submission":1710000000},"restart_cnt":0,"working_directory":"/home/me/project/.molq/jobs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
 	{"job_id":42,"state":{"current":["COMPLETED"]},"time":{"submission":1710000001},"restart_cnt":1,"working_directory":"/home/me/project/.molq/jobs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
 	]}`
-	jobs, err := NewSlurm(nil, nil).parse(body, "accounting")
+	rows, err := parseSlurmJobs(body, "accounting", everyElement)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := distinct(rows, "accounting")
 	if err != nil || jobs["42"].State != "succeeded" || jobs["42"].Incarnation != "2024-03-09T16:00:01Z" {
 		t.Fatalf("jobs=%v err=%v", jobs, err)
 	}
@@ -173,7 +177,7 @@ func TestSlurmHistorySelectsNewerVerifiedRestart(t *testing.T) {
 
 func TestSlurmFailedAllocationPreservesOOMStep(t *testing.T) {
 	body := `{"jobs":[{"job_id":42,"state":{"current":["FAILED"],"reason":"None"},"steps":[{"step":{"id":"42.0"},"state":["OUT_OF_MEMORY"],"exit_code":{"signal":{"id":125}}}]}]}`
-	jobs, err := parseSlurmJobs(body, "accounting")
+	jobs, err := parseSlurmJobs(body, "accounting", everyElement)
 	if err != nil || len(jobs) != 1 || jobs[0].RawState != "FAILED" || jobs[0].FailureReason != "out_of_memory" ||
 		len(jobs[0].NativeDiagnostic["failed_steps"].([]map[string]any)) != 1 {
 		t.Fatalf("jobs=%v err=%v", jobs, err)

@@ -23,7 +23,8 @@ npm install @molcrafts/molq
 ```
 
 Starting a temporary service additionally requires the `molq` executable on
-`PATH`, which the Python package provides (`pip install molcrafts-molq`). A
+`PATH`, which the Python package provides (`pip install molcrafts-molq`), or named by
+`client.executable` in the JSON configuration file of molq. A
 browser application needs the address and token of a shared service instead.
 
 ## Building from source
@@ -108,18 +109,22 @@ await shared.close();
     given
   - `@molcrafts/molq` in a browser: a shared service over HTTP; `endpoint` is
     required
-  - Node.js options: `registry`, `config`, and `command` to replace the
-    `molq serve --stdio` command line
+  - Node.js options: `registry`, `config` (a file that exists), and `command` to
+    replace the `molq serve --stdio` command line
+  - Proxies: Node.js follows `HTTPS_PROXY` and `NO_PROXY` when
+    `NODE_USE_ENV_PROXY=1` is set
 - Destinations
   - `submit(name, scheduler, options)`: registers the destination, or checks
     that an existing one has the same definition
   - `submit(name, options)`: selects a registered destination
   - Schedulers: `local`, `shell`, `slurm`, `pbs`, `lsf`
-  - Definition fields: `transport`, `defaults`, `launcher`, `pbs_dialect`
+  - Definition fields: `transport`, `defaults`, `launcher`, `pbs_dialect`,
+    `capacity`, `lifecycle`, `image`
   - Use as a decorator of generator functions, which keeps the parameter
     types, the return type and `this`
   - Methods: `submit`, `validate`, `preview`, `list`, `history`, `observe`,
-    `definition`, `update`, `remove`, `transfer`, `authenticate`, `close`
+    `definition`, `update`, `remove`, `transfer`, `authenticate`,
+    `closeMachine`, `close`
 - Jobs
   - `JobSpec.argv` for one command with optional `resources` and `scheduling`;
     a full `JobSpec` object for execution plans
@@ -136,6 +141,9 @@ await shared.close();
   - `MolqError`: `kind`, `outcome`, `context`
   - Types of every request and result, and the list `methods` of RPC method
     names
+
+Methods return the generated result types. `list` takes `limit` and `after`, and
+`observe` takes `{changesOnly: true}`.
 
 All durations are in seconds. Closing a connection leaves accepted jobs
 running, and a failed submission is never sent again automatically.

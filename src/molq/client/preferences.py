@@ -2,20 +2,21 @@
 
 Presets are named request fragments that callers apply explicitly at submit
 time. Project bindings give one destination's defaults, usually the account,
-to every submission under a target project directory. Both live in the serve
-process's configuration file and are managed only through public RPC.
+to every submission under a target project directory. Both live in the registry
+of the serve process and are managed only through public RPC.
 """
 
 from __future__ import annotations
 
-import builtins
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
+from molq.client.codec import given
 from molq.domain import Resources, Scheduling
 
 if TYPE_CHECKING:
     from molq.client.objects import Molq
+    from molq.protocol import types as wire
 
 
 def _defaults(
@@ -24,16 +25,7 @@ def _defaults(
     env: dict[str, str] | None,
     cwd: str | None,
 ) -> dict[str, Any]:
-    fragment: dict[str, Any] = {}
-    if resources is not None:
-        fragment["resources"] = resources.to_wire()
-    if scheduling is not None:
-        fragment["scheduling"] = scheduling.to_wire()
-    if env is not None:
-        fragment["env"] = dict(env)
-    if cwd is not None:
-        fragment["cwd"] = cwd
-    return fragment
+    return given(resources=resources, scheduling=scheduling, env=env, cwd=cwd)
 
 
 class Presets:
@@ -46,14 +38,14 @@ class Presets:
     def __init__(self, molq: Molq):
         self.molq = molq
 
-    def list(self) -> builtins.list[dict]:
+    def list(self) -> wire.PresetsListResult:
         """List presets in name order.
 
         Returns:
             list[dict]: ``{"key": name, "value": preset}`` entries.
 
         Raises:
-            MolqError: No configuration file is in use or the RPC fails.
+            MolqError: The RPC fails.
         """
         return self.molq.rpc("presets.list")
 
@@ -67,7 +59,7 @@ class Presets:
             dict | None: The stored preset, or None when it does not exist.
 
         Raises:
-            MolqError: No configuration file is in use or the RPC fails.
+            MolqError: The RPC fails.
         """
         result = self.molq.rpc("presets.get", key=name)
         return result["value"]
@@ -82,7 +74,7 @@ class Presets:
         cwd: str | None = None,
         note: str | None = None,
         cluster: str | None = None,
-    ) -> dict:
+    ) -> wire.PresetsSetResult:
         """Create or replace one preset.
 
         Args:
@@ -111,14 +103,13 @@ class Presets:
                 cluster="hpc",
             )
         """
-        value = _defaults(resources, scheduling, env, cwd)
-        if note is not None:
-            value["note"] = note
-        if cluster is not None:
-            value["cluster"] = cluster
+        value = {
+            **_defaults(resources, scheduling, env, cwd),
+            **given(note=note, cluster=cluster),
+        }
         return self.molq.rpc("presets.set", key=name, value=value)
 
-    def remove(self, name: str) -> dict:
+    def remove(self, name: str) -> wire.PresetsRemoveResult:
         """Delete one preset.
 
         Args:
@@ -128,7 +119,7 @@ class Presets:
             dict: ``{"key": name, "removed": bool}``.
 
         Raises:
-            MolqError: No configuration file is in use or the RPC fails.
+            MolqError: The RPC fails.
         """
         return self.molq.rpc("presets.remove", key=name)
 
@@ -144,7 +135,7 @@ class Projects:
     def __init__(self, molq: Molq, cluster: str):
         self.molq, self.cluster = molq, cluster
 
-    def list(self) -> builtins.list[dict]:
+    def list(self) -> wire.ProjectsListResult:
         """List this destination's bindings in path order.
 
         Returns:
@@ -165,7 +156,7 @@ class Projects:
         env: dict[str, str] | None = None,
         cwd: str | None = None,
         note: str | None = None,
-    ) -> dict:
+    ) -> wire.ProjectsSetResult:
         """Bind defaults to submissions under one target project directory.
 
         Args:
@@ -192,10 +183,10 @@ class Projects:
             cluster=self.cluster,
             path=str(path),
             defaults=_defaults(resources, scheduling, env, cwd),
-            note=note,
+            **given(note=note),
         )
 
-    def remove(self, path: str | PurePosixPath) -> dict:
+    def remove(self, path: str | PurePosixPath) -> wire.ProjectsRemoveResult:
         """Delete one binding.
 
         Args:

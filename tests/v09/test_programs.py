@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path as LocalPath
@@ -39,9 +40,13 @@ class Batch(Scheduler):
         if self.config.get("full"):
             raise MolqError("SUBMISSION_REJECTED", "the queue is full")
         done = self.run(["sh", "-c", """
-            id=$(date +%s%N); mkdir -p "$1/$id" && cat > "$1/$id/script" && printf '%s' "$2" > "$1/$id/where"
-            (setsid bash "$1/$id/script" >/dev/null 2>&1; echo $? > "$1/$id/code") >/dev/null 2>&1 &
-            echo "$!" > "$1/$id/pid"; echo "$id" """, "sh", self.config["spool"], directory], input=script)
+            id=$(date +%s%N); mkdir -p "$1/$id" && cat > "$1/$id/script" || exit
+            [ $(wc -c < "$1/$id/script") -eq "$3" ] || { rm -r "$1/$id"; echo "the script is cut off" >&2; exit 1; }
+            printf '%s' "$2" > "$1/$id/where"
+            (perl -MPOSIX -e 'setsid; exec @ARGV' bash "$1/$id/script" >/dev/null 2>&1; echo $? > "$1/$id/code") >/dev/null 2>&1 &
+            echo "$!" > "$1/$id/pid"; echo "$id" """, "sh", self.config["spool"], directory, str(len(script.encode()))], input=script)
+        if done.returncode:
+            raise MolqError("SUBMISSION_REJECTED", done.stderr)
         if self.config.get("breaks"):
             raise KeyError("after the job was submitted")
         return {"native_id": done.stdout.strip(), "state": "queued"}
@@ -169,6 +174,32 @@ def test_a_broken_off_submission_is_found_again(site, mq):
     job = cluster.submit(spec, project_root=project, request_key="k")
     _until(job, "succeeded")
     assert len(list((site / "spool").iterdir())) == 1
+
+
+def test_the_documented_program_submits_only_a_whole_script(tmp_path):
+    """The example of docs/programs.md, with a connection that breaks off."""
+    page = LocalPath(__file__).parents[2] / "docs" / "programs.md"
+    example = page.read_text().split('SUBMIT = """')[1].split('"""')[0]
+    submit = tmp_path / "mysubmit"
+    submit.write_text('#!/bin/sh\n[ "$1" = --label ] && cat "$3" > "$2/submitted"\n')
+    submit.chmod(0o755)
+    script = "#!/bin/sh\necho ä\nwork\n".encode()
+
+    def run(sent):
+        path = f"{tmp_path}:{os.environ['PATH']}"
+        return subprocess.run(
+            ["sh", "-c", example, "sh", str(tmp_path), str(len(script))],
+            input=sent,
+            capture_output=True,
+            env={**os.environ, "PATH": path},
+            timeout=30,
+        )
+
+    cut = run(script[:-5])
+    assert cut.returncode and b"cut off" in cut.stderr
+    assert not (tmp_path / "submitted").exists()
+    assert run(script).returncode == 0
+    assert (tmp_path / "submitted").read_bytes() == script
 
 
 def test_a_program_may_move_but_not_its_destination(site, mq):

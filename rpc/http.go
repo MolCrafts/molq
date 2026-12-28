@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/MolCrafts/molq/protocol"
 	"github.com/MolCrafts/molq/serve"
@@ -28,7 +29,7 @@ func Handler(service *serve.Service, token string) (http.Handler, error) {
 			http.NotFound(w, r)
 			return
 		}
-		if r.Header.Get("Upgrade") == "websocket" {
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 			acceptSocket(w, r, service, token)
 			return
 		}
@@ -45,7 +46,7 @@ func Handler(service *serve.Service, token string) (http.Handler, error) {
 		}
 		payload, err := decode(body)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, errorResponse(nil, asError(err), -32700))
+			writeJSON(w, http.StatusBadRequest, errorResponse(nil, serve.Failure(err), -32700))
 			return
 		}
 		response := Dispatch(service, payload, false)

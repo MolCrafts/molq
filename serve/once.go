@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"sort"
 	"time"
 
 	"github.com/MolCrafts/molq/protocol"
@@ -47,6 +46,12 @@ func (s *Service) callDeduped(method string, params map[string]any) (any, error)
 	s.operations[key] = operation
 	s.mu.Unlock()
 	operation.result, operation.err = s.invoke(method, params)
+	if failure, ok := operation.err.(*protocol.Error); ok && failure.Data()["outcome"] == "not_applied" {
+		// Nothing happened, so the same request may be made again.
+		s.mu.Lock()
+		delete(s.operations, key)
+		s.mu.Unlock()
+	}
 	close(operation.ready)
 	return operation.result, operation.err
 }
@@ -65,31 +70,7 @@ func (s *Service) pruneOperations() {
 }
 
 func fingerprint(method string, params map[string]any) string {
-	encoded, _ := json.Marshal(map[string]any{"method": method, "params": canonical(params)})
+	encoded, _ := json.Marshal(map[string]any{"method": method, "params": params})
 	sum := sha256.Sum256(encoded)
 	return hex.EncodeToString(sum[:])
-}
-
-func canonical(value any) any {
-	switch item := value.(type) {
-	case map[string]any:
-		keys := make([]string, 0, len(item))
-		for key := range item {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		out := make(map[string]any, len(keys))
-		for _, key := range keys {
-			out[key] = canonical(item[key])
-		}
-		return out
-	case []any:
-		out := make([]any, len(item))
-		for i, child := range item {
-			out[i] = canonical(child)
-		}
-		return out
-	default:
-		return item
-	}
 }

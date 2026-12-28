@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-import builtins
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
+from molq.client.codec import given
 from molq.domain import Resources, Scheduling
 
 if TYPE_CHECKING:
     from molq.client.async_objects import AsyncMolq
+    from molq.protocol import types as wire
 
 
 def _defaults(
@@ -18,16 +19,7 @@ def _defaults(
     env: dict[str, str] | None,
     cwd: str | None,
 ) -> dict[str, Any]:
-    fragment: dict[str, Any] = {}
-    if resources is not None:
-        fragment["resources"] = resources.to_wire()
-    if scheduling is not None:
-        fragment["scheduling"] = scheduling.to_wire()
-    if env is not None:
-        fragment["env"] = dict(env)
-    if cwd is not None:
-        fragment["cwd"] = cwd
-    return fragment
+    return given(resources=resources, scheduling=scheduling, env=env, cwd=cwd)
 
 
 class AsyncPresets:
@@ -40,14 +32,14 @@ class AsyncPresets:
     def __init__(self, molq: AsyncMolq):
         self.molq = molq
 
-    async def list(self) -> builtins.list[dict]:
+    async def list(self) -> wire.PresetsListResult:
         """List presets in name order.
 
         Returns:
             list[dict]: ``{"key": name, "value": preset}`` entries.
 
         Raises:
-            MolqError: No configuration file is in use or the RPC fails.
+            MolqError: The RPC fails.
         """
         return await self.molq.rpc("presets.list")
 
@@ -61,7 +53,7 @@ class AsyncPresets:
             dict | None: The stored preset, or None when it does not exist.
 
         Raises:
-            MolqError: No configuration file is in use or the RPC fails.
+            MolqError: The RPC fails.
         """
         result = await self.molq.rpc("presets.get", key=name)
         return result["value"]
@@ -76,7 +68,7 @@ class AsyncPresets:
         cwd: str | None = None,
         note: str | None = None,
         cluster: str | None = None,
-    ) -> dict:
+    ) -> wire.PresetsSetResult:
         """Create or replace one preset.
 
         Args:
@@ -105,14 +97,13 @@ class AsyncPresets:
                 cluster="hpc",
             )
         """
-        value = _defaults(resources, scheduling, env, cwd)
-        if note is not None:
-            value["note"] = note
-        if cluster is not None:
-            value["cluster"] = cluster
+        value = {
+            **_defaults(resources, scheduling, env, cwd),
+            **given(note=note, cluster=cluster),
+        }
         return await self.molq.rpc("presets.set", key=name, value=value)
 
-    async def remove(self, name: str) -> dict:
+    async def remove(self, name: str) -> wire.PresetsRemoveResult:
         """Delete one preset.
 
         Args:
@@ -122,7 +113,7 @@ class AsyncPresets:
             dict: ``{"key": name, "removed": bool}``.
 
         Raises:
-            MolqError: No configuration file is in use or the RPC fails.
+            MolqError: The RPC fails.
         """
         return await self.molq.rpc("presets.remove", key=name)
 
@@ -138,7 +129,7 @@ class AsyncProjects:
     def __init__(self, molq: AsyncMolq, cluster: str):
         self.molq, self.cluster = (molq, cluster)
 
-    async def list(self) -> builtins.list[dict]:
+    async def list(self) -> wire.ProjectsListResult:
         """List this destination's bindings in path order.
 
         Returns:
@@ -159,7 +150,7 @@ class AsyncProjects:
         env: dict[str, str] | None = None,
         cwd: str | None = None,
         note: str | None = None,
-    ) -> dict:
+    ) -> wire.ProjectsSetResult:
         """Bind defaults to submissions under one target project directory.
 
         Args:
@@ -186,10 +177,10 @@ class AsyncProjects:
             cluster=self.cluster,
             path=str(path),
             defaults=_defaults(resources, scheduling, env, cwd),
-            note=note,
+            **given(note=note),
         )
 
-    async def remove(self, path: str | PurePosixPath) -> dict:
+    async def remove(self, path: str | PurePosixPath) -> wire.ProjectsRemoveResult:
         """Delete one binding.
 
         Args:

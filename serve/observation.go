@@ -112,8 +112,7 @@ type Observation struct {
 	cache         map[string]cacheItem
 	cacheOrder    []string
 	cacheBytes    int
-	baselines     map[string]baselineRecord
-	baselineOrder []string
+	baselines     map[string]*baselineRecord
 	baselineBytes int
 	events        []map[string]any
 	eventSizes    []int
@@ -128,13 +127,6 @@ type cacheItem struct {
 	value map[string]any
 }
 
-type baselineRecord struct {
-	size  int
-	at    time.Time
-	scope string
-	items map[string]map[string]any
-}
-
 // NewObservation starts an empty in-memory view.
 func NewObservation(maxEntries int) *Observation {
 	if maxEntries == 0 {
@@ -142,7 +134,7 @@ func NewObservation(maxEntries int) *Observation {
 	}
 	return &Observation{
 		maxEntries: maxEntries, maxBytes: 16777216,
-		cache: map[string]cacheItem{}, baselines: map[string]baselineRecord{},
+		cache: map[string]cacheItem{}, baselines: map[string]*baselineRecord{},
 		instance: newHex(),
 	}
 }
@@ -166,16 +158,28 @@ func (o *Observation) SetMaxEntries(entries int) {
 	o.mu.Unlock()
 }
 
-// Clear drops scoped memory after a destination or configuration change.
-func (o *Observation) Clear() {
+// Forget drops what is known of one Cluster whose definition changed. Event
+// subscribers start anew: they also learn of a new Cluster this way.
+func (o *Observation) Forget(cluster string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.cache = map[string]cacheItem{}
-	o.cacheOrder = nil
-	o.cacheBytes = 0
-	o.baselines = map[string]baselineRecord{}
-	o.baselineOrder = nil
-	o.baselineBytes = 0
+	kept := o.cacheOrder[:0]
+	for _, identity := range o.cacheOrder {
+		item := o.cache[identity]
+		if mapValue(item.value["ref"])["cluster_id"] != cluster {
+			kept = append(kept, identity)
+			continue
+		}
+		o.cacheBytes -= item.size
+		delete(o.cache, identity)
+	}
+	o.cacheOrder = kept
+	for id, item := range o.baselines {
+		// A scope spells the IDs of all Clusters it covers.
+		if strings.Contains(item.scope, cluster) {
+			o.dropBaseline(id)
+		}
+	}
 	o.events = nil
 	o.eventSizes = nil
 	o.eventBytes = 0
@@ -290,101 +294,6 @@ func cloneObservationValue(value any) any {
 	}
 }
 
-func cloneBaseline(items map[string]map[string]any) map[string]map[string]any {
-	out := make(map[string]map[string]any, len(items))
-	for key, value := range items {
-		out[key] = cloneSnapshot(value)
-	}
-	return out
-}
-
-// Observe computes one scoped diff and keeps only a bounded baseline.
-func (o *Observation) Observe(result map[string]any, scope, cursor string) map[string]any {
-	// Prepare a private baseline and its byte budget before taking the lock.
-	complete := mapValue(result["coverage"])["complete"] == true
-	current := map[string]map[string]any{}
-	size := len(scope) + 2
-	if complete {
-		snapshots, _ := result["snapshots"].([]map[string]any)
-		for _, value := range snapshots {
-			current[RefKey(mapValue(value["ref"]))] = cloneSnapshot(value)
-		}
-		size = len(mustJSON(current)) + len(scope)
-	}
-	out := cloneSnapshot(result)
-	o.mu.Lock()
-	prior, ok := o.baselines[cursor]
-	resync := !ok || prior.scope != scope || time.Since(prior.at) > time.Hour
-	baseline := map[string]map[string]any{}
-	if !resync {
-		baseline = prior.items
-		if !complete {
-			size = prior.size
-		}
-	}
-	var changes []map[string]any
-	if complete {
-		if !resync {
-			for identity, value := range current {
-				old := baseline[identity]
-				if old == nil || old["state"] != value["state"] {
-					o.sequence++
-					event := map[string]any{
-						"cursor":      o.instance + ":" + strconv.Itoa(o.sequence),
-						"observed_at": nowRFC3339(), "ref": value["ref"],
-						"previous_state": nil, "state": value["state"], "terminal": value["terminal"],
-					}
-					if old != nil {
-						event["previous_state"] = old["state"]
-					}
-					o.events = append(o.events, event)
-					eventSize := len(mustJSON(event))
-					o.eventSizes = append(o.eventSizes, eventSize)
-					o.eventBytes += eventSize
-					for len(o.events) > 512 || o.eventBytes > o.maxBytes/4 {
-						o.eventBytes -= o.eventSizes[0]
-						o.events = o.events[1:]
-						o.eventSizes = o.eventSizes[1:]
-					}
-					changes = append(changes, event)
-				}
-			}
-		}
-		baseline = current
-	}
-	token := cursor
-	if resync {
-		token = newHex()
-	}
-	if previous, exists := o.baselines[token]; exists {
-		o.baselineBytes -= previous.size
-	} else {
-		o.baselineOrder = append(o.baselineOrder, token)
-	}
-	o.baselines[token] = baselineRecord{at: time.Now(), scope: scope, items: baseline, size: size}
-	o.baselineBytes += size
-	for len(o.baselineOrder) > 64 || o.baselineBytes > o.maxBytes {
-		if len(o.baselineOrder) == 0 {
-			break
-		}
-		removed := o.baselineOrder[0]
-		o.baselineOrder = o.baselineOrder[1:]
-		if item, exists := o.baselines[removed]; exists {
-			o.baselineBytes -= item.size
-			delete(o.baselines, removed)
-		}
-	}
-	if changes == nil {
-		changes = []map[string]any{}
-	}
-	o.mu.Unlock()
-	// Events may remain in the ring after returning; expose private copies.
-	out["changes"] = cloneObservationValue(changes)
-	out["cursor"] = token
-	out["resync"] = resync
-	return out
-}
-
 // Since reads the event ring or asks the caller to resync.
 func (o *Observation) Since(cursor string) map[string]any {
 	o.mu.Lock()
@@ -396,28 +305,23 @@ func (o *Observation) Since(cursor string) map[string]any {
 		resync = !ok || instance != o.instance || start > o.sequence || start < o.sequence-len(o.events)
 	}
 	events := []map[string]any{}
+	last := o.sequence
 	if !resync {
-		for _, event := range o.events {
+		size := 0
+		for i, event := range o.events {
 			_, sequence, ok := parseCursor(stringField(event["cursor"]))
-			if ok && sequence > start {
-				events = append(events, event)
+			if !ok || sequence <= start {
+				continue
 			}
+			if size += o.eventSizes[i]; size > answerBytes && len(events) > 0 {
+				break // The rest follows from the cursor of this part.
+			}
+			events, last = append(events, event), sequence
 		}
 	}
-	next := o.instance + ":" + strconv.Itoa(o.sequence)
+	next := o.instance + ":" + strconv.Itoa(last)
 	o.mu.Unlock()
 	return map[string]any{"events": cloneObservationValue(events), "cursor": next, "resync": resync}
-}
-
-// Baseline returns one stored scope, used when an observation cursor is still valid.
-func (o *Observation) Baseline(cursor string) (string, map[string]map[string]any, bool) {
-	o.mu.Lock()
-	item, ok := o.baselines[cursor]
-	o.mu.Unlock()
-	if !ok {
-		return "", nil, false
-	}
-	return item.scope, cloneBaseline(item.items), true
 }
 
 func parseCursor(cursor string) (string, int, bool) {

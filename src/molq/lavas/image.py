@@ -16,11 +16,12 @@ rule for rule:
   where the context digest is the SHA-256 of the sorted file-digest map; the
   build key is the SHA-256 of the target and the build name
   ``wm-image-<family[:24]>-<build key[:16]>``;
-- a receipt per build key, written under a file lock, makes a repeated or
-  concurrent call reuse the same ImageBuild; an ImageBuild with the same name
+- a receipt per build key, under a file lock that is held until the build ends,
+  makes a repeated or concurrent call reuse the same ImageBuild; an ImageBuild with the same name
   and target is adopted; an existing target without such evidence is refused
   rather than overwritten;
-- the build is polled to a terminal state (cancelled when its wait expires),
+- the build is polled to a terminal state (cancelled when its wait expires, and
+  then built anew by the next call),
   the bases are checked again before the image is approved
   (``check_build_bases``), and the pushed digest is read from Harbor.
 
@@ -38,45 +39,25 @@ and the digest the tag finally names is confirmed by a resolve probe
 
 from __future__ import annotations
 
-import hashlib
-import re
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from molq.errors import MolqError
 from molq.image import ImageBuilder, ImagePlan, ImageRequest, PreparedImage, main
 from molq.lavas import request as wire
 from molq.lavas.config import BuildSettings, LavasConfig
-from molq.lavas.harbor import PIPELINE_PREFIX, Harbor, Refused, base_tag, parse
+from molq.lavas.failures import UNAVAILABLE, detail, refused, unavailable, why
+from molq.lavas.files import locked, patience
+from molq.lavas.harbor import Harbor, Refused, parse
 from molq.lavas.http import HTTPFailure, NotSent, Uncertain
 from molq.lavas.image_build import ImageBuilds, log_outcome, pushed_digest
-from molq.lavas.image_context import (
-    base_changed,
-    check_dockerfile,
-    context_digest,
-    detail,
-    load_mirrors,
-    locked,
-    preferred_entry,
-    read_json,
-    refused,
-    snapshot,
-    unavailable,
-    write_json,
-)
+from molq.lavas.image_context import snapshot
+from molq.lavas.image_plan import BuildPlan, Planner
+from molq.lavas.image_receipt import Receipt
 
-PROFILE_KEYS = {"context", "family"}
-_FAMILY = re.compile(r"[a-z0-9][a-z0-9-]{0,48}")
 _DENIED = {401, 403}
-_SOURCE_EVIDENCE = (
-    "Original digest-pinned source retained; transport tag registry digests "
-    "checked before/after; builder imageID not exposed"
-)
-
-
-# -- the builder -------------------------------------------------------------------
 
 
 class LavasImageBuilder(ImageBuilder):
@@ -107,193 +88,39 @@ class LavasImageBuilder(ImageBuilder):
         self.settings = LavasConfig.parse(config)
         self.sleep = sleep
         self.clock = clock
+        self.harbor = Harbor(self.settings)
 
-    # -- configuration and request -------------------------------------------------
-
-    def _configured(self) -> tuple[LavasConfig, BuildSettings]:
+    def _configured(self) -> BuildSettings:
         if self.settings.image_build is None:
             raise refused("the image config has no image_build section")
-        return self.settings, self.settings.image_build
-
-    def _setup(
-        self, request: ImageRequest
-    ) -> tuple[LavasConfig, BuildSettings, Harbor, Path, str]:
-        config, build = self._configured()
-        profile = dict(request.profile)
-        unknown = sorted(set(profile) - PROFILE_KEYS)
-        if unknown:
-            raise refused(
-                "unknown profile fields " + ", ".join(unknown), fields=unknown
-            )
-        family = profile.get("family")
-        if not isinstance(family, str) or not _FAMILY.fullmatch(family):
-            raise refused("unsafe family name", family=family)
-        context = profile.get("context")
-        if not isinstance(context, str) or not context.startswith("/"):
-            raise refused("profile.context must be an absolute directory path")
-        directory = Path(context).resolve()
-        if not directory.is_dir():
-            raise refused("build context is not a directory", context=context)
-        return config, build, Harbor(config), directory, family
-
-    # -- bases (willmat ``resolve_build_base`` / ``check_build_bases``) --------------
-
-    def _harbor(self, call: Callable[[], Any], what: str) -> Any:
-        try:
-            return call()
-        except (NotSent, Uncertain, HTTPFailure) as error:
-            raise unavailable(f"Harbor {what} failed", detail=detail(error)) from None
-
-    def _resolve_base(
-        self, harbor: Harbor, mirrors: Mapping[str, dict[str, Any]], reference: str
-    ) -> dict[str, Any]:
-        selected = preferred_entry({"image": reference}, mirrors)
-        try:
-            pinned = harbor.canonical(selected["image"])
-        except Refused as error:
-            raise refused(
-                "Lavas build bases must use the configured internal Harbor",
-                base=reference,
-                detail=str(error),
-            ) from None
-        expected = str(pinned.digest)
-        tags = list(selected.get("tags", []))
-        if not tags:
-            found = self._harbor(lambda: harbor.artifact(pinned), "base lookup")
-            if found is None:
-                raise refused("pinned build base is not in Harbor", base=reference)
-            if found["digest"] != expected:
-                raise base_changed(
-                    "registry digest differs from pinned build base", base=reference
-                )
-            tags = [str(t["name"]) for t in found.get("tags") or [] if t.get("name")]
-        try:
-            tag = base_tag(tags)
-        except Refused as error:
-            raise refused(str(error), base=reference) from None
-        transport = pinned.tagged(tag)
-        actual = self._harbor(lambda: harbor.digest(parse(transport)), "base check")
-        if actual != expected:
-            raise base_changed(
-                "build base tag changed from its pinned digest",
-                base=reference,
-                transport=transport,
-                actual=actual,
-                expected=expected,
-            )
-        identity = {"requested": reference, "transport": transport, "digest": expected}
-        if "mirrored_from" in selected:
-            identity["mirrored_from"] = selected["mirrored_from"]
-            identity["mirror_receipt"] = selected["mirror_receipt"]
-        return identity
-
-    def _render(
-        self, harbor: Harbor, mirrors: Mapping[str, dict[str, Any]], source: str
-    ) -> tuple[str, list[dict[str, Any]]]:
-        """willmat ``render_backend_dockerfile``: pinned bases become tags."""
-        identities: list[dict[str, Any]] = []
-
-        def from_line(match: re.Match[str]) -> str:
-            prefix, reference, suffix = match.groups()
-            if "@sha256:" not in reference:
-                return match.group(0)
-            identity = self._resolve_base(harbor, mirrors, reference)
-            identities.append(identity)
-            return prefix + identity["transport"] + suffix
-
-        rendered = re.sub(
-            r"^(\s*FROM\s+)(\S+)([^\n]*)$", from_line, source, flags=re.M | re.I
-        )
-
-        def copy_from(match: re.Match[str]) -> str:
-            reference = match.group(1)
-            if "@sha256:" not in reference:
-                return match.group(0)
-            identity = self._resolve_base(harbor, mirrors, reference)
-            identities.append(identity)
-            return "--from=" + identity["transport"]
-
-        rendered = re.sub(r"--from=([^\s]+)", copy_from, rendered)
-        return rendered, identities
-
-    def _check_bases(self, harbor: Harbor, identities: list[dict[str, Any]]) -> None:
-        for identity in identities:
-            transport = identity["transport"]
-            actual = self._harbor(lambda: harbor.digest(parse(transport)), "base check")
-            if actual != identity["digest"]:
-                raise base_changed(
-                    "build base tag changed during build; image cannot be approved",
-                    transport=transport,
-                    actual=actual,
-                    expected=identity["digest"],
-                )
+        return self.settings.image_build
 
     # -- plan ---------------------------------------------------------------------
 
-    def _plan(self, request: ImageRequest) -> dict[str, Any]:
-        config, build, harbor, context, family = self._setup(request)
-        files = snapshot(context)
-        source_bytes = (context / "Dockerfile").read_bytes()
-        if hashlib.sha256(source_bytes).hexdigest() != files["Dockerfile"]:
-            raise refused("build context changed during preparation")
-        source = source_bytes.decode("utf-8")
-        check_dockerfile(source)
-        digest = context_digest(files)
-        tag = PIPELINE_PREFIX + digest[:16]
-        target = f"{harbor.settings.host}/{build.repository_prefix}-{family}:{tag}"
-        build_key = hashlib.sha256(target.encode()).hexdigest()
-        mirrors = load_mirrors(build.mirrors, harbor)
-        rendered, bases = self._render(harbor, mirrors, source)
-        return {
-            "context": str(context),
-            "files": files,
-            "context_sha256": digest,
-            "family": family,
-            "target": target,
-            "tag": tag,
-            "build_key": build_key,
-            "name": "wm-image-" + family[:24] + "-" + build_key[:16],
-            "base_images": bases,
-            "rendered_dockerfile": rendered,
-            "rendered_dockerfile_sha256": hashlib.sha256(rendered.encode()).hexdigest(),
-            "resources": {
-                "cpu": build.cpu,
-                "memory_gib": build.memory_gib,
-                "resource_groups": list(build.resource_groups),
-            },
-            "receipt_dir": str(Path(build.receipts) / family / build_key),
-            "_config": config,
-            "_harbor": harbor,
-        }
-
     def plan(self, request: ImageRequest) -> ImagePlan:
         """Resolve the target and every base without building or writing."""
-        plan = self._plan(request)
+        plan = Planner(self._configured(), self.harbor).plan(request)
         readable, existing = self._target(plan)
-        receipt = Path(plan["receipt_dir"]) / "receipt.json"
-        details = _public(plan)
-        details["target_readable"] = readable
-        details["target_digest"] = existing
-        details["receipt"] = read_json(receipt)
+        details = {
+            **plan.public(),
+            "target_readable": readable,
+            "target_digest": existing,
+            "receipt": Receipt(Path(plan.receipt_dir)).read(),
+        }
         return ImagePlan(details=details)
 
-    def _target(self, plan: dict[str, Any]) -> tuple[bool, str | None]:
+    def _target(self, plan: BuildPlan) -> tuple[bool, str | None]:
         """``(readable, digest)`` of the target tag in Harbor.
 
         A 401/403 answer means a private project: with
         ``digest_from_build_log`` it is ``(False, None)``, otherwise an error.
         """
-        harbor: Harbor = plan["_harbor"]
-        build: BuildSettings = plan["_config"].image_build
         try:
-            return True, harbor.digest(parse(plan["target"]))
-        except HTTPFailure as error:
-            if error.status in _DENIED and build.digest_from_build_log:
+            return True, self.harbor.digest(parse(plan.target))
+        except (HTTPFailure, NotSent, Uncertain) as error:
+            denied = isinstance(error, HTTPFailure) and error.status in _DENIED
+            if denied and self._configured().digest_from_build_log:
                 return False, None
-            raise unavailable(
-                "Harbor target lookup failed", detail=detail(error)
-            ) from None
-        except (NotSent, Uncertain) as error:
             raise unavailable(
                 "Harbor target lookup failed", detail=detail(error)
             ) from None
@@ -315,8 +142,7 @@ class LavasImageBuilder(ImageBuilder):
                 digest, ``IMAGE_BACKEND_UNAVAILABLE`` when Harbor or Lavas
                 cannot answer.
         """
-        config, build = self._configured()
-        harbor = Harbor(config)
+        build, harbor = self._configured(), self.harbor
         try:
             parsed = harbor.canonical(reference)
         except Refused as error:
@@ -345,7 +171,7 @@ class LavasImageBuilder(ImageBuilder):
                 reference=f"{tagged}@{digest}",
                 details={"source": "harbor", "reference": tagged, "digest": digest},
             )
-        lavas = ImageBuilds(config)
+        lavas = ImageBuilds(self.settings)
         lavas.require_owner()
         probe = lavas.resolve(
             tagged,
@@ -360,6 +186,8 @@ class LavasImageBuilder(ImageBuilder):
                 "the resolve probe did not name one digest for the tag",
                 reference=tagged,
                 probe_build_id=probe["build_id"],
+                probe_cancel_settled=probe["cancel_settled"],
+                log_error=probe["log_error"],
             )
         return PreparedImage(
             reference=f"{tagged}@{probe['digest']}",
@@ -371,338 +199,436 @@ class LavasImageBuilder(ImageBuilder):
             },
         )
 
-    # -- prepare -------------------------------------------------------------------
+    # -- build ---------------------------------------------------------------------
 
     def build(self, request: ImageRequest) -> PreparedImage:
         """Build (or reuse) the image and return its Harbor digest reference."""
-        plan = self._plan(request)
-        config: LavasConfig = plan["_config"]
-        harbor: Harbor = plan["_harbor"]
+        settings = self._configured()
+        planner = Planner(settings, self.harbor)
+        plan = planner.plan(request)
         if request.lock:
-            reused = self._from_lock(harbor, plan, request.lock)
+            reused = self._from_lock(plan, request.lock)
             if reused is not None:
                 return reused
-        lavas = ImageBuilds(config)
-        out = Path(plan["receipt_dir"])
-        out.mkdir(parents=True, exist_ok=True)
-        write_json(out / "plan.json", _public(plan))
-        receipt = out / "receipt.json"
-        with locked(out.with_suffix(".lock")):
-            record = self._reconcile(lavas, harbor, plan, receipt, config)
-        if record.get("state") == "SUCCEEDED" and record.get("image"):
-            readable, current = self._target(plan)
-            if readable and current != record["image"].rsplit("@", 1)[1]:
-                raise MolqError(
-                    "IMAGE_TARGET_CHANGED",
-                    "Harbor no longer maps the built target tag to the built digest",
-                    target=plan["target"],
-                    actual=current,
-                    expected=record["image"],
-                )
-            return _prepared(record, receipt)
-        record = self._wait(lavas, plan, record, receipt, config)
-        return self._approve(lavas, harbor, plan, record, receipt, out)
+        lavas = ImageBuilds(self.settings)
+        receipt = Receipt(Path(plan.receipt_dir))
+        receipt.directory.mkdir(parents=True, exist_ok=True)
+        turn = patience(
+            "builds this image", settings.timeout_seconds, self.sleep, self.clock
+        )
+        with locked(receipt.lock, turn):
+            receipt.save("plan.json", plan.public())
+            lavas.require_owner()
+            record = self._resume(lavas, plan, receipt)
+            if record is None:
+                record = self._start(lavas, plan, receipt)
+            if record.get("state") == "SUCCEEDED" and record.get("image"):
+                self._unmoved(plan, record["image"], "built")
+                return _prepared(record, receipt)
+            record = self._wait(lavas, plan, record, receipt)
+            return self._approve(lavas, planner, plan, record, receipt)
+
+    def _unmoved(self, plan: BuildPlan, image: str, what: str) -> bool:
+        """Whether Harbor confirms that the target tag still names ``image``.
+
+        ``False`` means that it does not show the target; a moved tag raises.
+        """
+        readable, current = self._target(plan)
+        if readable and current != image.rsplit("@", 1)[1]:
+            raise MolqError(
+                "IMAGE_TARGET_CHANGED",
+                f"Harbor no longer maps the {what} target tag to the {what} digest",
+                target=plan.target,
+                actual=current,
+                expected=image,
+            )
+        return readable
 
     def _from_lock(
-        self, harbor: Harbor, plan: dict[str, Any], lock: Mapping[str, Any]
+        self, plan: BuildPlan, lock: Mapping[str, Any]
     ) -> PreparedImage | None:
         if (
-            lock.get("target") != plan["target"]
-            or lock.get("context_sha256") != plan["context_sha256"]
+            lock.get("target") != plan.target
+            or lock.get("context_sha256") != plan.context_sha256
         ):
             raise refused(
                 "ImageRequest.lock was prepared from another context or target",
-                target=plan["target"],
+                target=plan.target,
                 locked=lock.get("target"),
             )
         image = lock.get("image")
         if not isinstance(image, str) or "@sha256:" not in image:
             return None
-        readable, current = self._target(plan)
-        if not readable:
+        details = {**lock, "reused_lock": True}
+        if not self._unmoved(plan, image, "locked"):
             # Private target: the build receipt is the only evidence.
-            receipt = read_json(Path(plan["receipt_dir"]) / "receipt.json") or {}
-            if receipt.get("image") != image:
+            record = Receipt(Path(plan.receipt_dir)).read() or {}
+            if record.get("image") != image:
                 return None
-            details = {**dict(lock), "reused_lock": True, "target_check": "receipt"}
-            return PreparedImage(
-                reference=_named(plan["target"], image), details=details
-            )
-        if current != image.rsplit("@", 1)[1]:
-            raise MolqError(
-                "IMAGE_TARGET_CHANGED",
-                "Harbor no longer maps the locked target tag to the locked digest",
-                target=plan["target"],
-                actual=current,
-                expected=image,
-            )
-        return PreparedImage(
-            reference=_named(plan["target"], image),
-            details={**dict(lock), "reused_lock": True},
-        )
+            details["target_check"] = "receipt"
+        return PreparedImage(reference=_named(plan.target, image), details=details)
 
-    def _reconcile(
+    # -- the one ImageBuild of a build key --------------------------------------------
+
+    def _matching(
+        self, lavas: ImageBuilds, plan: BuildPlan, receipt: Receipt
+    ) -> list[dict[str, Any]]:
+        given_up = receipt.given_up()
+        found = lavas.matching(plan.name, plan.target)
+        return [row for row in found if row["id"] not in given_up]
+
+    def _resume(
+        self, lavas: ImageBuilds, plan: BuildPlan, receipt: Receipt
+    ) -> dict[str, Any] | None:
+        """The build that the receipt remembers, or ``None`` to start one."""
+        record = receipt.read()
+        if record is None:
+            return None
+        if not record.get("id") and record.get("state") == "rejected_before_create":
+            receipt.set_aside("rejected")
+            return None
+        if (
+            record.get("target") != plan.target
+            or record.get("context_sha256") != plan.context_sha256
+        ):
+            raise refused("local build identity mismatch", receipt=str(receipt.path))
+        if not record.get("id"):
+            return self._find_requested(lavas, plan, record, receipt)
+        if record.get("cancel_requested"):
+            return self._after_cancel(lavas, plan, record, receipt)
+        return {**record, "reused_build": True}
+
+    def _find_requested(
         self,
         lavas: ImageBuilds,
-        harbor: Harbor,
-        plan: dict[str, Any],
-        receipt: Path,
-        config: LavasConfig,
-    ) -> dict[str, Any]:
-        """Find or create the one ImageBuild of this build key (under the lock)."""
-        lavas.require_owner()
-        record = read_json(receipt)
-        if (
-            record
-            and not record.get("id")
-            and record.get("state") == ("rejected_before_create")
-        ):
-            receipt.replace(receipt.with_suffix(f".rejected-{time.time_ns()}.json"))
-            record = None
-        if record:
-            if (
-                record.get("target") != plan["target"]
-                or record.get("context_sha256") != plan["context_sha256"]
-            ):
-                raise refused("local build identity mismatch", receipt=str(receipt))
-            if not record.get("id"):
-                matching = lavas.matching(plan["name"], plan["target"])
-                if len(matching) != 1:
-                    raise MolqError(
-                        "OUTCOME_UNKNOWN",
-                        "previous build creation outcome ambiguous; reconcile the "
-                        "exact build name before retry",
-                        outcome="unknown",
-                        name=plan["name"],
-                        matches=len(matching),
-                    )
-                record["id"] = matching[0]["id"]
-                write_json(receipt, record)
-            record["reused_build"] = True
+        plan: BuildPlan,
+        record: dict[str, Any],
+        receipt: Receipt,
+    ) -> dict[str, Any] | None:
+        """The build of a creation whose answer never came."""
+        matching = self._matching(lavas, plan, receipt)
+        if len(matching) == 1:
+            record = {**record, "id": matching[0]["id"], "reused_build": True}
+            receipt.write(record)
             return record
-        record = {
-            "target": plan["target"],
-            "tag": plan["tag"],
-            "context_sha256": plan["context_sha256"],
-            "family": plan["family"],
-            "name": plan["name"],
-            "build_key": plan["build_key"],
-            "base_images": plan["base_images"],
-            "rendered_dockerfile_sha256": plan["rendered_dockerfile_sha256"],
-            "source_identity_evidence": _SOURCE_EVIDENCE,
+        if not matching and record.get("refused"):
+            receipt.set_aside("rejected")
+            return None
+        raise MolqError(
+            "OUTCOME_UNKNOWN",
+            "previous build creation outcome ambiguous: Lavas lists "
+            f"{len(matching)} builds of this name; delete the receipt once you know "
+            "that none of them runs",
+            outcome="unknown",
+            name=plan.name,
+            matches=len(matching),
+            receipt=str(receipt.path),
+        )
+
+    def _after_cancel(
+        self,
+        lavas: ImageBuilds,
+        plan: BuildPlan,
+        record: dict[str, Any],
+        receipt: Receipt,
+    ) -> dict[str, Any] | None:
+        """``None`` once the build that molq cancelled is over without an image."""
+        listed = lavas.matching(plan.name, plan.target)
+        states = {row["id"]: row["state"] for row in listed}
+        state = states.get(record["id"], "DELETED")
+        if state not in {"SUCCEEDED", "DELETED"}:
+            poll = self._configured().poll_seconds
+            state = lavas.settle(record["id"], poll=poll, sleep=self.sleep)
+        if state is None:
+            raise unavailable(
+                "the build that molq cancelled has not ended yet; try again later",
+                build_id=record["id"],
+                receipt=str(receipt.path),
+            )
+        if state != "SUCCEEDED":
+            receipt.set_aside("cancelled")
+            return None
+        kept = {k: v for k, v in record.items() if k != "cancel_requested"}
+        receipt.write(kept)
+        return {**kept, "reused_build": True}
+
+    def _start(
+        self, lavas: ImageBuilds, plan: BuildPlan, receipt: Receipt
+    ) -> dict[str, Any]:
+        """Adopt the build that Lavas already has, or create it."""
+        record: dict[str, Any] = {
+            "target": plan.target,
+            "tag": plan.tag,
+            "context_sha256": plan.context_sha256,
+            "family": plan.family,
+            "name": plan.name,
+            "build_key": plan.build_key,
+            "base_images": plan.base_images,
+            "rendered_dockerfile_sha256": plan.rendered_dockerfile_sha256,
         }
-        matching = lavas.matching(plan["name"], plan["target"])
+        matching = self._matching(lavas, plan, receipt)
         if len(matching) > 1:
-            raise refused("ambiguous existing image builds", name=plan["name"])
+            raise refused("ambiguous existing image builds", name=plan.name)
         if matching:
-            record.update(id=matching[0]["id"], reused_build=True)
-            write_json(receipt, record)
+            record = {**record, "id": matching[0]["id"], "reused_build": True}
+            receipt.write(record)
             return record
         readable, existing = self._target(plan)
+        if existing is not None:
+            raise refused(
+                "immutable target already exists; inspect/reuse its digest instead "
+                "of overwriting",
+                target=plan.target,
+                digest=existing,
+            )
         if not readable:
             record["target_check"] = (
                 "Harbor read denied (private project); ImageBuild records and "
                 "receipts decide whether the target exists"
             )
-        if existing is not None:
-            raise refused(
-                "immutable target already exists; inspect/reuse its digest instead "
-                "of overwriting",
-                target=plan["target"],
-                digest=existing,
-            )
-        if snapshot(Path(plan["context"])) != plan["files"]:
+        if snapshot(Path(plan.context)) != plan.files:
             raise refused("build context changed after preparation")
-        out = receipt.parent
-        (out / "Dockerfile.lavas").write_text(plan["rendered_dockerfile"])
-        build = config.image_build
-        assert build is not None
+        return self._create(lavas, plan, record, receipt)
+
+    def _create(
+        self,
+        lavas: ImageBuilds,
+        plan: BuildPlan,
+        record: dict[str, Any],
+        receipt: Receipt,
+    ) -> dict[str, Any]:
+        build = self._configured()
         body = wire.create_image_build(
-            name=plan["name"],
-            target=plan["target"],
-            dockerfile=plan["rendered_dockerfile"],
+            name=plan.name,
+            target=plan.target,
+            dockerfile=plan.rendered_dockerfile,
             cpu=build.cpu,
             memory_gib=build.memory_gib,
             resource_groups=list(build.resource_groups),
             labels={
-                "owner": config.owner,
+                "owner": self.settings.owner,
                 "managed-by": "molq",
                 "purpose": "molq-image",
-                "molq-image-family": plan["family"],
+                "molq-image-family": plan.family,
             },
             comment="molq lavas image preparer: content-addressed build of "
-            f"{plan['family']} (context {plan['context_sha256'][:16]})",
+            f"{plan.family} (context {plan.context_sha256[:16]})",
         )
-        write_json(out / "spec.json", body)
-        write_json(receipt, {**record, "state": "create_requested"})
+        (receipt.directory / "Dockerfile.lavas").write_text(plan.rendered_dockerfile)
+        receipt.save("spec.json", body)
+        requested = {**record, "state": "create_requested"}
+        receipt.write(requested)
         try:
             created = lavas.create(body)
         except MolqError as error:
-            if error.outcome == "not_applied" and not lavas.matching(
-                plan["name"], plan["target"], quiet=True
-            ):
-                write_json(
-                    receipt,
-                    {**record, "state": "rejected_before_create", "error": error.kind},
+            if error.outcome == "not_applied":
+                # Refused; only a list without the build proves that there is none.
+                absent = error.kind in {UNAVAILABLE, "AUTH_REQUIRED"} or (
+                    not lavas.matching(plan.name, plan.target, quiet=True)
                 )
+                rejected = {"state": "rejected_before_create", "error": error.kind}
+                receipt.write(
+                    {**requested, **(rejected if absent else {"refused": error.kind})}
+                )
+            error.context = {**error.context, "receipt": str(receipt.path)}
             raise
-        record["id"] = created["id"]
-        write_json(receipt, record)
+        record = {**record, "id": created["id"]}
+        receipt.write(record)
         return record
+
+    # -- its end -------------------------------------------------------------------
+
+    def _read(
+        self, lavas: ImageBuilds, record: dict[str, Any], receipt: Receipt
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """The build, or why it cannot be read just now."""
+        try:
+            return lavas.get(record["id"]), None
+        except MolqError as error:
+            if error.kind == UNAVAILABLE:
+                return None, why(error)
+            context = {**error.context, "build_id": record["id"]}
+            raise MolqError(
+                error.kind,
+                str(error),
+                outcome="applied",
+                receipt=str(receipt.path),
+                **context,
+            ) from None
 
     def _wait(
         self,
         lavas: ImageBuilds,
-        plan: dict[str, Any],
+        plan: BuildPlan,
         record: dict[str, Any],
-        receipt: Path,
-        config: LavasConfig,
+        receipt: Receipt,
     ) -> dict[str, Any]:
         """Poll the build to a terminal state (willmat ``--wait``)."""
-        build = config.image_build
-        assert build is not None
+        build = self._configured()
         deadline = self.clock() + build.timeout_seconds
         while True:
-            row = lavas.get(record["id"])
-            if (
-                row is not None
-                and build.digest_from_build_log
-                and row["state"] not in wire.BUILD_TERMINAL
-            ):
-                text = lavas.logs(row["id"], row["namespace"])
-                outcome = log_outcome(text[0], plan["target"]) if text else None
-                if outcome is not None:
-                    # Lavas lags behind its build log (wisehub, observed live).
-                    record.update(
-                        state=outcome,
-                        remote_state="IMAGE_BUILD_STATE_" + row["state"],
-                        namespace=row["namespace"],
-                        state_source="build log",
-                    )
-                    write_json(receipt, record)
-                    return record
+            row, problem = self._read(lavas, record, receipt)
             if row is not None:
-                record["state"] = row["state"]
-                record["remote_state"] = "IMAGE_BUILD_STATE_" + row["state"]
-                record["namespace"] = row["namespace"]
-                if row["state"] in wire.BUILD_TERMINAL:
-                    write_json(receipt, record)
+                seen, problem = self._seen(lavas, plan, row)
+                record = {**record, **seen}
+                receipt.write(record)
+                if record["state"] in wire.BUILD_TERMINAL:
                     return record
-                write_json(receipt, record)
             if self.clock() >= deadline:
-                cancelled = False
-                if not record.get("reused_build"):
-                    cancelled = lavas.cancel(record["id"])
-                raise MolqError(
-                    "IMAGE_BUILD_TIMEOUT",
-                    "image build exceeded its bounded wait"
-                    + ("; cancellation requested" if cancelled else ""),
-                    outcome="applied",
-                    build_id=record["id"],
-                    state=record.get("state"),
-                    receipt=str(receipt),
-                )
+                self._give_up(lavas, record, receipt, problem)
             self.sleep(min(build.poll_seconds, max(0.0, deadline - self.clock())))
+
+    def _seen(
+        self, lavas: ImageBuilds, plan: BuildPlan, row: dict[str, Any]
+    ) -> tuple[dict[str, Any], str | None]:
+        """What Lavas and the build log say of the build, and what went wrong."""
+        seen = {
+            "state": row["state"],
+            "remote_state": "IMAGE_BUILD_STATE_" + row["state"],
+            "namespace": row["namespace"],
+        }
+        if (
+            row["state"] in wire.BUILD_TERMINAL
+            or not self._configured().digest_from_build_log
+        ):
+            return seen, None
+        try:
+            text, _ = lavas.logs(row["id"], row["namespace"])
+        except MolqError as error:
+            return seen, why(error)
+        outcome = log_outcome(text, plan.target)
+        if outcome is None:
+            return seen, None
+        # Lavas lags behind its build log (wisehub, observed live).
+        return {**seen, "state": outcome, "state_source": "build log"}, None
+
+    def _give_up(
+        self,
+        lavas: ImageBuilds,
+        record: dict[str, Any],
+        receipt: Receipt,
+        problem: str | None,
+    ) -> NoReturn:
+        cancelled = False
+        if not record.get("reused_build"):
+            # Written first: a cancelled build must never pass for a failed one.
+            receipt.write({**record, "cancel_requested": True})
+            cancelled = lavas.cancel(record["id"])
+            if not cancelled:
+                receipt.write(record)
+        raise MolqError(
+            "IMAGE_BUILD_TIMEOUT",
+            "image build exceeded its bounded wait"
+            + ("; cancellation requested" if cancelled else ""),
+            outcome="applied",
+            build_id=record["id"],
+            state=record.get("state"),
+            last_error=problem,
+            receipt=str(receipt.path),
+        )
 
     def _approve(
         self,
         lavas: ImageBuilds,
-        harbor: Harbor,
-        plan: dict[str, Any],
+        planner: Planner,
+        plan: BuildPlan,
         record: dict[str, Any],
-        receipt: Path,
-        out: Path,
+        receipt: Receipt,
     ) -> PreparedImage:
-        logs = lavas.logs(record["id"], record.get("namespace") or "")
-        text = logs[0] if logs is not None else ""
-        if logs is not None:
-            write_json(out / "logs.json", logs[1])
+        text, logs, problem = "", None, None
+        try:
+            text, raw = lavas.logs(record["id"], record.get("namespace") or "")
+            logs = str(receipt.save("logs.json", raw))
+        except MolqError as error:
+            problem = why(error)
         if record["state"] != "SUCCEEDED":
-            write_json(receipt, record)
             raise MolqError(
                 "IMAGE_BUILD_FAILED",
                 f"Lavas image build ended {record['state']}",
                 outcome="applied",
                 build_id=record["id"],
                 state=record["state"],
-                receipt=str(receipt),
-                logs=str(out / "logs.json") if logs is not None else None,
+                receipt=str(receipt.path),
+                logs=logs,
+                logs_error=problem,
             )
-        self._check_bases(harbor, record.get("base_images") or [])
-        target = parse(plan["target"])
-        record["pushed_digest"] = pushed_digest(text, plan["target"])
+        planner.check_bases(record.get("base_images") or [])
+        record = {**record, "pushed_digest": pushed_digest(text, plan.target)}
         readable, digest = self._target(plan)
         if readable:
             record["digest_source"] = "Harbor artifact of the target tag"
         else:
-            digest = self._private_digest(lavas, plan, record, receipt)
+            record, digest = self._private_digest(lavas, plan, record, receipt, problem)
         if digest is None:
             raise MolqError(
                 "OUTCOME_UNKNOWN",
                 "image build succeeded but Harbor does not list its target",
                 outcome="unknown",
                 build_id=record["id"],
-                target=plan["target"],
+                target=plan.target,
             )
-        record["image"] = target.pinned(digest)
-        record["catalog_entry"] = {"image": record["image"], "tags": [plan["tag"]]}
-        write_json(receipt, record)
+        image = parse(plan.target).pinned(digest)
+        catalog = {"image": image, "tags": [plan.tag]}  # an entry of willmat's
+        record = {**record, "image": image, "catalog_entry": catalog}
+        receipt.write(record)
         return _prepared(record, receipt)
 
     def _private_digest(
         self,
         lavas: ImageBuilds,
-        plan: dict[str, Any],
+        plan: BuildPlan,
         record: dict[str, Any],
-        receipt: Path,
-    ) -> str:
+        receipt: Receipt,
+        problem: str | None,
+    ) -> tuple[dict[str, Any], str]:
         """Digest of a target Harbor will not show: build log, then resolve probe."""
+        where = {"build_id": record["id"], "receipt": str(receipt.path)}
+        if problem is not None:
+            raise MolqError(
+                UNAVAILABLE,
+                "the build log, which names the pushed digest, could not be read",
+                outcome="applied",
+                detail=problem,
+                **where,
+            )
         if record["pushed_digest"] is None:
-            write_json(receipt, record)
+            receipt.write(record)
             raise MolqError(
                 "IMAGE_DIGEST_UNVERIFIED",
                 "the build log names no single pushed digest for the target",
                 outcome="applied",
-                build_id=record["id"],
-                target=plan["target"],
-                receipt=str(receipt),
+                target=plan.target,
+                **where,
             )
-        build: BuildSettings = plan["_config"].image_build
+        build = self._configured()
         probe = lavas.resolve(
-            plan["target"],
+            plan.target,
             timeout=build.resolve_timeout_seconds,
             poll=build.poll_seconds,
             sleep=self.sleep,
             clock=self.clock,
         )
-        record["resolve_probe"] = probe
+        record = {**record, "resolve_probe": probe}
         if probe["digest"] is None:
-            write_json(receipt, record)
+            receipt.write(record)
             raise MolqError(
                 "IMAGE_DIGEST_UNVERIFIED",
                 "the resolve probe did not name one digest for the target tag",
                 outcome="applied",
-                build_id=record["id"],
                 probe_build_id=probe["build_id"],
-                receipt=str(receipt),
+                probe_cancel_settled=probe["cancel_settled"],
+                log_error=probe["log_error"],
+                **where,
             )
-        record["digest_source"] = (
-            f"Lavas builder resolve of {plan['target']} (probe "
+        source = (
+            f"Lavas builder resolve of {plan.target} (probe "
             f"{probe['build_id']}); Harbor read denied, not checked against Harbor; "
             f"pushed digest {record['pushed_digest']} from build {record['id']} log"
         )
-        return str(probe["digest"])
+        return {**record, "digest_source": source}, str(probe["digest"])
 
 
 # -- results -----------------------------------------------------------------------
-
-
-def _public(plan: dict[str, Any]) -> dict[str, Any]:
-    return {
-        k: v
-        for k, v in plan.items()
-        if not k.startswith("_") and k != "rendered_dockerfile"
-    }
 
 
 def _named(target: str, image: str) -> str:
@@ -710,14 +636,13 @@ def _named(target: str, image: str) -> str:
     return target + "@" + image.rsplit("@", 1)[1]
 
 
-def _prepared(record: dict[str, Any], receipt: Path) -> PreparedImage:
+def _prepared(record: dict[str, Any], receipt: Receipt) -> PreparedImage:
     details = {
         key: record[key]
         for key in (
             "image",
             "target",
             "tag",
-            "build_id",
             "context_sha256",
             "rendered_dockerfile_sha256",
             "base_images",
@@ -728,12 +653,13 @@ def _prepared(record: dict[str, Any], receipt: Path) -> PreparedImage:
             "reused_build",
             "digest_source",
             "pushed_digest",
+            "resolve_probe",
             "target_check",
         )
         if key in record
     }
     details["build_id"] = record.get("id")
-    details["receipt"] = str(receipt)
+    details["receipt"] = str(receipt.path)
     return PreparedImage(
         reference=_named(record["target"], record["image"]), details=details
     )

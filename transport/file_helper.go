@@ -168,10 +168,9 @@ func waitFileHelper(ctx context.Context, request fileIORequest, cmd *exec.Cmd, e
 }
 
 func runFileHelper(cmd *exec.Cmd) (fileIOResponse, error) {
-	var stdout, stderr bytes.Buffer
 	var exceeded atomic.Bool
-	cmd.Stdout = limitWriter{buf: &stdout, exceeded: &exceeded, cancel: func() { _ = cmd.Cancel() }}
-	cmd.Stderr = limitWriter{buf: &stderr, exceeded: &exceeded, cancel: func() { _ = cmd.Cancel() }}
+	stdout, stderr := captures(context.Background(), &exceeded, func() { _ = cmd.Cancel() })
+	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err := cmd.Run(); err != nil {
 		return fileIOResponse{}, err
 	}

@@ -2,7 +2,7 @@
 
 现行规范：以下 50 条取消了 capability 层，统一 Scheduler 术语，并把监视策略移出 Cluster。一个 registry 正常对应一个 active serve 进程。实现合同见 [runtime spec](molq-1-0-runtime-spec.md)。本文的 `Scheduler` 指 molq 实现抽象；“原生调度器 / native scheduler”指外部 Slurm、PBS、LSF。
 
-名称以现在的命令为准：业务进程是 `serve`，周期客户端是 `watch`。没有 Web UI，没有 1.0 之前的 API 版本，也没有 schema 迁移。配置是 JSON 或 YAML 文件，不使用 molcfg，不读取 `MOLQ_*`。下面条文里的 Runtime 指这个 serve 进程，Observer 指 `watch`。
+名称以现在的命令为准：业务进程是 `serve`，周期客户端是 `watch`。没有 Web UI，没有 1.0 之前的 API 版本。registry 只从上一版布局升级，其他布局一律拒绝。配置是 JSON 或 YAML 文件，不使用 molcfg，不读取 `MOLQ_*`。下面条文里的 Runtime 指这个 serve 进程，Observer 指 `watch`。
 
 ## 一、单一实现，所有客户端平权
 
@@ -77,7 +77,7 @@
     queued、running、completed、failed、cancelled 等状态应直接来自原生调度器/live accounting；没有批调度器的 Shell 目标依赖原始 launch/process/exit 证据。
 
 18. **未结束的 Job 不存状态；已结束的 Job 只存一次结局。**
-    确认结束后，结局和输出存入 `jobs`、`job_output`，molq 自己在目标端写的文件随即删除；30 天后记录也删除。不保存状态变化历史。
+    确认结束后，结局和输出存入 `jobs`、`job_output`，molq 自己在目标端写的文件随即删除；3 天后记录也删除。不保存状态变化历史。
 
 19. **Cache 必须可丢弃。**
     Runtime 可以缓存 queue、job snapshot、health、freshness 等信息，但 cache 丢失后必须能够重新查询原生调度器恢复。
@@ -88,7 +88,7 @@
     - molq settings；
     - presets/defaults；
     - 必要的 Runtime-owned 用户偏好；
-    - 经 molq 提交的作业：排队与占用的额度、防重依据、结局和输出（30 天）；
+    - 经 molq 提交的作业：排队与占用的额度、防重依据、结局和输出（3 天）；
     - 由 molq 打开的机器：状态与地址。
 
     原生调度器已经拥有的状态不得永久复制。

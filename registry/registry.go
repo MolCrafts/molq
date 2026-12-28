@@ -5,13 +5,14 @@ package registry
 import (
 	"crypto/rand"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
+	"time"
 
 	"github.com/MolCrafts/molq/protocol"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
 
 // Registry is the database of one serve process.
@@ -31,28 +32,48 @@ func DefaultPath() string {
 	return filepath.Join(home, ".molcrafts", "molq", "registry.db")
 }
 
+// connectionSettings belong to one connection. The driver replaces a connection
+// whose call was cancelled, so they are part of the address of the database.
+const connectionSettings = "?_pragma=busy_timeout(100)&_pragma=foreign_keys(1)&_pragma=synchronous(FULL)&_pragma=journal_size_limit(4194304)"
+
+// openLimit is how long Open waits for another process that has the registry.
+const openLimit = 5 * time.Second
+
 // Open creates or upgrades the serve-owned registry.
 func Open(path string) (*Registry, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, openError(err)
 	}
-	db, err := sql.Open("sqlite", path)
+	// SQLite gives its own files next to this one the same permissions, and they
+	// hold the environments of waiting jobs. An existing file is not opened here:
+	// closing it would drop the locks of another connection of this process.
+	if file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600); err == nil {
+		_ = file.Close()
+	}
+	db, err := sql.Open("sqlite", path+connectionSettings)
 	if err != nil {
 		return nil, openError(err)
 	}
 	db.SetMaxOpenConns(1)
 	reg := &Registry{db: db, Path: path}
-	if err := reg.initialize(); err != nil {
+	// Another process may be creating or upgrading the same registry.
+	err = reg.initialize()
+	for limit := time.Now().Add(openLimit); err != nil && (Busy(err) || errors.Is(err, errCreated)) && time.Now().Before(limit); {
+		time.Sleep(20 * time.Millisecond)
+		err = reg.initialize()
+	}
+	if err != nil {
 		_ = db.Close()
 		return nil, openError(err)
 	}
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(path, 0o600); err != nil {
-			_ = db.Close()
-			return nil, err
-		}
-	}
 	return reg, nil
+}
+
+// Busy reports that another connection holds the registry, so that the same call
+// may succeed in a moment.
+func Busy(err error) bool {
+	var failure *sqlite.Error
+	return errors.As(err, &failure) && (failure.Code()&0xff == 5 || failure.Code()&0xff == 6) // SQLITE_BUSY, SQLITE_LOCKED
 }
 
 func openError(err error) error {

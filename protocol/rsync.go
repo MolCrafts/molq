@@ -37,6 +37,35 @@ var rsyncOwned = map[string]bool{
 	"--password-file": true, "--early-input": true,
 }
 
+// rsyncWhole options are also the beginning of an option that takes a value.
+var rsyncWhole = map[string]bool{
+	"--backup": true, "--checksum": true, "--compress": true, "--group": true, "--partial": true,
+}
+
+// rsyncPaths options read or write files that are no operand of the transfer.
+var rsyncPaths = map[string]bool{
+	"--backup-dir": true, "--compare-dest": true, "--copy-dest": true, "--exclude-from": true,
+	"--files-from": true, "--include-from": true, "--link-dest": true, "--log-file": true,
+	"--only-write-batch": true, "--partial-dir": true, "--read-batch": true, "--temp-dir": true,
+	"--write-batch": true,
+}
+
+// abbreviated reports that a long option is only the beginning of one that takes
+// a value or that Transport owns. Some rsync programs would complete it.
+func abbreviated(name string) bool {
+	if rsyncOwned[name] || rsyncValueLong[name] || rsyncWhole[name] {
+		return false
+	}
+	for _, names := range []map[string]bool{rsyncOwned, rsyncValueLong} {
+		for full := range names {
+			if strings.HasPrefix(full, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // SplitRsyncArgs splits an rsync command line into option words and operands.
 // Detached values are attached, and short value options become their long
 // form, so every returned option passes CheckRsyncOption on its own.
@@ -99,6 +128,9 @@ func CheckRsyncOption(option string) error {
 		if rsyncOwned[name] {
 			return reject("Transport owns how rsync reaches the target")
 		}
+		if abbreviated(name) {
+			return reject("Write out the whole name of this rsync option")
+		}
 		if rsyncValueLong[name] && !attached {
 			return reject("rsync option value must be attached as --name=value")
 		}
@@ -116,6 +148,33 @@ func CheckRsyncOption(option string) error {
 			return reject("rsync option value must be attached")
 		}
 		return nil
+	}
+	return nil
+}
+
+// CheckScopedRsyncOption also refuses what would take a transfer with a root to
+// files outside its operands: only those are checked against the root.
+func CheckScopedRsyncOption(option string) error {
+	if err := CheckRsyncOption(option); err != nil {
+		return err
+	}
+	refused := false
+	name, value, _ := strings.Cut(option, "=")
+	if !strings.HasPrefix(option, "--") {
+		name = ""
+		for j := 1; j < len(option) && name == ""; j++ {
+			refused = refused || option[j] == 'F' // Rule files in every parent directory.
+			name, value = rsyncValueShort[option[j]], option[j+1:]
+		}
+	}
+	if name == "--filter" {
+		rule := strings.TrimLeft(value, " ")
+		for _, merge := range []string{".", ":", "merge", "dir-merge"} {
+			refused = refused || strings.HasPrefix(rule, merge)
+		}
+	}
+	if refused || rsyncPaths[name] {
+		return Fail("INVALID_INPUT", "A transfer with a root cannot use an rsync option that names other files", map[string]any{"option": option})
 	}
 	return nil
 }

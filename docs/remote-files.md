@@ -4,7 +4,9 @@ Each submission writes default stdout and stderr beneath
 `<project_root>/.molq/jobs/<run_id>/` on the target. Shell writes its original
 launch and exit receipts there too. Slurm arrays use a separate subdirectory
 for each element. When the job has ended, molq moves the logs into its registry and removes these
-files; what the job itself wrote stays.
+files; what the job itself wrote stays. On PBS and LSF the logs grow while the job
+runs as well; what the scheduler reports about the job is in `scheduler.log` there,
+which goes with molq's files.
 
 Read ranges through `logs.read`, during the run and after it. Use a [named artifact manifest](api.md#select-named-outputs-with-a-manifest)
 to download selected user outputs. See [what is kept](configuration.md#what-is-kept-and-for-how-long).
@@ -22,6 +24,8 @@ next_offset = chunk["next_offset"]
 Use `stream="stderr"` for errors. Read subsequent chunks from `next_offset`.
 Each read is bounded to 256 KiB and checks the job reference's identity.
 
+A chunk of `job.logs()` ends with a complete character, so it can be shorter than
+`limit`; `bytes_read` 0 means that there is nothing more yet.
 `job.logs()` reads the allocation's native output paths. Copy a redirected
 stdout or stderr file back with `transfer`.
 
@@ -45,10 +49,11 @@ run copies between a local path and one remote cluster, or within one host.
 Two distinct remote clusters require explicit local staging, as with rsync.
 `-e`/`--rsh`, `--rsync-path`, `-M`/`--remote-option` and daemon options belong
 to the cluster transport and are rejected. The result carries rsync's stdout
-under `output`, bounded to 1 MiB. `--transfer-deadline SECONDS` sets MolQ's
+under `output`; of more than 128 KiB only the start and the end are kept. One copy
+runs at a time for each cluster, and four in all; other calls go on meanwhile. `--transfer-deadline SECONDS` sets MolQ's
 total copy limit from 1 to 3600 seconds (default 90). rsync's own `--timeout`
-still controls its I/O timeout. In Python, set `timeout=` on the transfer and
-allow at least 15 extra seconds on `Molq(timeout=...)` for long transfers.
+still controls its I/O timeout. In Python, set `timeout=` on the transfer; the
+connection waits for it.
 
 A destination handle keeps the same copy:
 
@@ -82,7 +87,11 @@ A path without a cluster is local and uses `pathlib`. The methods follow
 `mkdir`, `touch`, `unlink`, `rmdir`, `rename`, `replace`. Precondition
 failures raise the matching `FileNotFoundError`, `FileExistsError`,
 `NotADirectoryError`, `IsADirectoryError` or `OSError`; other failures raise
-`MolqError`.
+`MolqError`. `mkdir` and `touch` take a `mode` for what they create, less the umask of
+the host.
+
+`~` is the home directory of the login on the target. Replacing a file keeps its mode,
+and a new file follows the umask. Writing to a link replaces the link.
 
 - `str(path)` is `CLUSTER:PATH` and round-trips through `mq.Path`;
   `as_posix()` is the path on its host. Pickling keeps the cluster.
@@ -102,7 +111,7 @@ failures raise the matching `FileNotFoundError`, `FileExistsError`,
 Bind paths to the application's own client and allowed root:
 
 ```python
-with mq.Molq(timeout=3610) as client:
+with mq.Molq() as client:
     root = mq.Path("hpc:/scratch/team/workspace", molq=client,
                    root="/scratch/team/workspace")
     page = root.list_page(with_stat=True, limit=256)
@@ -110,12 +119,15 @@ with mq.Molq(timeout=3610) as client:
     root.transfer(mq.Path("downloads/workspace", molq=client), "-a", timeout=3600)
 ```
 
-`list_page` returns `entries` and `next_after`. Pass `after=page["next_after"]`
-for the next page. `read_many` accepts destination paths, up to 128 per call,
+Both reads work on a local path too. `list_page` returns `entries` and `next_after`.
+Pass `after=page["next_after"]` for the next page. `read_many` accepts destination paths, up to 128 per call,
 with 256 KiB per file and 512 KiB total raw content. Each item has `data` or
 an `error`; a capacity error never means a truncated success. Root constraints
 are checked on the destination, including symlinks inside directory transfers.
-They constrain operations and do not create a separate user permission system.
+With a root, rsync options that name other files (`--backup-dir`, `--log-file`,
+`--files-from`, `--link-dest`, merge filters and the like) are refused; write option
+names in full. Root constraints limit operations and do not create a separate user
+permission system.
 
 For an existing SSH alias that needs a verification response, call
 `client.cluster("hpc").authenticate(code)`. The response is used once through a

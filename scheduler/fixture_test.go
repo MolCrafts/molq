@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -157,12 +158,12 @@ func TestSlurmRenderResources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, expected := range []string{"--nodes=2", "--ntasks=4", "--cpus-per-task=2", "--mem=2M", "--time=0:01:01", "--gres=mps:20", "--dependency=afterok:42", "--priority=0", "srun --exclusive --ntasks=4", "export OMP_NUM_THREADS=2"} {
+	for _, expected := range []string{"--nodes=2", "--ntasks=4", "--cpus-per-task=2", "--mem=2M", "--time=0:01:01", "--gres=mps:20", "--dependency=afterok:42", "srun --exclusive --ntasks=4", "export OMP_NUM_THREADS=2"} {
 		if !strings.Contains(scriptText, expected) {
 			t.Fatalf("missing %s\n%s", expected, scriptText)
 		}
 	}
-	if strings.Contains(scriptText, "nvidia-cuda-mps-control") {
+	if strings.Contains(scriptText, "nvidia-cuda-mps-control") || strings.Contains(scriptText, "--priority") {
 		t.Fatal(scriptText)
 	}
 }
@@ -222,8 +223,8 @@ func TestSlurmSubmitStreamsScriptAndSetsJobPaths(t *testing.T) {
 	if fake.calls[0][0] != "sh" || fake.calls[0][4] != directory {
 		t.Fatalf("directory creation = %v", fake.calls[0])
 	}
-	want := []string{"env", "-u", "SBATCH_ARRAY_INX", "sbatch", "--parsable", "--chdir=" + directory, "--output=/target/a b%%j/job/stdout", "--error=/target/a b%%j/job/stderr", "--job-name=job.sh", "--no-requeue", "--comment", "test comment"}
-	if !slices.Equal(fake.calls[1], want) {
+	want := []string{"--chdir=" + directory, "--output=/target/a b%%j/job/stdout", "--error=/target/a b%%j/job/stderr", "--job-name=job.sh", "--no-requeue", "--comment", "test comment"}
+	if call := fake.calls[1]; !slices.Equal(call[5:], want) || !strings.Contains(call[2], `sbatch --parsable "$@" "$molq_script"`) || call[4] != strconv.Itoa(len(fake.inputs[1])) {
 		t.Fatalf("submission argv = %v", fake.calls[1])
 	}
 	stdin := fake.inputs[1]
@@ -243,7 +244,7 @@ func TestSlurmDirectoryFailureDoesNotSubmit(t *testing.T) {
 
 func TestSlurmCompletingWithEndStaysOpen(t *testing.T) {
 	done := `{"jobs":[{"job_id":"3711469","state":{"current":"COMPLETING"},"time":{"submission":1710000000,"end":1710000010},"exit_code":{"return_code":0,"signal":{"id":0}},"name":"atv-cuda-nddo"}]}`
-	jobs, err := parseSlurmJobs(done, "accounting")
+	jobs, err := parseSlurmJobs(done, "accounting", everyElement)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +252,7 @@ func TestSlurmCompletingWithEndStaysOpen(t *testing.T) {
 		t.Fatalf("%+v", jobs[0])
 	}
 	failed := `{"jobs":[{"job_id":"3711469","state":{"current":["FAILED","COMPLETING"]},"time":{"submission":1710000000,"end":1710000010},"exit_code":{"return_code":8},"name":"atv-cuda-nddo"}]}`
-	jobs, err = parseSlurmJobs(failed, "accounting")
+	jobs, err = parseSlurmJobs(failed, "accounting", everyElement)
 	if err != nil || Terminal(jobs[0].State) || jobs[0].ExitCode != nil {
 		t.Fatalf("err=%v job=%+v", err, jobs[0])
 	}
@@ -259,7 +260,7 @@ func TestSlurmCompletingWithEndStaysOpen(t *testing.T) {
 
 func TestSlurmCompletingWithoutEndStaysOpen(t *testing.T) {
 	body := `{"jobs":[{"job_id":"7","state":{"current":"COMPLETING"},"time":{"submission":1710000000},"name":"open"}]}`
-	jobs, err := parseSlurmJobs(body, "accounting")
+	jobs, err := parseSlurmJobs(body, "accounting", everyElement)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,7 +270,7 @@ func TestSlurmCompletingWithoutEndStaysOpen(t *testing.T) {
 }
 
 func TestMalformedSlurmJSON(t *testing.T) {
-	if _, err := parseSlurmJobs("wrong", "accounting"); err == nil {
+	if _, err := parseSlurmJobs("wrong", "accounting", everyElement); err == nil {
 		t.Fatal("expected error")
 	}
 }
@@ -286,12 +287,12 @@ func TestPBSRenderAndFinishedTruth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, expected := range []string{"select=2:ncpus=4:mpiprocs=2:ompthreads=2:mem=2mb:ngpus=1", "depend=afterany:7.host"} {
+	for _, expected := range []string{"select=2:ncpus=4:mpiprocs=2:ompthreads=2:mem=2mb:ngpus=1", "depend=afterany:7.host", "#PBS -l place=scatter\n", "#PBS -r n\n", "#PBS -p 10\n"} {
 		if !strings.Contains(scriptText, expected) {
 			t.Fatalf("missing %s\n%s", expected, scriptText)
 		}
 	}
-	fake := script(`{"Jobs":{"123.host":{"job_state":"F","ctime":123456,"Exit_status":0,"Output_Path":"host:/target/job/stdout"}}}`)
+	fake := script(`{"Jobs":{"123.host":{"job_state":"F","ctime":123456,"Exit_status":0,"Output_Path":"host:/target/job/scheduler.log"}}}`)
 	jobs, err := NewPBS(fake, map[string]any{"pbs_dialect": "openpbs"}).QueryMany(context.Background(), []string{"123.host"}, "")
 	if err != nil {
 		t.Fatal(err)
@@ -350,7 +351,7 @@ func TestPostAcceptanceQueryFailureRemainsUnknown(t *testing.T) {
 }
 
 func TestLSFUsesNativeOutputPaths(t *testing.T) {
-	fake := script(`{"RECORDS":[{"JOBID":"42","STAT":"PEND","SUBMIT_TIME":"Oct 7 10:00","EXEC_CWD":"-","OUTPUT_FILE":"/target/allocation/stdout","ERROR_FILE":"/target/allocation/stderr"}]}`)
+	fake := script(`{"RECORDS":[{"JOBID":"42","STAT":"PEND","SUBMIT_TIME":"Oct 7 10:00","EXEC_CWD":"-","OUTPUT_FILE":"/target/allocation/scheduler.log","ERROR_FILE":"-"}]}`)
 	jobs, err := NewLSF(fake, map[string]any{}).QueryMany(context.Background(), []string{"42"}, "")
 	if err != nil {
 		t.Fatal(err)
@@ -359,7 +360,7 @@ func TestLSFUsesNativeOutputPaths(t *testing.T) {
 	if job.Workdir == nil || *job.Workdir != "/target/allocation" || job.StdoutPath == nil || *job.StdoutPath != "/target/allocation/stdout" {
 		t.Fatalf("%+v", job)
 	}
-	if job.Incarnation != "Oct 7 10:00|/target/allocation/stdout" {
+	if job.Incarnation != "Oct 7 10:00|/target/allocation/scheduler.log" {
 		t.Fatal(job.Incarnation)
 	}
 }

@@ -40,9 +40,11 @@ hpc.close()
 
 Replace the alias and account with your site's values. Paths in execution
 specs refer to the target filesystem. Sync inputs with `transfer`, then
-submit. MolQ streams the batch script to `sbatch` and passes the default working
-directory and allocation log paths as command-line options. They live in
-`<project_root>/.molq/jobs/<run_id>/` on the target. An explicit execution or unit
+submit. molq copies the batch script to a temporary file on the target, checks
+that it is complete, and submits it. `SBATCH_*` variables of the account do not
+change the request: only `SBATCH_EXPORT`, `SBATCH_WCKEY`, and the partition,
+account, QoS or reservation that the request leaves open are used. The default
+logs live in `<project_root>/.molq/jobs/<run_id>/` on the target. An explicit execution or unit
 `cwd` controls where the payload runs. Use target scratch visible to the
 compute nodes for temporary payload files.
 
@@ -60,14 +62,15 @@ molq cluster get hpc
 |---|---|---|
 | `shell` | Detached commands and target receipts; with a `capacity`, CPUs, memory, time and a queue | One node; no partitions, dependencies or arrays; GPUs only with a `capacity` that has some |
 | `slurm` | Nodes, tasks, CPU budgets, memory, time, GPUs, MPS, dependencies, native steps | One accelerator request |
-| `pbs` | OpenPBS JSON/select dialect, even task layout, per-node memory/GPU, time, dependencies | Set `pbs_dialect="openpbs"`; no QoS, reservation, exclusive, model, or MPS mapping |
-| `lsf` | Single node, one CPU per task, time, common scheduling and dependencies | Other layouts, memory, GPU, and MPS requests are rejected |
+| `pbs` | OpenPBS JSON/select dialect, even task layout, per-node memory/GPU, time, dependencies | Set `pbs_dialect="openpbs"`; no QoS, reservation, exclusive, model, or MPS mapping. Several nodes are different hosts; jobs are not rerunnable. The server needs `job_history_enable=True`, or PBS forgets a job when it ends |
+| `lsf` | Single node, one CPU per task, time, common scheduling and dependencies | Other layouts, memory, GPU, and MPS requests are rejected; jobs are not rerunnable |
 
 Set `launcher` explicitly for MPI. Use `srun` for Slurm native steps, or a site
 `mpirun` / `mpiexec` binding for supported MPI layouts.
 
 `validate()` and `preview()` check whether a request can be represented exactly.
 The native scheduler decides whether resources and permissions are available.
+Several units, or more than one MPI rank, need explicit `tasks` on every scheduler.
 
 ## Share one machine without a batch system
 
@@ -81,7 +84,8 @@ share the machine instead:
 ```
 
 - A job takes `tasks` × `cpus_per_task` CPUs (one by default) and
-  `memory_bytes`. It is `queued` until both are free, in submission order.
+  `memory_bytes`. It is `queued` until both are free. The waiting job with the
+  highest [priority](configuration.md#priority) goes first, then the oldest.
 - It is bound to CPUs of its own, on one NUMA node when one has room, so `nproc`
   and OpenMP see the job's share and not the machine. With `"bind": false` the
   CPUs are only counted: every job may use the whole machine, so one that is
@@ -127,10 +131,18 @@ for the first job, runs all jobs on it, and closes it when it has been idle:
 - Jobs are `queued` until the machine is open. Files and logs on it can be read
   while it is open; keep results on shared storage or fetch them before.
 - If the machine ends by itself, its running jobs fail with `node_failure`, and
-  the next waiting job opens a new one.
+  the next waiting job opens a new one. If the program gave a reason, it is in
+  `native_diagnostic.error.context.reason` of these jobs.
 - `cluster list` shows the machine as `closed`, `opening`, `open` or `closing`.
-  `cluster close` closes it now, unless it has unfinished jobs. A definition
-  can only be changed or removed while the machine is closed.
+  `cluster close` closes it now, unless it has unfinished jobs. With `--force`
+  (`cluster.close_machine(force=True)`, `cluster.closeMachine({force: true})`) it
+  closes in any case, also when it does not answer: jobs running there end as
+  `node_failure`, and waiting jobs stay and open a new machine. A definition can
+  only be changed or removed while the machine is closed.
+- A job with [its own image](jobs.md#an-image-of-its-own) has its own machine. The
+  open ones are in `machine.jobs`, each with `job` (the native ID in the JobRef),
+  `state`, and perhaps `since` and `error`. `cluster close` leaves them alone;
+  with `--force` it closes them too.
 - Only a running `molq serve` opens and closes machines. If it stops, an open
   machine stays open until it runs again.
 

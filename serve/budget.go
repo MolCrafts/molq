@@ -72,24 +72,44 @@ func demandOf(spec map[string]any) demand {
 	return need
 }
 
+// held is what the unfinished jobs and the machines that are not closed take.
+func held(rows []registry.Job, machines []registry.Machine) demand {
+	var used demand
+	for index := range machines {
+		if machines[index].State != "" {
+			need := machineDemand(&machines[index])
+			used.gpus += need.gpus
+			used.cpus += need.cpus
+		}
+	}
+	for _, row := range rows {
+		if row.State == registry.Starting || row.State == registry.Active {
+			used.gpus += row.GPUs
+			used.cpus += row.CPUs
+		}
+	}
+	return used
+}
+
+// fits reports whether there is room for need next to what is used.
+func (l budgets) fits(used, need demand) bool {
+	return (l.gpus == 0 || need.gpus == 0 || used.gpus+need.gpus <= l.gpus) &&
+		(l.cpus == 0 || need.cpus == 0 || used.cpus+need.cpus <= l.cpus)
+}
+
 // nextTurn decides what happens next, by scheduling.priority and then in submission order: a waiting submission
 // starts, a machine opens for one, or a machine closes that nobody uses. A
 // submission that lacks room keeps later ones from taking the resource it waits
 // for, and nothing else: a CPU-only job may pass one waiting for a GPU. An open
 // machine holds its whole capacity, and the jobs on it hold nothing. Machines in
-// unreachable failed a moment ago and wait for the next round.
+// unreachable failed a moment ago and wait for the next round. Their jobs wait
+// for them and not for room, so they hold nobody back.
 func nextTurn(rows []registry.Job, machines []registry.Machine, budget budgets, now time.Time, unreachable map[string]bool) registry.Turn {
-	var used demand
+	used := held(rows, machines)
 	open, pending, busy := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	machine := map[string]*registry.Machine{}
 	for index := range machines {
-		item := &machines[index]
-		machine[item.ID] = item
-		if item.State != "" {
-			need := machineDemand(item)
-			used.gpus += need.gpus
-			used.cpus += need.cpus
-		}
+		machine[machines[index].ID] = &machines[index]
 	}
 	for _, row := range rows {
 		if row.State == registry.Waiting {
@@ -102,15 +122,14 @@ func nextTurn(rows []registry.Job, machines []registry.Machine, budget budgets, 
 			continue
 		}
 		busy[row.Machine] = true // Also with a finished job, whose output is still there.
-		if row.State != registry.Finished {
-			used.gpus += row.GPUs
-			used.cpus += row.CPUs
-		}
 		open[row.ID] = row.State == registry.Starting
 	}
 	var short struct{ gpus, cpus bool }
 	for _, row := range byPriority(rows) {
 		if row.State != registry.Waiting || dependsOnOpen(row, open) {
+			continue
+		}
+		if unreachable[row.Machine] {
 			continue
 		}
 		need, target := demand{gpus: row.GPUs, cpus: row.CPUs}, machine[row.Machine]
@@ -122,10 +141,10 @@ func nextTurn(rows []registry.Job, machines []registry.Machine, budget budgets, 
 		}
 		gpus, cpus := budget.gpus > 0 && need.gpus > 0, budget.cpus > 0 && need.cpus > 0
 		if target == nil || target.State == "" {
-			short.gpus = short.gpus || (gpus && (unreachable[row.Machine] || used.gpus+need.gpus > budget.gpus))
-			short.cpus = short.cpus || (cpus && (unreachable[row.Machine] || used.cpus+need.cpus > budget.cpus))
+			short.gpus = short.gpus || (gpus && used.gpus+need.gpus > budget.gpus)
+			short.cpus = short.cpus || (cpus && used.cpus+need.cpus > budget.cpus)
 		}
-		if (gpus && short.gpus) || (cpus && short.cpus) || unreachable[row.Machine] {
+		if (gpus && short.gpus) || (cpus && short.cpus) {
 			continue
 		}
 		switch {
@@ -228,7 +247,8 @@ type jobRecord struct {
 	Outcome string         `json:"outcome,omitempty"`
 	EndedAt string         `json:"ended_at,omitempty"`
 	Failure map[string]any `json:"failure,omitempty"`
-	// Final is how the job and its members ended.
+	// Final is how the job and its members ended. This and Lookup are stored under
+	// the names of their Go fields: a renamed field needs a schema version.
 	Final map[string]scheduler.Job `json:"final,omitempty"`
 	// Adrift marks a submission that is over with an unknown outcome.
 	Adrift bool `json:"adrift,omitempty"`
@@ -236,6 +256,8 @@ type jobRecord struct {
 	Lost bool `json:"lost,omitempty"`
 	// Left marks a job with files that stay where it ran until its row goes.
 	Left bool `json:"left,omitempty"`
+	// Saving is the time spent on output that could not be brought in so far.
+	Saving registry.Effort `json:"saving,omitzero"`
 }
 
 // settled reports that a submission has its answer.
@@ -281,6 +303,7 @@ func (r *jobRecord) accept(id string, job scheduler.Job, renamed bool) {
 		r.Natives[public] = nativeIdentity{ID: member.NativeID, Incarnation: member.Incarnation}
 	}
 	r.Spec, r.Failure = nil, nil
+	r.Outcome, r.EndedAt, r.Adrift = "", "", false // It may have been given up before.
 }
 
 // finish ends a job the Scheduler never had.

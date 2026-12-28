@@ -6,16 +6,20 @@ import subprocess
 import threading
 import urllib.error
 import urllib.request
-from collections import deque
 from pathlib import Path
 from typing import Any
 
+from molq.client.binary import own_process_group, serve_command
 from molq.client.codec import (
+    GRACE,
     MAX_FRAME,
+    call_limit,
+    connection_error,
     decode_frame,
     encode_request,
     is_event,
     positive_timeout,
+    proxy_for,
     response_result,
     validate_connection,
     validate_hello,
@@ -37,34 +41,35 @@ class Wire:
         timeout: float = 130,
         registry_id: str | None = None,
     ):
-        validate_connection(endpoint, token, registry_id)
+        validate_connection(endpoint, token, registry_id, config, registry)
         self.config = config
         self.endpoint = endpoint
         self.registry = registry
         self.token = token
-        self.executable = None
         self.timeout = positive_timeout(timeout)
         self.registry_id = registry_id
         self.process: subprocess.Popen | None = None
-        self.events = deque(maxlen=128)
+        self.leaving = False  # Interrupted while serve works on a mutation.
         self.sequence = 0
         self.lock = threading.Lock()
         self.hello: dict | None = None
 
-    def _start(self) -> None:
-        if self.process is not None:
-            return
-        from molq.client.binary import executable
-
-        argv = [executable(self.config), "serve", "--stdio"]
-        if self.config is not None:
-            argv.extend(["--config", str(self.config)])
-        if self.registry is not None:
-            argv.extend(["--registry", str(self.registry)])
-        # stdout is protocol-only; stderr is diagnostic and cannot fill a pipe.
-        self.process = subprocess.Popen(
-            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None
-        )
+    def _start(self) -> subprocess.Popen:
+        if self.process is None:
+            # stdout is protocol-only; stderr is diagnostic and cannot fill a pipe.
+            self.process = subprocess.Popen(
+                serve_command(self.config, self.registry),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=None,
+                **own_process_group(),
+            )
+        if self.leaving or self.process.poll() is not None:
+            raise MolqError(
+                "RUNTIME_UNAVAILABLE",
+                "RPC session is closed; close before reconnecting",
+            )
+        return self.process
 
     def connect(self) -> dict:
         """Verify optional registry identity before any business call."""
@@ -91,103 +96,106 @@ class Wire:
         self.sequence += 1
         data = encode_request(method, params, self.sequence)
         mutation = method in mutations()
+        limit = call_limit(self.timeout, params)
         try:
             if self.endpoint:
-                request = urllib.request.Request(
-                    self.endpoint.rstrip("/") + "/rpc",
-                    data=data,
-                    headers={
-                        "Content-Type": "application/json",
-                        **(
-                            {"Authorization": "Bearer " + self.token}
-                            if self.token
-                            else {}
-                        ),
-                    },
-                )
-                try:
-                    with urllib.request.urlopen(
-                        request, timeout=self.timeout
-                    ) as response:
-                        frame = response.read(MAX_FRAME + 1)
-                except urllib.error.HTTPError as exc:
-                    frame = exc.read(MAX_FRAME + 1)
+                frame = self._post(self.endpoint, data, limit)
             else:
-                self._start()
-                assert self.process and self.process.stdin and self.process.stdout
-                if self.process.poll() is not None:
-                    raise MolqError(
-                        "RUNTIME_UNAVAILABLE",
-                        "RPC session is closed; close before reconnecting",
-                    )
-                self.process.stdin.write(data + b"\n")
-                self.process.stdin.flush()
-                # One finite read bridge supports Windows ordinary pipes too.
-                stdout = self.process.stdout
-                value: list[bytes | BaseException] = []
-
-                def read():
-                    try:
-                        while True:
-                            received = stdout.readline(MAX_FRAME + 2).removesuffix(
-                                b"\n"
-                            )
-                            if not received or len(received) > MAX_FRAME:
-                                raise OSError("Invalid frame length")
-                            decoded = decode_frame(received)
-                            if is_event(decoded):
-                                self.events.append(decoded["params"])
-                                continue
-                            value.append(received)
-                            break
-                    except BaseException as exc:
-                        value.append(exc)
-
-                reader = threading.Thread(target=read, daemon=True)
-                reader.start()
-                reader.join(self.timeout)
-                if reader.is_alive():
-                    self.process.kill()
-                    self.process.wait(timeout=5)
-                    reader.join(5)
-                    raise TimeoutError("RPC response deadline")
-                if not value or isinstance(value[0], BaseException):
-                    raise OSError("RPC pipe closed")
-                frame = value[0]
-            if not frame or len(frame) > MAX_FRAME:
-                raise OSError("Empty/oversized RPC response")
+                frame = self._exchange(self._start(), data, limit, mutation)
             return response_result(decode_frame(frame), self.sequence)
-        except (
-            OSError,
-            ValueError,
-            KeyError,
-            TypeError,
-            RecursionError,
-            TimeoutError,
-        ) as exc:
-            if self.process and self.process.poll() is None:
-                try:
-                    self.process.kill()
-                    self.process.wait(timeout=5)
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
-            raise MolqError(
-                "OUTCOME_UNKNOWN" if mutation else "RUNTIME_UNAVAILABLE",
-                "RPC connection failed",
-                outcome="unknown" if mutation else "not_applied",
-            ) from exc
+        except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
+            self._kill()
+            raise connection_error(exc, uncertain=mutation) from exc
+
+    def _post(self, endpoint: str, data: bytes, limit: float) -> bytes:
+        headers = {"Content-Type": "application/json"}
+        if self.token:
+            headers["Authorization"] = "Bearer " + self.token
+        request = urllib.request.Request(
+            endpoint.rstrip("/") + "/rpc", data=data, headers=headers
+        )
+        proxy = proxy_for(endpoint)
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({request.type: proxy} if proxy else {})
+        )
+        try:
+            with opener.open(request, timeout=limit) as response:
+                return response.read(MAX_FRAME + 1)
+        except urllib.error.HTTPError as answer:
+            return answer.read(MAX_FRAME + 1)
+
+    def _exchange(
+        self, process: subprocess.Popen, data: bytes, limit: float, mutation: bool
+    ) -> bytes:
+        """Write one request and read its answer within the limit.
+
+        Both happen in one thread: either can block for good, and Windows has no
+        deadline for an ordinary pipe.
+        """
+        stdin, stdout = process.stdin, process.stdout
+        assert stdin and stdout
+        sent = threading.Event()
+        answer: list[bytes | BaseException] = []
+
+        def exchange() -> None:
+            try:
+                stdin.write(data + b"\n")
+                stdin.flush()
+                sent.set()
+                while True:
+                    frame = stdout.readline(MAX_FRAME + 2).removesuffix(b"\n")
+                    if not frame:
+                        raise OSError("The serve process ended")
+                    if not is_event(decode_frame(frame)):
+                        answer.append(frame)
+                        return
+            except BaseException as exc:
+                answer.append(exc)
+
+        thread = threading.Thread(target=exchange, daemon=True)
+        thread.start()
+        try:
+            thread.join(limit)
+        except BaseException:  # KeyboardInterrupt.
+            # Nobody reads the answer any more, so the session is over.
+            if mutation and sent.is_set():
+                self.leaving = True
+            else:
+                self._kill()
+            raise
+        if thread.is_alive():
+            self._kill()
+            thread.join(5)
+            raise TimeoutError("No answer in time")
+        if isinstance(answer[0], BaseException):
+            raise answer[0]
+        return answer[0]
+
+    def _kill(self) -> None:
+        if self.process and self.process.poll() is None:
+            try:
+                self.process.kill()
+                self.process.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
 
     def close(self) -> None:
         """Close only this session; accepted jobs and user SSH masters survive."""
-        if self.process:
-            if self.process.stdin:
-                self.process.stdin.close()
+        process, self.process, self.hello = self.process, None, None
+        leaving, self.leaving = self.leaving, False
+        if process is None:
+            return
+        if process.stdin:
             try:
-                self.process.wait(timeout=self.timeout)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=5)
-            if self.process.stdout:
-                self.process.stdout.close()
-            self.process = None
-        self.hello = None
+                process.stdin.close()
+            except OSError:
+                pass  # It has ended already.
+        try:
+            process.wait(timeout=GRACE if leaving else self.timeout)
+        except subprocess.TimeoutExpired:
+            if leaving:
+                return  # It finishes the mutation and ends by itself.
+            process.kill()
+            process.wait(timeout=5)
+        if process.stdout:
+            process.stdout.close()

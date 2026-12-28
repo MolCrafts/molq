@@ -171,3 +171,5 @@ func TestQueuedCancellationIsNotApplied(t *testing.T) {
 		t.Fatal("cancelled mutation remained blocked")
 	}
 }
+
+func (*blockingScheduler) Receipts() bool { return true }

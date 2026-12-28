@@ -1,8 +1,8 @@
 # Spec: molq 0.9.0 单一 serve 进程、公共 RPC 与任务 schema
 
 状态：0.9.0 实施合同。约束来源：[现行 50 条原则](molq-1-0-principles.md)。
-业务进程是 Go 二进制 `molq serve`。周期客户端是 `molq watch`。没有 Web UI，没有 1.0 之前的 API 版本，registry 对不上当前布局就拒绝，不迁移。配置是 JSON 或 YAML，不使用 molcfg，不读取 `MOLQ_*`。下文里的 Runtime 指 serve 进程，Observer 指 watch。
-精确字段、方法和请求/结果类型以 `src/molq/protocol/contract.json` 为准。本文的示意不另立协议。
+业务进程是 Go 二进制 `molq serve`。周期客户端是 `molq watch`。没有 Web UI，没有 1.0 之前的 API 版本。registry 是上一版布局时在首次打开时升级，其他布局一律拒绝。配置是 JSON 或 YAML，不使用 molcfg，不读取 `MOLQ_*`。下文里的 Runtime 指 serve 进程，Observer 指 watch。
+精确字段、方法、请求（`methods`）与结果（`results`）类型、错误 kind 与退出码（`errors`）以 `src/molq/protocol/contract.json` 为准。本文的示意不另立协议。
 
 ## Summary
 
@@ -54,7 +54,7 @@ CI 用依赖规则禁止 clients/Observer import runtime services、scheduler、
 | 模式 | 调用路径 | 生命周期 |
 |---|---|---|
 | 本机无常驻程序 | native client → stdio RPC → 临时同一 runtime | 命令/Molq session结束后退出 |
-| 本机共享入口 | clients → loopback HTTP/WS → 同一 runtime | 长期API服务；不自行周期扫描 Cluster 状态，作业文件由目标端项目所有者管理 |
+| 本机共享入口 | clients → loopback HTTP/WS → 同一 runtime | 长期 API 服务；每 15 秒查询经它提交的未结束作业，启动等待的作业，开关机器，收回结局与输出并删除自己的文件；不扫描其他作业 |
 | HPC login node | clients → RPC → runtime → LocalTransport → native scheduler | 本机用户/原生 scheduler 身份；DB选实际本地磁盘 |
 | 独立管理节点 | clients → HTTPS/WSS → runtime → OpenSSH → native scheduler | SSH配置、凭据与alias属于runtime host |
 
@@ -77,10 +77,11 @@ Runtime停止不关闭用户的SSH master，也不终止已被原生 scheduler �
 | 兼容 | 1.0 之前无独立协议版本号，不提供向后兼容；opaque native IDs为string，时间RFC3339，memory_bytes十进制string |
 | Mutations | 必须request id/结果或outcome unknown；JSON-RPC batch不等于事务，get_many/cancel_many逐项result/error |
 | 核心方法 | clusters list/get/register/update/close/remove；jobs validate/submit/get/get_many/list/history/queue_wait/cancel/cancel_many/requeue/observe；events subscribe；logs read；config/presets/projects读写；schema/discover |
-| 文件能力 | `files.transfer` 是唯一的文件复制接口，执行调用方参数指定的 rsync。不同 SSH 目标需显式中转。`logs.read` 按范围读取作业 stdout/stderr 以及 GPU watchdog 的 `gpu`/`watchdog` 文件。`jobs.submit` 和 `jobs.preview` 接受目标端绝对路径 `project_root`，可选 `project_scope` 延续 Path 的访问边界。默认运行目录为 `<project_root>/.molq/jobs/<run_id>`，数组元素各有索引子目录。作业确认结束后，结局和每个不超过 768 KiB 的输出文件存入 registry，molq 在该目录写的文件按名删除，用户的文件不动；记录 30 天后删除。Slurm/LSF 脚本走 stdin，PBS/Shell 仅临时暂存。 |
+| 文件能力 | `files.transfer` 是唯一的文件复制接口，执行调用方参数指定的 rsync。不同 SSH 目标需显式中转。`logs.read` 按范围读取作业 stdout/stderr 以及 GPU watchdog 的 `gpu`/`watchdog` 文件。`jobs.submit` 和 `jobs.preview` 接受目标端绝对路径 `project_root`，可选 `project_scope` 延续 Path 的访问边界。默认运行目录为 `<project_root>/.molq/jobs/<run_id>`，数组元素各有索引子目录。作业确认结束后，结局和每个不超过 768 KiB 的输出文件存入 registry，molq 在该目录写的文件按名删除，用户的文件不动；记录 3 天后删除。Slurm/LSF 脚本走 stdin，PBS/Shell 仅临时暂存。 |
 
 使用偏好按固定顺序叠加为一次提交的默认值：Cluster defaults < project binding（解析后 project_root 最近的已绑定祖先）< 请求显式列出的 presets（按顺序）< 请求本身字段。resources/scheduling 按字段合并，env 按变量合并，cwd 取最后值。validate/preview 返回规范化 Spec 与 `applied`（project 与 presets）。Preset 可带 `note` 与 `cluster`（存稳定 ID）；未知 preset 或属于其他 Cluster 的 preset 返回 INVALID_INPUT。`jobs.validate` 没有 project_root，只应用 presets。Runtime 不根据排队、负载或历史自动选择或改写 partition/account/preset。
-Settings `gpu_budget`/`cpu_budget` 是本机所有 Cluster 未结束作业合计的 GPU/CPU 上限；不设则不限。额度在 Runtime 对 Scheduler 接口的统一包装里执行，不区分 Scheduler 名称。每次提交先写入 registry 的 `jobs`；放不下的提交在其中等待，按提交顺序在额度空出时交给 Scheduler；超过额度本身的请求返回 INVALID_INPUT。排队作业的 `native_id` 为 `molq-<run_id>`，交给 Scheduler 后 JobRef 不变。Runtime 每 15 秒查询未结束的作业；未结束时原生状态是唯一事实来源，表中不存作业状态历史。
+Settings `gpu_budget`/`cpu_budget` 是本机所有 Cluster 未结束作业合计的 GPU/CPU 上限；不设则不限。额度在 Runtime 对 Scheduler 接口的统一包装里执行，不区分 Scheduler 名称。每次提交先写入 registry 的 `jobs`；放不下的提交在其中等待，额度空出时按 `scheduling.priority` 从高到低、同级按提交顺序交给 Scheduler；超过额度本身的请求返回 INVALID_INPUT。排队作业的 `native_id` 为 `molq-<run_id>`，交给 Scheduler 后 JobRef 不变。Runtime 每 15 秒查询未结束的作业；未结束时原生状态是唯一事实来源，表中不存作业状态历史。已判为结束的作业若又被调度器报告为运行中，则重新跟踪，不删除其文件；等待中的作业所依赖的记录不删除。
+`scheduling.priority` 只有一个含义：越大越先，不写为 0。它决定 molq 队列的顺序、Shell `capacity` 内的顺序，大于 0 时原样作为原生 priority 交给批调度器（0 不传递）；可用范围由站点限制，站点拒绝即提交失败，不改写。
 `jobs.queue_wait` 按需从原生 accounting 与 live queue 派生当前目标用户作业的等待证据，按原生 partition/account/qos 分组：已开始数与 median/p90/max 等待秒数、当前 pending 数与最长等待、调度器最早开始预测。结果不缓存、不持久化，是调用方决策的证据。JobSnapshot 带原生 partition/account/qos；排队作业的调度器开始预测放在 `estimated_start_at`，`started_at` 保持 null。
 `jobs.validate` 只验证 schema 内部一致性及所选 Scheduler 能否准确表示，可返回规范化 Spec 和诊断；`jobs.preview` 如提供，必须使用同一 Scheduler renderer。校验不探测资源、队列、权限或 MPI/MPS 环境，也不保证原生调度器会接受。提交时重新校验并捕获配置 revision。
 
@@ -106,7 +107,7 @@ cluster.close()
 TypeScript 使用 await submit(name, type/options) 构造可调用 Cluster，destination(function* builder) 装饰生成器；每个 yield JobSpec 经同一 RPC 得到 Job，保留参数/返回类型和 this。Node 默认 stdio，浏览器显式 endpoint/token；没有独立 HTTP façade 工厂。
 
 简单argv façade只做类型投影，发送单ExecutionUnit，不能在SDK合并defaults、猜环境或生成script。Job/Collection持有registry限定的refs，runtime返回terminal/completion语义，client不再硬编码一份状态解释规则。
-CLI默认JSON/stream NDJSON，稳定envelope/exit/error kind、无TTY/无交互、discover/schema；本次不保留 table/TUI。输入错误/缺runtime也有同样error schema，Agent不解析Rich或native stderr。
+CLI 输出 JSON，流为 NDJSON，稳定 envelope/exit/error kind，无交互，有 discover/schema。只有 `cluster list` 与 `job list` 在终端上打印表格，`--json` 或管道仍得到 JSON；没有 TUI。命令没有的选项、缺少的值和无法解析的数值一律 INVALID_INPUT，不忽略。站点程序在表格里只显示为 program。输入错误/缺runtime也有同样error schema，Agent不解析Rich或native stderr。
 Go CLI、Python 同步/异步 SDK、TypeScript SDK 的核心能力等价，均通过公共 RPC；CLI 不高于 SDK。client关闭只结束自身前台观察/连接，不cancelJob。
 
 ### 4. Cluster：计算目标，不设capability层（原则 23–27）
@@ -206,7 +207,7 @@ Scheduler 负责 queue/accounting 查询、原生状态到 canonical 状态的�
 query明确found/absent/unavailable；accounting滞后/权限失败/partial分页不能推断终态。cancel返回accepted/already_terminal/rejected/unknown，accepted不表示cancelled；network失败不存LOST/FAILED。
 JobSnapshot包含source/observed_at/freshness及runtime计算的terminal；集合completion由runtime计算，只在refs都被确证终态时all_confirmed_terminal=true。SDK/Observer不保存一套terminal-state映射。
 
-新增有限单次采样公共方法 `jobs.observe`，输入Cluster与明确scope/refs、前次cursor；不在runtime自主开启periodicloop。
+新增有限单次采样公共方法 `jobs.observe`，输入Cluster与明确scope/refs、前次cursor。events 只由这种采样产生；Runtime 自己每 15 秒的查询只为队列、机器和收尾服务，不产生 events，也不扫描不是它提交的作业。
 它复用query/cache/统一diff，必要时对上次已知但本次queue消失的refs做accounting，返回snapshots、coverage、runtime生成changes、completion与下次cursor。普通 query 和 observe 复用同一 snapshot/completion 实现；events 由有 cursor 的 observe 统一生成，不另写“Observer diff”。
 第一轮或baseline/cursor丢失返回snapshot+resync，不把已有terminal当新完成；partial/unavailable不产生终态变化。baseline/eventring只在runtime有界内存，建议每Cluster/scoped observation设置entry/byte/time limits；状态比较按授权scope+identity+coverage隔离。
 Observer定时调用observe并依据events发送通知，自己不比较previous/current state、不缓存第二份baseline、不查SQL/SSH、不上传JobState。cadence/通知路由来自 Observer 自己的 client 配置，不读写 Cluster 上的监视策略；Job 变化含义只属于 Runtime。
@@ -218,7 +219,7 @@ Observer关闭不影响普通操作；runtime缓存失效可以live重新采样�
 
 ### 8. Cache与persistence（原则 18–22）
 
-live 通过 Scheduler 向原生 scheduler/accounting 查询；bounded按max_age/coverage匹配读cache，否则query；cached只读已知数据，miss明确CACHE_MISS。terminalcache不免除live requery，失败可返回旧snapshot但标stale/unavailable，不能成为第二真相。
+live 通过 Scheduler 向原生 scheduler/accounting 查询；bounded按max_age/coverage匹配读cache，否则query；cached只读已知数据，miss明确CACHE_MISS。terminalcache不免除live requery；查询失败列入coverage.errors，不返回旧snapshot冒充新观察，缓存不能成为第二真相。
 cache key包括授权scope/Cluster/identity/window/filter，runtimeinstance重启清空；权限/definition变化使相关cache/cursor无效。eventtimestamp是观察时间，不是原生任务发生时间。
 
 | 数据 | 范围/恢复 |
@@ -226,17 +227,19 @@ cache key包括授权scope/Cluster/identity/window/filter，runtimeinstance重�
 | Cluster 目的地定义/defaults/必要渲染配置与 target paths | 必须 durable，由 Runtime registry 持有；不含观察/通知策略 |
 | Runtime settings/resource presets/project bindings | 可 durable，固定 schema/namespace；client cadence/通知配置不属于 Cluster registry |
 | allocation使用统计 | 默认不纳入核心；有明确需求再opt-in独立范围，不含JobRef列表/状态 |
-| HPC JobState、accounting镜像、transition/retry lineage | 不默认durable |
+| 未结束作业的状态、accounting 镜像、transition/retry lineage | 不 durable |
+| 经 molq 提交的作业：额度占用、防重依据、结局与输出 | durable，结束 3 天后删除 |
 | queue/snapshots/health/freshness/baseline/events/cursors | 有界runtime内存，可丢弃，向原生调度器重查/resync |
 | Observer/SDK/前台 wait cadence、通知路由与 buffer | 策略属各 client 配置，buffer 有界；不写入 Cluster persistence，不是 Job 真相 |
-| target scripts/logs/artifacts | 文件保留，静态manifest必要描述，无完整JobState/timeline镜像 |
+| target 上 molq 写的脚本、日志、回执 | 运行中保留；结局与输出存入 registry 后按名删除；超过 768 KiB 的输出文件留到记录删除时 |
+| target 上作业自己写的文件 | 属于用户，molq 不删除 |
 | Shell launch/process identity/exitreceipt | ShellScheduler 使用的 target 原始执行证据，不复制为通用JobStore |
 
-SQLite 保存 schema_meta、clusters（含由 molq 打开的机器的状态与地址）、submission_operations 和 job_queue（额度队列；已结束的条目 30 天后删除）。settings/presets/projects 在 ~/.molcrafts/molq/config.json 或显式 YAML 里。没有 jobs、status_transitions、event、retry 表，也不因旧 jobs.db 保留镜像。
+SQLite 保存五张表：settings（设置、presets、project bindings）、clusters、machines（由 molq 打开的机器的状态与地址）、jobs（提交、队列与结局）、job_output（压缩的输出）；作业的行在结束 3 天后删除。没有 status_transitions、event、retry 表，也不读取 0.8 的 jobs.db。
 Clients/Observer 不打开 Runtime DB。一个 registry 正常只由一个 active Runtime 服务；SQLite 短事务（如 BEGIN IMMEDIATE）、entity expected_revision 与有限 STATE_BUSY 返回保护 registry 写入，并防护意外、短暂的重叠访问，不构成多 Runtime 共享 registry 的服务保证。重叠实例的 cache/events/cursors 各自独立，不承诺 global revision 同步、跨 Runtime cache invalidation 或 event synchronization，也不建设分布式协调。需要共享这些状态的 clients 连接同一 endpoint；不同机器不共享 NFS 数据库。不在 DB 事务中执行 SSH/原生调度操作。
-JSON/YAML 是 settings/presets/projects 的持久事实来源，经 serve 进程的 RPC 管理。从 schema 2 升级时一次性导入散落的提交凭证。WAL 需要本地磁盘。[SQLite WAL限制](https://sqlite.org/wal.html)
+settings/presets/projects 的持久事实来源是 registry，经 serve 进程的 RPC 管理；配置文件含有它们时拒绝。WAL 需要本地磁盘。[SQLite WAL限制](https://sqlite.org/wal.html)
 ShellScheduler 没有外部 accounting，必须有target原子launch/exitreceipt与process-startidentity，PID不可当稳定JobID；缺证据返回无法确认。receipt保留窗口可发现，active证据不能清理；不新建每Jobmonitor或target常驻agent。
-Shell Cluster 可声明 `capacity`（cpus、memory_bytes）。声明后作业脚本自身在 target 上按提交顺序取号、等待并绑定 CPU；排队证据是 target `/tmp/molq-<uid>` 的 ticket 与 run directory 的 allocation receipt，Runtime 不排队、不轮询补位，停止 Runtime 不影响排队。无 `capacity` 时 resources/scheduling 仍被拒绝。
+Shell Cluster 可声明 `capacity`（cpus、memory_bytes）。声明后作业脚本自身在 target 上取号、按 priority 再按取号顺序等待并绑定 CPU；排队证据是 target `/tmp/molq-<uid>` 的 ticket 与 run directory 的 allocation receipt，Runtime 不排队、不轮询补位，停止 Runtime 不影响排队。无 `capacity` 时 resources/scheduling 仍被拒绝。
 
 ### 9. Scheduler / Transport合同与资源映射（原则 28–32、45–47）
 
@@ -266,7 +269,7 @@ OpenSSH解析runtimehost上的alias，默认系统ssh/rsync与BatchMode/noTTY；
 ### 10. 网络、平台与语言（原则 8–11、48–50）
 
 没有 Web UI。HTTP 与 WebSocket 使用同一套 RPC。远端 HTTPS/WSS 由现有反向代理和 TLS 提供。serve 进程不提供静态页面。
-网络listener与Observer分别管理，runtime长驻只接收请求、维护cache等基础设施；周期原生 scheduler 观察由 Observer/显式 foreground caller 触发。clients 缺 Observer 仍可 observe/live 刷新，缺 API 则明确不可用。
+网络listener与Observer分别管理，长驻的 runtime 接收请求、维护 cache，并每 15 秒处理自己提交的作业和自己打开的机器；用于通知的周期观察由 Observer/显式 foreground caller 触发。clients 缺 Observer 仍可 observe/live 刷新，缺 API 则明确不可用。
 Linux/macOS/Windows控制面同contract；Windows当前BashShell/rsync不假装存在，平台/工具不足结构化失败。targetpath按target平台，不按clientPath猜。
 serve 进程用 Go 实现。SDK 仍是 Python 和 TypeScript。不把业务逻辑放回 Python，也不做第二套实现。
 部署auth以单owner/OS-HPC身份为最小模式；共享多用户 credential delegation/HA 不因提供网络 RPC 就进入当前范围。安全身份/文件权限检查在runtime，不信任client自称principal。
@@ -275,7 +278,7 @@ serve 进程用 Go 实现。SDK 仍是 Python 和 TypeScript。不把业务逻�
 ### 11. Mutation与有限operation结果
 
 runtime在authorize→schema/Scheduler/revision 校验→render/stage→native submit 后返回 accepted JobRef；原生调度器拒绝不先存 FAILED 记录。
-submit/cancel 发出后 RPC 断连或超时返回 `OUTCOME_UNKNOWN`。带 `request_key` 的提交在 registry 旁独占持久化请求摘要、目标、目录和提交时间，确认后保存回执。重放只返回回执或用原生证据对账，证据不足时继续返回未知。cancel 的 key 仍为单实例有界内存去重。Slurm `Scheduling.array` 支持 1–64 个显式索引和可选并发上限，返回 `array_id`、`refs`、`snapshots`；元素使用原生 `父ID_索引`。并行 Slurm Step 首版限单节点 CPU，按显式 task/CPU/内存预算隔离。
+submit/cancel 发出后 RPC 断连或超时返回 `OUTCOME_UNKNOWN`。每次提交在原生命令前写入 `jobs`，含请求摘要、目标、目录和提交时间。重放 `request_key` 只返回已确认的回答或用原生证据对账，证据不足时继续返回未知。结果未知的提交由 Runtime 一直查找并占用额度；只有调度器在 15 分钟后仍明确回答没有这个作业，才判为失败，够不着目标不算回答。15 分钟后取消它即放弃查找、让出额度，此时调度器仍可能运行它，记录中写明。cancel 的 key 仍为单实例有界内存去重。Slurm `Scheduling.array` 支持 1–64 个显式索引和可选并发上限，返回 `array_id`、`refs`、`snapshots`；元素使用原生 `父ID_索引`。并行 Slurm Step 首版限单节点 CPU，按显式 task/CPU/内存预算隔离。
 files/transfer有限operation通过runtime执行，client上传内容而不是runtime去读clientlocalpath；临时runtime需保持到operation结束，不能宣称退出后可继续查询所有transfer状态。
 
 ## Modified Types / Module Changes
@@ -295,9 +298,9 @@ files/transfer有限operation通过runtime执行，client上传内容而不是ru
 
 ## Error Handling
 
-稳定kind：INVALID_INPUT、CLUSTER_NOT_FOUND、SCHEDULER_UNSUPPORTED、RESOURCE_REQUEST_INVALID、EXECUTION_TOPOLOGY_UNSUPPORTED、EXECUTION_RESOURCE_CONFLICT、RUNTIME_UNAVAILABLE、AUTH_REQUIRED/PERMISSION_DENIED、REGISTRY_MISMATCH/CONFLICT、STATE_BUSY、STATE_SCHEMA_INCOMPATIBLE、RPC_CHANNEL_UNSUPPORTED、TRANSPORT_UNAVAILABLE、SCHEDULER_UNAVAILABLE、SCHEDULER_TIMEOUT、SCHEDULER_CONTRACT_MISMATCH、SUBMISSION_REJECTED/OUTCOME_UNKNOWN、CANCEL_OUTCOME_UNKNOWN、JOB_IDENTITY_MISMATCH/UNVERIFIABLE、CACHE_MISS、RESYNC_REQUIRED、WAIT_TIMEOUT、PARTIAL_FAILURE、OPERATION_RESULT_UNAVAILABLE。
-ErrorData含context/outcome not_applied/applied/unknown/operation_id；native stderr只是诊断。不兼容在外部operation前失败，原生调度器真实拒绝不自动改请求或机制。SCHEDULER_UNSUPPORTED 指选定实现不能准确表示请求；SCHEDULER_UNAVAILABLE 指原生调度器命令/接口不可用；错误不依赖内部类名。notify失败不污染mutation结果。
-CLI建议沿用分类：0成功、1内部、2输入、3资源缺失、4不可达/要求fresh失败、5 Scheduler 不能准确表达/实现不支持、6deadline、7权限/明确拒绝、8batchpartial、9wait集合含失败、10uncertain/revision冲突/STATE_BUSY、130用户中断；runtime返回collectioncompletion，CLI不再复制Job终态规则。
+稳定 kind 及 CLI 退出码：1 内部：INTERNAL_ERROR；2 输入：INVALID_INPUT、METHOD_NOT_FOUND；3 资源缺失：CLUSTER_NOT_FOUND、CACHE_MISS、FILE_UNAVAILABLE；4 不可达：RUNTIME_UNAVAILABLE、SCHEDULER_UNAVAILABLE、TRANSPORT_UNAVAILABLE、CONNECTION_TIMEOUT、IMAGE_BACKEND_UNAVAILABLE；5 不能准确表达或不支持：SCHEDULER_UNSUPPORTED、TRANSFER_UNSUPPORTED、RESOURCE_REQUEST_INVALID、EXECUTION_RESOURCE_CONFLICT、RPC_CHANNEL_UNSUPPORTED、STATE_SCHEMA_INCOMPATIBLE、IMAGE_REFERENCE_INVALID、IMAGE_RESOLVE_UNSUPPORTED；6 超过期限：WAIT_TIMEOUT、IMAGE_BUILD_TIMEOUT；7 认证、权限或明确拒绝：AUTH_REQUIRED、PERMISSION_DENIED、SUBMISSION_REJECTED、CANCEL_REJECTED、REQUEUE_REJECTED、IMAGE_BUILD_REJECTED；8 部分失败：PARTIAL_FAILURE；9 作业或镜像构建确认失败：IMAGE_BUILD_FAILED；10 冲突、结果不确定或身份不符：CONFLICT、STATE_BUSY、OUTCOME_UNKNOWN、REGISTRY_MISMATCH、JOB_IDENTITY_MISMATCH、JOB_IDENTITY_UNVERIFIABLE、IMAGE_BASE_CHANGED、IMAGE_DIGEST_UNVERIFIED、IMAGE_TARGET_CHANGED。
+ErrorData含context/outcome not_applied/applied/unknown/operation_id；native stderr只是诊断。不兼容在外部operation前失败，原生调度器真实拒绝不自动改请求或机制。每个 kind 的退出码只写在 contract 的 `errors`；站点程序可以用自己的 kind，退出码为 1。SCHEDULER_UNSUPPORTED 指选定实现不能准确表示请求；SCHEDULER_UNAVAILABLE 指原生调度器命令/接口不可用；错误不依赖内部类名。notify失败不污染mutation结果。
+CLI 另有 0 成功、8 用于结果的 coverage.errors 非空、9 用于 completion 确认失败；130 为用户中断。runtime 返回 collection completion，CLI 不复制 Job 终态规则。
 
 ## Testing Strategy
 
@@ -356,7 +359,7 @@ serve 进程用 Go，业务并发采用有界子进程。stdio 是协议通道�
 
 ## Query/configuration refinement
 
-registry 是唯一的 SQLite，五张表：settings、clusters、machines、jobs、job_output。每次提交在原生命令前写入 `jobs` 并持久提交，`request_key` 唯一；重放只读取已确认的回答或原生证据，记录在作业结束 30 天后删除，之后该 key 可再用。请求摘要包含项目路径。上一版 registry 在首次打开时升级：保留 Cluster 和未结束的作业，删除旧回执；升级前停止所有使用该数据库的旧 serve 和 stdio 进程。
+registry 是唯一的 SQLite，五张表：settings、clusters、machines、jobs、job_output。每次提交在原生命令前写入 `jobs` 并持久提交，`request_key` 唯一；重放只读取已确认的回答或原生证据，记录在作业结束 3 天后删除，之后该 key 可再用。请求摘要包含项目路径。上一版 registry 在首次打开时升级：保留 Cluster 和未结束的作业，删除旧回执；升级前停止所有使用该数据库的旧 serve 和 stdio 进程。
 配置文件默认是 ~/.molcrafts/molq/config.json，用 --config 选择 JSON 或 YAML，只含 `serve` 与 `client`。
 
 Scheduling.comment 映射 Slurm 原生 comment 或 LSF 原生 description；PBS/Shell 不支持
@@ -365,8 +368,13 @@ Scheduling.comment 映射 Slurm 原生 comment 或 LSF 原生 description；PBS/
 
 jobs.list 支持 canonical states、exact name 和可选项目过滤。Shell 的列表和 Cluster 级观察必须给出项目根。jobs.history 接受互斥的 cluster+refs
 或 cluster+since/until/states/name/limit；范围默认 24h、按 ended_at [since,until)
-筛选当前目标账户终态，limit 默认100、上限1024。Slurm 实现原生 accounting 范围发现，
-其他 Scheduler 明确拒绝范围而保留 refs 查询。结果包含 query/source/freshness/coverage，
+筛选当前目标账户终态，limit 默认100、上限1024。Slurm 实现原生 accounting 范围发现
+（query.source 为 accounting）；有 lifecycle 或 scheduler 程序的 Cluster 由 registry 回答
+（query.source 为 registry），只含 molq 提交且仍保留的作业，since 早于 3 天保留期时在
+coverage.errors 中说明；其他 Scheduler 明确拒绝范围而保留 refs 查询。
+jobs.list 接受 limit、after（不透明字符串），返回 next_after；页可短于 limit。jobs.observe 的 changes_only 省略 snapshots（返回空数组）。
+observe 逐个作业比较：未回答的作业保留上次状态，不影响其他作业的 changes；连续 1 小时查无记录则移出 baseline。cursor 确认已收到的 changes，丢失的回答可用原 cursor 再取；changes 过长时分批返回，client 以新 cursor 继续直到为空。
+jobs.list 与 jobs.observe 返回有回答的部分，未回答的机器列入 coverage.errors。结果包含 query/source/freshness/coverage，
 超限明确 partial；原生 ID 复用保留不同 incarnation，无 accounting 历史保留保证。
 所有 snapshots/diff/events/cursors 仍为可丢弃内存，不持久化。
 
@@ -389,17 +397,17 @@ Transport（文件与命令）、Scheduler（作业）、Lifecycle（开机与�
 
 `lifecycle.command` 是使用者提供的程序，molq 以 `open|status|close` 作参数运行它，stdin 为 `{id, capacity?, image?, config}`，stdout 为一个 `LifecycleReply`；每次调用限时 90 秒，可以重复。程序只回答“怎么开、怎么关、现在怎样”（`opening`、`open` 加 `Connection`、`closed`）；**何时**开关、作业、额度、传输都由 molq 决定，Runtime 不含任何平台代码。无法得到回答不等于已关闭。程序报告 `open` 后，molq 先登录并检查作业需要的程序：缺少程序，或十分钟内连不上，等待的作业失败并说明原因。
 
-机器状态只存在表 `machines`：`closed → opening → open → closing`。排队、开机、关机在同一个事务里决定。打开的机器以整个 `capacity` 计入额度，它的作业不再另计；空闲 `idle_seconds`（默认 1800）后关闭，别的 Cluster 等它的额度时立即关闭。作业在机器打开前为 `queued`，`native_id` 始终为 `molq-<run_id>`；机器自行消失时，运行中的作业以 `node_failure` 结束，等待的作业打开新机器。最终状态留在队列条目里，机器关闭后仍可查询。`clusters.close` 立即关闭空闲机器；没有对应的 open。机器未关闭时不能修改或删除该 Cluster。开关机只由常驻的 `molq serve` 进行。
+机器状态只存在表 `machines`：`closed → opening → open → closing`。排队、开机、关机在同一个事务里决定。打开的机器以整个 `capacity` 计入额度，它的作业不再另计；空闲 `idle_seconds`（默认 1800）后关闭，别的 Cluster 等它的额度时立即关闭。作业在机器打开前为 `queued`，`native_id` 始终为 `molq-<run_id>`；机器自行消失时，运行中的作业以 `node_failure` 结束，等待的作业打开新机器。最终状态留在队列条目里，机器关闭后仍可查询。`clusters.close` 立即关闭空闲机器，有未结束的作业时拒绝；`force: true` 无论有无作业、机器是否回答都关闭，其上运行的作业以 `node_failure` 结束，等待的作业保留并打开新机器。没有对应的 open。机器未关闭时不能修改或删除该 Cluster。开关机只由常驻的 `molq serve` 进行。
 
-`execution.container {image, mounts}` 让一个作业自带镜像，只有带 `lifecycle` 的 Cluster 接受。它得到一台只属于自己的机器，`id` 就是作业的 `molq-<run_id>`，大小为作业要的资源（未写则为整个 `capacity`）。`image` 原样交给 lifecycle 程序；`mounts` 由 molq 在机器打开时从 serve 主机复制过去，可重复执行。作业结束后，运行目录复制回 serve 主机的同一路径，复制完成前作业仍为 `running`，然后立即关机。镜像打不开只影响这一个作业。
+`execution.container {image, mounts}` 让一个作业自带镜像，只有带 `lifecycle` 的 Cluster 接受。它得到一台只属于自己的机器，`id` 就是作业的 `molq-<run_id>`，大小为作业要的资源（未写则为整个 `capacity`）。`image` 原样交给 lifecycle 程序；`mounts` 由 molq 在机器打开时从 serve 主机复制过去，可重复执行。作业结束后，运行目录复制回 serve 主机的同一路径，复制完成前作业仍为 `running`，然后立即关机。镜像打不开只影响这一个作业。机器不再回答时，取消作业即结束它并关闭机器，结果丢失。
 
 ## 站点自己的程序
 
 `transport`、`scheduler`、`lifecycle`、`image` 都可以是 `{command, config}`。molq 不经 shell 启动 `command`，原样传递 `config`。
 
 - transport：`<command> <settings JSON> target <words...>`，语义与 `ssh` 相同，255 表示未连上；rsync 用它作 `--rsh`。
-- scheduler：`<command> validate|submit|recover|query|cancel`，按行交换 JSON（`SchedulerMessage`）；程序可在途中请求在目标上执行命令，由该 Cluster 的 Transport 执行。脚本由 molq 写好。提交途中断掉，或命令结果不明，一律为 `OUTCOME_UNKNOWN`，之后只用 `recover` 查找，不重复提交。它的作业只以 molq 的 ID 出现，因此列表只含 molq 提交的作业；不支持 array 与 requeue。
-- lifecycle：见上。
+- scheduler：`<command> validate|submit|recover|query|cancel`，按行交换 JSON（`SchedulerMessage`）；程序可在途中请求在目标上执行命令，由该 Cluster 的 Transport 执行。脚本由 molq 写好。提交途中断掉，或命令结果不明，一律为 `OUTCOME_UNKNOWN`，之后只用 `recover` 查找，不重复提交。`recover` 只在批系统明确没有该作业时返回空，否则报错。`failure_reason` 与 JobSnapshot 用同一个枚举 `FailureReason`。它的作业只以 molq 的 ID 出现，因此列表只含 molq 提交的作业；不支持 array 与 requeue。
+- lifecycle：见上。stdout 只能有一个回答，多余或残缺的输出视为没有回答，稍后重试；程序报告的错误保留其 outcome。
 - image：`<command> plan|build|resolve`，由 `molq image` 在使用者的电脑上运行，不经过 serve，不限时；回答为 `ImageReply`，镜像必须带 digest。
 
 替换 `command` 不改变目的地；transport 或 scheduler 的 `config` 改变则需要新的 Cluster。

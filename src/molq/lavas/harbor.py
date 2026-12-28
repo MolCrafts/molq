@@ -32,11 +32,10 @@ from urllib.parse import quote, urlencode, urlsplit
 
 from molq.lavas.config import LavasConfig
 from molq.lavas.http import (
-    MAX_RESPONSE,
     HTTPFailure,
-    NotSent,
     PinnedConnection,
     Uncertain,
+    exchange,
     tls_context,
 )
 
@@ -172,18 +171,12 @@ class Harbor:
             connection = http.client.HTTPConnection(
                 self.host, self.port, timeout=self.config.timeout_seconds
             )
-        try:
-            connection.request("GET", path, headers={"Accept": "application/json"})
-            response = connection.getresponse()
-            data = response.read(MAX_RESPONSE + 1)
-        except (OSError, http.client.HTTPException) as error:
-            raise NotSent(f"{type(error).__name__}: {error}") from None
-        finally:
-            connection.close()
-        if response.status == 404:
+        headers = {"Accept": "application/json"}
+        status, data = exchange(connection, "GET", path, None, headers)
+        if status == 404:
             return None
-        if response.status != 200:
-            raise HTTPFailure(response.status, data[:512].decode("utf-8", "replace"))
+        if status != 200:
+            raise HTTPFailure(status, data[:512].decode("utf-8", "replace"))
         try:
             decoded = json.loads(data)
         except ValueError:

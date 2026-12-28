@@ -207,7 +207,7 @@ func deepCopy(value any) any {
 		return value
 	}
 	var out any
-	if json.Unmarshal(encoded, &out) != nil {
+	if protocol.Unmarshal(encoded, &out) != nil {
 		return value
 	}
 	return out

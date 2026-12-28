@@ -5,8 +5,29 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/MolCrafts/molq/protocol"
 )
+
+func TestDoctorNamesABrokenConfiguration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"client": {"regsitry": "x"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := newProbe([]string{"--config", path}, "doctor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.close()
+	check := map[string]any{}
+	attachError(check, probe.configErr)
+	text, _ := json.Marshal(check)
+	if !probe.configChecked || probe.registryPath != "" || !strings.Contains(string(text), "regsitry") {
+		t.Fatalf("%+v: %s", probe, text)
+	}
+}
 
 func TestPingHealthAndDoctor(t *testing.T) {
 	root := t.TempDir()
@@ -90,16 +111,16 @@ func TestHelpMentionsDoctor(t *testing.T) {
 }
 
 func TestHelpAndGlobalsDoNotConsumeJobArguments(t *testing.T) {
-	args := []string{"--registry", "registry.db", "submit", "local", "--", "echo", "--help", "--registry", "payload"}
+	args := []string{"--registry", "registry.db", "job", "submit", "local", "--", "echo", "--help", "--registry", "payload"}
 	peeled := peelGlobals(args)
 	if wantsHelp(peeled) {
 		t.Fatal("job argv was interpreted as CLI help")
 	}
-	flags, positional := splitArgs(peeled[1:])
+	flags, positional := parsed(t, "job", peeled[1:])
 	if first(flags["--registry"]) != "registry.db" || len(flags["--registry"]) != 1 {
 		t.Fatalf("global flags = %#v", flags)
 	}
-	if len(positional) != 6 || positional[4] != "--registry" || positional[5] != "payload" {
+	if len(positional) != 7 || positional[5] != "--registry" || positional[6] != "payload" {
 		t.Fatalf("job argv = %#v", positional)
 	}
 	if wantsHelp([]string{"cluster", "get", "help"}) {
@@ -128,7 +149,7 @@ func TestVersionIsJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal(output.Bytes(), &envelope); err != nil || envelope.Result.Version != "0.9.0" || bytes.Contains(output.Bytes(), []byte("protocol_major")) {
+	if err := json.Unmarshal(output.Bytes(), &envelope); err != nil || envelope.Result.Version != protocol.Current().Release() || bytes.Contains(output.Bytes(), []byte("protocol_major")) {
 		t.Fatalf("version = %s", output.String())
 	}
 }

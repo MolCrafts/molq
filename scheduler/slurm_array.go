@@ -64,16 +64,18 @@ func slurmIdentity(row map[string]any, source, identity string) (string, string,
 	return strconv.Itoa(*parent) + "_" + strconv.Itoa(*index), strconv.Itoa(*index), nil
 }
 
-func (s *Slurm) acceptedArray(ctx context.Context, parent string, indices []int) (Job, error) {
+func elementIDs(parent string, indices []int) []string {
 	ids := make([]string, len(indices))
 	for i, index := range indices {
 		ids[i] = parent + "_" + strconv.Itoa(index)
 	}
+	return ids
+}
+
+func (s *Slurm) acceptedArray(ctx context.Context, parent string, indices []int) (Job, error) {
+	ids := elementIDs(parent, indices)
 	for range 4 {
 		jobs, err := s.QueryMany(ctx, ids, "")
-		if err != nil {
-			break
-		}
 		members := make([]Job, 0, len(ids))
 		for _, id := range ids {
 			if job := jobs[id]; job.Incarnation != "" {
@@ -82,6 +84,9 @@ func (s *Slurm) acceptedArray(ctx context.Context, parent string, indices []int)
 		}
 		if len(members) == len(ids) {
 			return Job{NativeID: parent, Members: members}, nil
+		}
+		if err != nil {
+			break
 		}
 		select {
 		case <-ctx.Done():
@@ -119,58 +124,129 @@ func (s *Slurm) launchIsolated(unit map[string]any, payload string, memory int64
 		" --cpus-per-task=" + strconv.Itoa(cpus) + " --mem-per-cpu=" + strconv.FormatInt(memory, 10) + "M " + payload, nil
 }
 
-// Slurm 25.05 JSON can retain grouped pending tasks even with --array.
-func expandSlurmArrayRow(row map[string]any, source string) ([]map[string]any, error) {
-	group, key, field := row, "array_task_id", "array_task_string"
+// maxListedElements bounds the elements of one waiting array that are listed.
+const maxListedElements = 100_000
+
+// arrayGroup is the array elements that one native record stands for, like
+// "0,2-8:2" in a waiting array.
+type arrayGroup []struct{ first, last, step int }
+
+func parseArrayGroup(expression string) (arrayGroup, error) {
+	bad := protocol.Fail("SCHEDULER_UNAVAILABLE", "Invalid Slurm array index group", map[string]any{"group": expression[:min(len(expression), 512)]})
+	expression, _, _ = strings.Cut(expression, "%")
+	var group arrayGroup
+	for _, span := range strings.Split(strings.Trim(expression, "[]"), ",") {
+		rangeText, stepText, hasStep := strings.Cut(span, ":")
+		firstText, lastText, interval := strings.Cut(rangeText, "-")
+		if !hasStep {
+			stepText = "1"
+		}
+		if !interval {
+			lastText = firstText
+		}
+		first, err := strconv.ParseUint(firstText, 10, 31)
+		last, lastErr := strconv.ParseUint(lastText, 10, 31)
+		step, stepErr := strconv.ParseUint(stepText, 10, 31)
+		if err != nil || lastErr != nil || stepErr != nil || step == 0 || last < first {
+			return nil, bad
+		}
+		group = append(group, struct{ first, last, step int }{int(first), int(last), int(step)})
+	}
+	return group, nil
+}
+
+// all returns every element of the group.
+func (g arrayGroup) all() ([]int, error) {
+	var out []int
+	for _, span := range g {
+		if len(out)+(span.last-span.first)/span.step >= maxListedElements {
+			return nil, protocol.Fail("PARTIAL_FAILURE", "A Slurm array has too many waiting elements to list", nil)
+		}
+		for index := span.first; index <= span.last; index += span.step {
+			out = append(out, index)
+		}
+	}
+	return out, nil
+}
+
+// among returns the given elements that belong to the group.
+func (g arrayGroup) among(indices []int) []int {
+	var out []int
+	for _, index := range indices {
+		for _, span := range g {
+			if index >= span.first && index <= span.last && (index-span.first)%span.step == 0 {
+				out = append(out, index)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// elements picks the elements to report of an array that is one native record.
+type elements func(parent string, group arrayGroup) ([]int, error)
+
+func everyElement(_ string, group arrayGroup) ([]int, error) { return group.all() }
+
+// askedElements picks the elements that ids name.
+func askedElements(ids []string) elements {
+	return func(parent string, group arrayGroup) ([]int, error) {
+		var indices []int
+		for _, id := range ids {
+			if array, text, ok := strings.Cut(id, "_"); ok && array == parent {
+				if index, err := strconv.Atoi(text); err == nil {
+					indices = append(indices, index)
+				}
+			}
+		}
+		return group.among(indices), nil
+	}
+}
+
+// slurmJobs reads one native record. Slurm 25.05 JSON can retain grouped pending
+// tasks even with --array; such a record becomes one job per element.
+func slurmJobs(row map[string]any, source string, pick elements) ([]Job, error) {
+	group, parentKey, key, field := row, "array_job_id", "array_task_id", "array_task_string"
 	if source == "accounting" {
-		group, key, field = mapAny(row["array"]), "task_id", "task"
+		group, parentKey, key, field = mapAny(row["array"]), "job_id", "task_id", "task"
 	}
 	expression := stringField(group[field])
 	if expression == "" || slurmNumber(group[key]) != nil {
-		return []map[string]any{row}, nil
-	}
-	bad := protocol.Fail("SCHEDULER_UNAVAILABLE", "Invalid or oversized Slurm array index group", nil)
-	expression, _, _ = strings.Cut(expression, "%")
-	expression = strings.Trim(expression, "[]")
-	var rows []map[string]any
-	for _, span := range strings.Split(expression, ",") {
-		rangeText, stepText, hasStep := strings.Cut(span, ":")
-		step := uint64(1)
-		if hasStep {
-			value, err := strconv.ParseUint(stepText, 10, 31)
-			if err != nil || value == 0 {
-				return nil, bad
-			}
-			step = value
-		}
-		first, last, interval := strings.Cut(rangeText, "-")
-		start, err := strconv.ParseUint(first, 10, 31)
+		job, err := slurmJob(row, source)
 		if err != nil {
-			return nil, bad
+			return nil, err
 		}
-		end := start
-		if interval {
-			end, err = strconv.ParseUint(last, 10, 31)
-			if err != nil || end < start {
-				return nil, bad
-			}
-		}
-		for index := start; index <= end; index += step {
-			if len(rows) >= 1024 {
-				return nil, bad
-			}
-			member := maps.Clone(row)
-			if source == "accounting" {
-				array := maps.Clone(group)
-				array[key] = int(index)
-				member["array"] = array
-			} else {
-				member[key] = int(index)
-			}
-			rows = append(rows, member)
-		}
+		return []Job{job}, nil
 	}
-	return rows, nil
+	spans, err := parseArrayGroup(expression)
+	if err != nil {
+		return nil, err
+	}
+	parent := ""
+	if number := slurmNumber(group[parentKey]); number != nil {
+		parent = strconv.Itoa(*number)
+	}
+	indices, err := pick(parent, spans)
+	if err != nil {
+		return nil, err
+	}
+	jobs := make([]Job, 0, len(indices))
+	for _, index := range indices {
+		member := maps.Clone(row)
+		if source == "accounting" {
+			array := maps.Clone(group)
+			array[key] = index
+			member["array"] = array
+		} else {
+			member[key] = index
+		}
+		job, err := slurmJob(member, source)
+		if err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, job)
+	}
+	return jobs, nil
 }
 
 func slurmStepMemory(resources map[string]any) (int64, error) {

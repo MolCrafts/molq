@@ -59,13 +59,15 @@ type Contract struct {
 	release   string
 	methods   []string
 	mutations map[string]bool
+	exitCodes map[string]int
 	schemas   map[string]*jsonschema.Schema
 }
 
 var load = sync.OnceValue(func() *Contract {
 	var doc struct {
-		Release   string   `json:"release"`
-		Mutations []string `json:"mutations"`
+		Release   string         `json:"release"`
+		Mutations []string       `json:"mutations"`
+		Errors    map[string]int `json:"errors"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		panic(err)
@@ -102,6 +104,7 @@ var load = sync.OnceValue(func() *Contract {
 		release:   doc.Release,
 		methods:   names,
 		mutations: mutations,
+		exitCodes: doc.Errors,
 		schemas:   schemas,
 	}
 })
@@ -121,6 +124,29 @@ func (c *Contract) Methods() []string { return c.methods }
 // IsMutation reports whether a method may change state, so a lost response
 // leaves its outcome unknown.
 func (c *Contract) IsMutation(method string) bool { return c.mutations[method] }
+
+// ExitCode is how the CLI ends for an error of this kind. A kind that the
+// contract does not list comes from a program of the site and ends with 1.
+func (c *Contract) ExitCode(kind string) int {
+	if code, ok := c.exitCodes[kind]; ok {
+		return code
+	}
+	return 1
+}
+
+// ValidateResult checks what a method answered, as clients receive it. It is
+// for tests: a running service answers without this check.
+func (c *Contract) ValidateResult(method string, result any) error {
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	var document any
+	if err := json.Unmarshal(encoded, &document); err != nil {
+		return err
+	}
+	return c.ValidateDocument(document, "#/results/"+method)
+}
 
 // ValidateDocument checks one value against a schema pointer such as #/$defs/JobSpec.
 func (c *Contract) ValidateDocument(value any, pointer string) error {

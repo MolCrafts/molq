@@ -24,12 +24,14 @@ func TestObservationResponsesDoNotExposeStoredValues(t *testing.T) {
 	}
 	cached["state"] = "failed"
 	mapValue(cached["ref"])["native_id"] = "changed"
-	_, baseline, _ := o.Baseline(cursor)
-	if baseline[identity]["state"] != "running" {
+	tracked := o.Tracked(cursor, "cluster")
+	if tracked[identity]["native_id"] != "0" {
 		t.Fatal("input changed baseline")
 	}
-	baseline[identity]["state"] = "failed"
-	mapValue(baseline[identity]["ref"])["native_id"] = "changed"
+	tracked[identity]["native_id"] = "changed"
+	if o.Tracked(cursor, "cluster")[identity]["native_id"] != "0" {
+		t.Fatal("reader changed baseline")
+	}
 	unchanged := benchmarkSnapshots(1)[0]
 	same := o.Observe(Collection([]map[string]any{unchanged}, nil), "cluster", cursor)
 	if len(same["changes"].([]map[string]any)) != 0 {
@@ -70,14 +72,14 @@ func TestObservationByteBudgetsStayExact(t *testing.T) {
 		t.Fatalf("cache budget = %d, calculated %d", o.cacheBytes, cacheBytes)
 	}
 	result := Collection(values[:1], nil)
-	for range 70 {
+	for range maxBaselines + 6 {
 		o.Observe(result, "cluster", "")
 	}
 	baselineBytes := 0
 	for _, item := range o.baselines {
-		baselineBytes += len(mustJSON(item.items)) + len(item.scope)
+		baselineBytes += item.bytes()
 	}
-	if len(o.baselines) > 64 || baselineBytes != o.baselineBytes || baselineBytes > o.maxBytes {
+	if len(o.baselines) > maxBaselines || baselineBytes != o.baselineBytes || baselineBytes > o.maxBytes {
 		t.Fatalf("baseline budget = %d, calculated %d", o.baselineBytes, baselineBytes)
 	}
 	cursor := o.Observe(result, "cluster", "")["cursor"].(string)
@@ -93,7 +95,7 @@ func TestObservationByteBudgetsStayExact(t *testing.T) {
 	if len(o.events) > 512 || eventBytes != o.eventBytes || eventBytes > o.maxBytes/4 {
 		t.Fatalf("event budget = %d, calculated %d", o.eventBytes, eventBytes)
 	}
-	o.Clear()
+	o.Forget("cluster")
 	if o.cacheBytes != 0 || o.baselineBytes != 0 || o.eventBytes != 0 || len(o.eventSizes) != 0 {
 		t.Fatal("clear retained byte accounting")
 	}
@@ -113,8 +115,7 @@ func TestObservationConcurrentReadersOwnTheirCopies(t *testing.T) {
 		calls.Go(func() {
 			for range 128 {
 				o.Cached(ref, nil)["state"] = "reader"
-				_, baseline, _ := o.Baseline(cursor)
-				baseline[identity]["state"] = "reader"
+				o.Tracked(cursor, "cluster")[identity]["native_id"] = "reader"
 				for _, event := range o.Since(eventsCursor)["events"].([]map[string]any) {
 					event["state"] = "reader"
 				}

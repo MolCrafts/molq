@@ -44,6 +44,47 @@ def test_invalid_binary_configuration_cannot_fall_back(tmp_path, data):
 
 
 @pytest.mark.parametrize(
+    "name, text",
+    [
+        ("config.json", "client: {}"),
+        ("config.json", "{"),
+        ("config.yaml", "client:\n  executable: /opt/molq\n"),
+        ("config.yml", 'client: {"executable": /opt/molq}'),
+    ],
+)
+def test_a_configured_binary_is_never_ignored(tmp_path, name, text):
+    path = tmp_path / name
+    path.write_text(text)
+    with pytest.raises(MolqError) as caught:
+        executable(path)
+    assert caught.value.kind == "INVALID_INPUT"
+
+
+def test_yaml_without_a_binary_is_left_to_the_service(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("# executable: chosen by the package\nclient:\n  registry: r.db\n")
+    assert executable(path) == executable()
+
+
+def test_a_machine_is_closed_by_force_in_both_clients(monkeypatch):
+    calls = []
+    monkeypatch.setattr(Molq, "rpc", lambda _, method, **p: calls.append((method, p)))
+
+    async def rpc(_, method, **params):
+        calls.append((method, params))
+
+    monkeypatch.setattr(AsyncMolq, "rpc", rpc)
+    Molq().cluster("box").close_machine()
+    Molq().cluster("box").close_machine(force=True)
+    asyncio.run(AsyncMolq().cluster("box").close_machine(force=True))
+    assert calls == [
+        ("clusters.close", {"cluster": "box", "force": False}),
+        ("clusters.close", {"cluster": "box", "force": True}),
+        ("clusters.close", {"cluster": "box", "force": True}),
+    ]
+
+
+@pytest.mark.parametrize(
     "scheduler, fields",
     [("local", {"typo": None}), ("unknown", {}), ("local", {"transport": []})],
 )

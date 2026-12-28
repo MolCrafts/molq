@@ -12,6 +12,7 @@ import ssl
 import subprocess
 import threading
 import uuid
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, unquote, urlsplit
 
@@ -32,6 +33,8 @@ class FakeLavas:
         self.requests: list[dict] = []
         self.mode: str | None = None
         self.username = OWNER
+        self.valid = True
+        self.undeletable: set[str] = set()  # devboxes Lavas fails to delete
         # Harbor: repo (host/project/repository) -> {tag: digest}; digests
         # listed in ``untagged`` exist without tags; ``immutable`` tags are
         # flagged so by Harbor.
@@ -54,6 +57,10 @@ class FakeLavas:
         self.lag = False
         self.push_log: str | None = "normal"  # None: no push line; "twice"
         self.requeue = False  # a cancelled build is re-run once (seen live)
+        self.build_reads: list[str] = []  # failures of the next GetImageBuild calls
+        self.log_status: int | None = None  # what GetLogs answers instead of a log
+        self.log_extra: list[str] = []  # what the commands of a build print
+        self.replace: dict[str, object] = {}  # action -> its Result, as it stands
 
     # -- Harbor ------------------------------------------------------------
 
@@ -90,6 +97,12 @@ class FakeLavas:
             or None,
         }
 
+    @staticmethod
+    def page(items: list, number, size) -> list:
+        """One page of a list, as Lavas gives it: never more than 100 items."""
+        size = min(int(size), 100)
+        return items[(int(number) - 1) * size :][:size]
+
     # -- ImageBuild --------------------------------------------------------
 
     def image_build(self, action: str, body: dict):
@@ -120,11 +133,14 @@ class FakeLavas:
                 for i, b in self.builds.items()
                 if not body.get("Name") or b["Name"] == body["Name"]
             ]
-            return self.ok({"ImageBuilds": items, "TotalSize": len(items)})
+            shown = self.page(items, body["Page"], body["PageSize"])
+            return self.ok({"ImageBuilds": shown, "TotalSize": len(items)})
         if action == "GetImageBuild":
             build = self.builds.get(body["Id"])
             if build is None:
                 return 200, {"RetCode": 20003, "Msg": NOT_FOUND}
+            if self.build_reads:
+                return int(self.build_reads.pop(0)), {"Message": "injected"}
             build["reads"] += 1
             if build.pop("requeue", False):
                 build["State"] = "IMAGE_BUILD_STATE_PENDING"
@@ -151,6 +167,8 @@ class FakeLavas:
             if self.requeue and build["cancels"] == 1:
                 build["requeue"] = True  # Lavas re-runs it after the cancel
             return self.ok({"ImageBuild": self.public(body["Id"])})
+        if action == "GetLogs" and self.log_status:
+            return self.log_status, {"Message": "injected"}
         if action == "GetLogs":
             return self.ok({"Message": "ok", "Logs": self.logs(body["ResourceID"])})
         return None
@@ -170,6 +188,7 @@ class FakeLavas:
     def logs(self, build_id: str) -> list[str]:
         build = self.builds[build_id]
         lines = ["#1 [internal] load build definition from Dockerfile"]
+        lines += self.log_extra
         dockerfile = build["Dockerfile"]
         if dockerfile.endswith("RUN exit 1\n"):
             reference = dockerfile.split("\n", 1)[0].removeprefix("FROM ")
@@ -203,7 +222,7 @@ class FakeLavas:
     def handle(self, method: str, path: str, body):
         self.requests.append({"method": method, "path": path, "body": body})
         if path == "/api_keys/verify":
-            return 200, {"valid": True, "username": self.username}
+            return 200, {"valid": self.valid, "username": self.username}
         action = (body or {}).get("Action")
         mode = self.mode
         if mode != "drop" or action == "CreateLLMDevBox":
@@ -214,6 +233,8 @@ class FakeLavas:
             return 200, {"RetCode": 20001, "Msg": "INVALID_PARAMS", "ReqUuid": "r2"}
         if mode == "ret20003":
             return 200, {"RetCode": 20003, "Msg": "CALL_BACKEND_FAILED"}
+        if action in self.replace:
+            return self.ok(self.replace[action])
         if action in (
             "CreateImageBuild",
             "ListImageBuilds",
@@ -224,11 +245,12 @@ class FakeLavas:
             return self.image_build(action, body)
         if action == "CreateLLMDevBox":
             name = "llm-devbox-" + uuid.uuid4().hex[:8]
+            created = datetime.now(UTC) + timedelta(milliseconds=len(self.devboxes))
             self.devboxes[name] = {
                 **body["llm_devbox"],
                 "Id": name,
                 "Creator": self.username,
-                "CreateTime": f"2026-12-26T00:00:{len(self.devboxes):02}Z",
+                "CreateTime": created.isoformat().replace("+00:00", "Z"),
                 "State": "LLM_DEVBOX_STATE_PENDING",
                 "Uris": {"Ssh": "ssh://root@10.0.0.9:31661"},
                 "Secret": SECRET,
@@ -243,7 +265,8 @@ class FakeLavas:
                 for item in self.devboxes.values()
                 if item["Labels"].get(key) == value
             ]
-            return self.ok({"LLMDevBoxs": items, "Total": len(items)})
+            shown = self.page(items, body["page"], body["pageSize"])
+            return self.ok({"LLMDevBoxs": shown, "Total": len(items)})
         item = self.devboxes.get((body or {}).get("id") or "")
         if item is None:
             return 200, {"RetCode": 20003, "Msg": NOT_FOUND}
@@ -253,9 +276,19 @@ class FakeLavas:
             item["State"] = "LLM_DEVBOX_STATE_CANCELLED"
             return self.ok({})
         if action == "DeleteLLMDevBox":
-            del self.devboxes[item["Id"]]
+            if item["State"] == "LLM_DEVBOX_STATE_DELETED":
+                return 200, {"RetCode": 20003, "Msg": NOT_FOUND}
+            if item["Id"] in self.undeletable:
+                return 200, {"RetCode": 20003, "Msg": "CALL_BACKEND_FAILED"}
+            item["State"] = "LLM_DEVBOX_STATE_DELETED"  # It stays in the list.
             return self.ok({})
         return 200, {"RetCode": 20001, "Msg": "unknown action"}
+
+    def states(self) -> list[str]:
+        return [
+            item["State"].removeprefix("LLM_DEVBOX_STATE_")
+            for item in self.devboxes.values()
+        ]
 
     def actions(self) -> list[str]:
         """The dynamic actions asked for, in order."""

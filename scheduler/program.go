@@ -70,7 +70,9 @@ func (p *Program) call(ctx context.Context, verb string, mutation bool, request 
 			Error *protocol.Error `json:"error"`
 		}
 		if err := json.Unmarshal(message, &said); err != nil {
-			return nil, err
+			return nil, protocol.Fail("SCHEDULER_UNAVAILABLE", "The scheduler program gave no valid answer", map[string]any{
+				"command": p.argv[0], "call": verb, "detail": err.Error(),
+			})
 		}
 		switch {
 		case said.Run != nil:
@@ -127,7 +129,7 @@ func (p *Program) Render(spec map[string]any, directory string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	return "#!/usr/bin/env bash\ncd -- " + quote(directory) + " || exit 126\nexec > stdout 2> stderr\n" + body, nil
+	return "#!/usr/bin/env bash\n" + ownOutput(directory) + body, nil
 }
 
 func (p *Program) Submit(ctx context.Context, spec map[string]any, directory string) (Job, error) {
@@ -149,7 +151,10 @@ func (p *Program) RecoverSubmission(ctx context.Context, lookup SubmissionLookup
 	jobs, err := p.call(ctx, "recover", false, map[string]any{"directory": lookup.Directory, "native_id": lookup.NativeID,
 		"name": lookup.Name, "since": lookup.Since.UTC().Format(time.RFC3339)})
 	if err != nil {
-		return Job{}, submissionUnknown(lookup.NativeID)
+		return Job{}, err
+	}
+	if len(jobs) == 0 {
+		return Job{}, submissionAbsent(lookup.NativeID)
 	}
 	return single(jobs, lookup.Directory, lookup.NativeID)
 }
@@ -177,10 +182,6 @@ func (p *Program) History(ctx context.Context, ids []string) (map[string]Job, er
 
 // List answers nothing: serve knows every job it gave to a program.
 func (p *Program) List(context.Context, string) ([]Job, error) { return nil, nil }
-
-func (p *Program) HistoryRange(context.Context, time.Time, time.Time) ([]Job, error) {
-	return nil, unsupported("This Scheduler does not support historical range queries")
-}
 
 func (p *Program) Cancel(ctx context.Context, job Job) (map[string]any, error) {
 	if Terminal(job.State) {

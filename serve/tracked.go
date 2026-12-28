@@ -34,6 +34,19 @@ type tracked struct {
 // its jobs under IDs of its own only.
 func (b *tracked) program() bool { return mapValue(b.definition["scheduler"])["command"] != nil }
 
+// onlyRecorded reports that the job table is all there is to list: the Scheduler
+// has no other jobs, or tells of none.
+func (b *tracked) onlyRecorded() bool { return b.machine != nil || b.program() }
+
+// forgotten is the gap in a history that starts before the records do, or nil.
+func (b *tracked) forgotten(since time.Time) []map[string]any {
+	if !b.onlyRecorded() || !since.Before(time.Now().Add(-jobRetention)) {
+		return nil
+	}
+	return []map[string]any{protocol.Fail("PARTIAL_FAILURE", "molq keeps the jobs of this Cluster for a limited time after their end",
+		map[string]any{"kept_seconds": int(jobRetention.Seconds())}).Data()}
+}
+
 func memberID(id string, index int) string { return id + "_" + strconv.Itoa(index) }
 
 func memberDirectory(directory string, index int) string {
@@ -242,6 +255,12 @@ func (b *tracked) waiting(ctx context.Context, row registry.Job, record jobRecor
 	return jobs
 }
 
+// searchedLong reports that an interrupted submission is older than any delay
+// with which a Scheduler shows a new job.
+func searchedLong(row registry.Job, record jobRecord) bool {
+	return time.Since(record.Lookup.Since) > queueSearchLimit && time.Since(row.ChangedAt) > queueSearchLimit
+}
+
 // find looks for a job whose submission was interrupted.
 func (b *tracked) find(ctx context.Context, row registry.Job, record jobRecord) (jobRecord, bool) {
 	job, err := b.at(row, record).RecoverSubmission(ctx, record.Lookup)
@@ -251,7 +270,9 @@ func (b *tracked) find(ctx context.Context, row registry.Job, record jobRecord) 
 			return record, err == nil && moved
 		}
 	}
-	if time.Since(record.Lookup.Since) > queueSearchLimit && time.Since(row.ChangedAt) > queueSearchLimit {
+	// Only the Scheduler's own answer ends the search: a job behind a broken
+	// connection may well run.
+	if scheduler.Absent(err) && searchedLong(row, record) {
 		record.finish("failed", asData(err))
 		_, _ = b.service.moveJob(ctx, row, registry.Ended, record)
 	}
@@ -321,7 +342,8 @@ func (b *tracked) History(ctx context.Context, ids []string) (map[string]schedul
 	})
 }
 
-// query answers for jobs in the queue itself and asks the Scheduler about the rest.
+// query answers for jobs in the queue itself and asks the Scheduler about the
+// rest. With an error it still returns the jobs of the machines that answered.
 func (b *tracked) query(ctx context.Context, ids []string, ask jobQuery) (map[string]scheduler.Job, error) {
 	own := map[string]scheduler.Job{}
 	// Two machines may give the same native ID, so each is asked on its own.
@@ -373,10 +395,11 @@ func (b *tracked) query(ctx context.Context, ids []string, ask jobQuery) (map[st
 		}
 	}
 	jobs := map[string]scheduler.Job{}
+	var failure error
 	for _, there := range places {
 		known, err := ask(ctx, there.item, there.natives)
 		if err != nil {
-			return nil, err
+			failure = err // The jobs it still knows are as good as any.
 		}
 		for native, id := range there.renamed {
 			job, ok := known[native]
@@ -394,7 +417,7 @@ func (b *tracked) query(ctx context.Context, ids []string, ask jobQuery) (map[st
 	for id, job := range own {
 		jobs[id] = job
 	}
-	return jobs, nil
+	return jobs, failure
 }
 
 // publicJob shows a native job under the ID handed out while it waited. A
@@ -407,20 +430,27 @@ func publicJob(job scheduler.Job, id, incarnation string) scheduler.Job {
 	return job
 }
 
+// List returns the unfinished jobs. With an error it still returns the ones the
+// Scheduler could read, and so does HistoryRange.
 func (b *tracked) List(ctx context.Context, projectRoot string) ([]scheduler.Job, error) {
-	if b.machine != nil || b.program() {
+	if b.onlyRecorded() {
 		return b.listQueue(ctx, projectRoot)
 	}
-	jobs, err := b.Scheduler.List(ctx, projectRoot)
+	jobs, partial := b.Scheduler.List(ctx, projectRoot)
+	if partial != nil && len(jobs) == 0 {
+		return nil, partial
+	}
+	// A job that ended a moment ago may still be listed, under its own ID.
+	merged, err := b.merge(ctx, jobs, time.Now().Add(-time.Hour), func(job scheduler.Job) bool { return !scheduler.Terminal(job.State) })
 	if err != nil {
 		return nil, err
 	}
-	// A job that ended a moment ago may still be listed, under its own ID.
-	return b.merge(ctx, jobs, time.Now().Add(-time.Hour), func(job scheduler.Job) bool { return !scheduler.Terminal(job.State) })
+	return merged, partial
 }
 
 // listQueue lists the unfinished jobs that molq submitted, where there are no
-// others. It answers also while a machine is closed.
+// others. It answers also while a machine is closed, and with an error it still
+// returns the jobs of the machines that answered.
 func (b *tracked) listQueue(ctx context.Context, projectRoot string) ([]scheduler.Job, error) {
 	rows, err := b.service.Registry.ClusterJobs(ctx, b.cluster, time.Now())
 	if err != nil {
@@ -434,10 +464,11 @@ func (b *tracked) listQueue(ctx context.Context, projectRoot string) ([]schedule
 		}
 	}
 	out := []scheduler.Job{}
+	var failure error
 	for project, ids := range projects {
 		jobs, err := b.QueryMany(ctx, ids, project)
 		if err != nil {
-			return nil, err
+			failure = err
 		}
 		for _, id := range ids {
 			if job, ok := jobs[id]; ok && !scheduler.Terminal(job.State) {
@@ -445,29 +476,26 @@ func (b *tracked) listQueue(ctx context.Context, projectRoot string) ([]schedule
 			}
 		}
 	}
-	slices.SortStableFunc(out, func(a, b scheduler.Job) int { return strings.Compare(text(a.SubmittedAt), text(b.SubmittedAt)) })
-	return out, nil
-}
-
-func text(value *string) string {
-	if value == nil {
-		return ""
-	}
-	return *value
+	slices.SortStableFunc(out, func(a, b scheduler.Job) int { return strings.Compare(textOf(a.SubmittedAt), textOf(b.SubmittedAt)) })
+	return out, failure
 }
 
 func (b *tracked) HistoryRange(ctx context.Context, since, until time.Time) ([]scheduler.Job, error) {
 	var jobs []scheduler.Job
-	if b.machine == nil && !b.program() {
-		var err error
-		if jobs, err = b.Scheduler.HistoryRange(ctx, since, until); err != nil {
-			return nil, err
+	var partial error
+	if !b.onlyRecorded() {
+		if jobs, partial = b.Scheduler.HistoryRange(ctx, since, until); partial != nil && len(jobs) == 0 {
+			return nil, partial
 		}
 	}
-	return b.merge(ctx, jobs, since, func(job scheduler.Job) bool {
+	merged, err := b.merge(ctx, jobs, since, func(job scheduler.Job) bool {
 		at, ok := stamp(job.EndedAt)
 		return scheduler.Terminal(job.State) && ok && !at.Before(since) && at.Before(until)
 	})
+	if err != nil {
+		return nil, err
+	}
+	return merged, partial
 }
 
 // merge renames native jobs that waited and adds the ones molq has on record,
@@ -546,8 +574,34 @@ func (b *tracked) Cancel(ctx context.Context, job scheduler.Job) (map[string]any
 		if moved {
 			return map[string]any{"outcome": "accepted"}, nil
 		}
+	case row.State == registry.Starting && searchedLong(row, record):
+		// Nobody can say whether the Scheduler has it: give up on request only.
+		record.finish("cancelled", protocol.FailOutcome("OUTCOME_UNKNOWN", "Given up while its submission had an unknown outcome; the Scheduler may still run it", "unknown",
+			map[string]any{"native_id": record.Lookup.NativeID}).Data())
+		moved, err := b.service.moveJob(ctx, row, registry.Ended, record)
+		if err != nil {
+			return nil, storeError(err)
+		}
+		if moved {
+			b.service.queue.nudge()
+			return map[string]any{"outcome": "accepted"}, nil
+		}
 	}
 	return nil, protocol.Fail("STATE_BUSY", "The job is being submitted right now; cancel it again in a moment", nil)
+}
+
+// abandon ends a cancelled job whose own machine does not answer. The machine is
+// there for this job only, so the queue then closes it.
+func (b *tracked) abandon(ctx context.Context, ref map[string]any) bool {
+	row, record, err := b.entry(ctx, stringField(ref["native_id"]))
+	if err != nil || !row.Alone() || row.Over() || ref["incarnation"] != ref["native_id"] {
+		return false
+	}
+	record.giveUp(row, "cancelled", "cancelled")
+	record.incomplete(protocol.Fail("TRANSPORT_UNAVAILABLE", "The machine did not answer when the job was cancelled, so its results are lost", nil))
+	moved, err := b.service.moveJob(ctx, row, registry.Ended, record)
+	b.service.queue.nudge()
+	return err == nil && moved
 }
 
 func (b *tracked) Requeue(ctx context.Context, job scheduler.Job) error {

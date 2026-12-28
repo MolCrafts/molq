@@ -33,13 +33,18 @@ func hasLifecycle(cluster map[string]any) bool { return cluster["lifecycle"] != 
 // machineDemand is what an open machine takes from the budgets of this machine;
 // the jobs on it take nothing more.
 func machineDemand(machine *registry.Machine) demand {
-	capacity := machine.Capacity
-	if capacity == nil {
-		capacity = mapValue(machine.Definition["capacity"])
-	}
+	capacity := capacityOf(machine)
 	gpus, _ := protocol.Int(capacity["gpus"])
 	cpus, _ := protocol.Int(capacity["cpus"])
 	return demand{gpus: gpus, cpus: cpus}
+}
+
+// capacityOf is the size of a machine: its own, or the one its Cluster describes.
+func capacityOf(machine *registry.Machine) map[string]any {
+	if machine.Capacity != nil {
+		return machine.Capacity
+	}
+	return mapValue(machine.Definition["capacity"])
 }
 
 // binding is the Transport definition that reaches a Cluster now. A Cluster
@@ -126,12 +131,12 @@ const closing = "closing"
 
 // moved changes the state of a machine; "" is closed.
 func moved(machine *registry.Machine, state string) *registry.Machine {
-	machine.State, machine.Since, machine.Reported, machine.Checked = state, time.Now().Unix(), 0, 0
+	machine.State, machine.Since, machine.Tried, machine.Checked = state, time.Now().Unix(), registry.Effort{}, 0
 	switch state {
 	case lifecycle.Open:
 		machine.Checked = machine.Since
 	case lifecycle.Opening:
-		machine.Requested, machine.Address = 0, nil
+		machine.Requested, machine.Address, machine.Reason = 0, nil, ""
 	}
 	return machine
 }
@@ -143,15 +148,36 @@ func machineState(machine registry.Machine) string {
 	return machine.State
 }
 
-// describe adds the state of the machine to a Cluster that has one.
+// describe adds the state of the machine to a Cluster that has one, and the
+// machines that are open for one job each.
 func (s *Service) describe(ctx context.Context, cluster map[string]any) (map[string]any, error) {
 	if !hasLifecycle(cluster) {
 		return cluster, nil
 	}
-	machine, err := s.Registry.Machine(ctx, stringField(cluster["id"]))
+	machines, err := s.Registry.Machines(ctx)
 	if err != nil {
 		return nil, storeError(err)
 	}
+	value, alone := map[string]any{"state": lifecycle.Closed}, []any{}
+	for _, machine := range machines {
+		switch {
+		case machine.ClusterID != cluster["id"]:
+		case machine.ID == machine.ClusterID:
+			value = machineReport(machine)
+		case machine.State != "":
+			item := machineReport(machine)
+			item["job"] = machine.ID
+			alone = append(alone, item)
+		}
+	}
+	if len(alone) > 0 {
+		value["jobs"] = alone
+	}
+	cluster["machine"] = value
+	return cluster, nil
+}
+
+func machineReport(machine registry.Machine) map[string]any {
 	value := map[string]any{"state": machineState(machine)}
 	if machine.State != "" {
 		value["since"] = time.Unix(machine.Since, 0).UTC().Format(time.RFC3339)
@@ -159,12 +185,14 @@ func (s *Service) describe(ctx context.Context, cluster map[string]any) (map[str
 	if machine.Failure != nil {
 		value["error"] = machine.Failure
 	}
-	cluster["machine"] = value
-	return cluster, nil
+	return value
 }
 
-// closeCluster ends the machine now instead of after its idle time.
-func (s *Service) closeCluster(ctx context.Context, name string) (any, error) {
+// closeCluster ends the machine now instead of after its idle time. With force it
+// does so whatever runs there, and with the machines of single jobs too:
+// releaseMachine then ends those jobs. This is the way out when an open machine
+// no longer answers.
+func (s *Service) closeCluster(ctx context.Context, name string, force bool) (any, error) {
 	cluster, err := s.Registry.Get(name)
 	if err != nil {
 		return nil, err
@@ -174,10 +202,10 @@ func (s *Service) closeCluster(ctx context.Context, name string) (any, error) {
 	}
 	id := stringField(cluster["id"])
 	var refused error
-	_, _, err = s.Registry.TakeTurn(ctx, func(rows []registry.Job, machines []registry.Machine) registry.Turn {
+	turn := func(rows []registry.Job, machines []registry.Machine) registry.Turn {
 		unfinished := 0
 		for _, row := range rows {
-			if row.Machine != id {
+			if row.Machine != id || force {
 				continue
 			}
 			if row.State == registry.Finished {
@@ -192,24 +220,27 @@ func (s *Service) closeCluster(ctx context.Context, name string) (any, error) {
 		}
 		for index := range machines {
 			machine := &machines[index]
-			if machine.ID != id || machine.State == "" || machine.State == closing {
+			if machine.ClusterID != id || (machine.ID != id && !force) || machine.State == "" || machine.State == closing {
 				continue
 			}
 			if machine.BusyUntil > time.Now().Unix() {
 				refused = protocol.Fail("STATE_BUSY", "The machine is being asked for right now; close it again in a moment", nil)
-				return registry.Turn{}
+				continue // Another one may close meanwhile.
 			}
 			return registry.Turn{Machine: moved(machine, closing)}
 		}
 		return registry.Turn{}
-	})
-	if err != nil {
-		return nil, storeError(err)
 	}
+	for more := true; more; { // One machine a turn.
+		refused = nil
+		if _, more, err = s.Registry.TakeTurn(ctx, turn); err != nil {
+			return nil, storeError(err)
+		}
+	}
+	s.queue.nudge()
 	if refused != nil {
 		return nil, refused
 	}
-	s.queue.nudge()
 	return s.describe(ctx, cluster)
 }
 
@@ -254,11 +285,7 @@ func (s *Service) turnMachine(ctx context.Context, machine *registry.Machine) {
 	switch machine.State {
 	case lifecycle.Opening:
 		if machine.Requested == 0 {
-			capacity := machine.Capacity
-			if capacity == nil {
-				capacity = mapValue(machine.Definition["capacity"])
-			}
-			if err = life.Open(ctx, machine.ID, capacity, machine.Image); err == nil {
+			if err = life.Open(ctx, machine.ID, capacityOf(machine), machine.Image); err == nil {
 				machine.Requested = time.Now().Unix()
 			}
 		}
@@ -298,17 +325,17 @@ func (s *Service) turnMachine(ctx context.Context, machine *registry.Machine) {
 		}
 		machine.Address = status.Connection
 		if machine.State == lifecycle.Opening {
-			if machine.Reported == 0 {
-				machine.Reported = time.Now().Unix()
-			}
-			limit := reachLimit
+			start, limit := time.Now(), reachLimit
 			err := usable(ctx, transport.Create(machineBinding(*machine)), machine.Image != "")
 			if err == nil && machine.Image != "" {
 				limit, err = furnishLimit, s.furnish(ctx, machine)
 			}
 			if err != nil {
 				machine.Failure = asData(err)
-				if !protocol.Transient(err) || time.Since(time.Unix(machine.Reported, 0)) > limit {
+				if ctx.Err() != nil {
+					return // serve is stopping, and this was no attempt.
+				}
+				if machine.Tried = machine.Tried.Add(start); !later(err) || machine.Tried.Over(limit) {
 					s.failWaiting(ctx, machine.ID, err)
 					moved(machine, closing)
 				}
@@ -317,6 +344,7 @@ func (s *Service) turnMachine(ctx context.Context, machine *registry.Machine) {
 		}
 		moved(machine, lifecycle.Open)
 	case status.State == lifecycle.Closed && machine.State == lifecycle.Open:
+		machine.Reason = status.Reason
 		moved(machine, closing) // It is lost, and releaseMachine ends its jobs.
 	case status.State == lifecycle.Closed && time.Since(time.Unix(machine.Requested, 0)) > machineSettle:
 		s.failWaiting(ctx, machine.ID, protocol.Fail("TRANSPORT_UNAVAILABLE", "The machine ended before it was ready", map[string]any{"reason": status.Reason}))
