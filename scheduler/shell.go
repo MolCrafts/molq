@@ -23,9 +23,6 @@ func NewShell(target transport.Transport, cluster map[string]any) *Shell {
 }
 
 func (s *Shell) Validate(spec map[string]any) error {
-	if err := rejectContainer(spec, "shell"); err != nil {
-		return err
-	}
 	if _, _, shared := s.capacity(); shared {
 		if err := s.validateCapacity(spec); err != nil {
 			return err
@@ -87,7 +84,7 @@ rm -- "$1" || exit 126
 exec bash /dev/fd/3 "$2"' bash "$script" "$molq_umask" </dev/null >&4 2>&5 4>&- 5>&- &
 trap - EXIT
 `
-	if _, err := s.native(ctx, []string{"bash", "-c", launch, "bash", itoa(len(script)), directory}, true, []byte(script), true); err != nil {
+	if _, err := s.native(ctx, []string{"bash", "-c", launch, "bash", strconv.Itoa(len(script)), directory}, true, []byte(script), true); err != nil {
 		return Job{}, err
 	}
 	project, identity := RunLocation(directory)

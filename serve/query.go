@@ -76,18 +76,39 @@ func unavailableSnapshots(refs []map[string]any, err error) map[string]any {
 }
 
 func (s *Service) queryCluster(ctx context.Context, id string, refs []map[string]any) map[string]any {
-	cluster, item, err := s.cluster(id)
-	if err != nil {
-		return unavailableSnapshots(refs, err)
+	jobs := s.onRecord(ctx, refs)
+	var rest []map[string]any
+	for _, ref := range refs {
+		if _, ok := jobs[stringField(ref["native_id"])]; !ok {
+			rest = append(rest, ref)
+		}
 	}
-	jobs, err := s.sharedQuery(ctx, cluster, item, refs)
-	if err != nil {
-		return unavailableSnapshots(refs, err)
+	var failure error
+	if len(rest) > 0 {
+		var asked map[string]scheduler.Job
+		cluster, item, err := s.cluster(id)
+		if err == nil {
+			asked, err = s.sharedQuery(ctx, cluster, item, rest)
+		}
+		for native, job := range asked {
+			jobs[native] = job
+		}
+		failure = err
+	}
+	if failure != nil && len(rest) == len(refs) {
+		return unavailableSnapshots(refs, failure)
 	}
 	values := make([]map[string]any, 0, len(refs))
 	var failures []map[string]any
+	if failure != nil {
+		failures = append(failures, asData(failure))
+	}
 	for _, ref := range refs {
 		job, ok := jobs[stringField(ref["native_id"])]
+		if !ok && failure != nil {
+			values = append(values, Snapshot(ref, nil, asData(failure)))
+			continue
+		}
 		if ok && !matchesRef(job, ref) {
 			failure := protocol.Fail("JOB_IDENTITY_MISMATCH", "Native identity no longer matches", nil).Data()
 			failures = append(failures, failure)
@@ -122,7 +143,7 @@ func (s *Service) listCluster(ctx context.Context, name, project, projectScope s
 		return nil, nil, protocol.Fail("INVALID_INPUT", "project_scope requires project_root", nil)
 	}
 	if project != "" {
-		project, err = resolveProject(ctx, cluster, project, projectScope)
+		project, err = s.resolveProject(ctx, cluster, project, projectScope)
 		if err != nil {
 			release()
 			return nil, nil, err
@@ -259,16 +280,12 @@ func (s *Service) observeCluster(ctx context.Context, cluster map[string]any, sc
 
 func (s *Service) cacheMaxAge(params map[string]any) time.Duration {
 	seconds := float64(5)
-	if s.config != nil {
-		seconds = s.config.MaxAge(seconds)
-	}
-	switch value := params["max_age"].(type) {
-	case float64:
-		seconds = value
-	case int:
-		seconds = float64(value)
-	case int64:
-		seconds = float64(value)
+	for _, value := range []any{s.runtime()["cache_max_age"], params["max_age"]} {
+		if whole, ok := protocol.Int(value); ok {
+			seconds = float64(whole)
+		} else if number, ok := value.(float64); ok {
+			seconds = number
+		}
 	}
 	return time.Duration(seconds * float64(time.Second))
 }

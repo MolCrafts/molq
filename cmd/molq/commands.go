@@ -44,9 +44,6 @@ func runCommand(command string, args []string) error {
 		return err
 	}
 	defer wire.Close()
-	if command == "job" && len(positionals) > 0 && positionals[0] == "ssh" {
-		return runJobSSH(wire, flags, positionals[1:])
-	}
 	result, err := dispatchCommand(wire, command, flags, positionals, seconds)
 	if err != nil {
 		return err
@@ -70,7 +67,7 @@ func runCommand(command string, args []string) error {
 func retiredCommand(command string) (string, bool) {
 	message, ok := map[string]string{
 		"list":     "usage: molq job list CLUSTER [--state STATE] [--name NAME]",
-		"clusters": "usage: molq cluster list|get|register|update|remove",
+		"clusters": "usage: molq cluster list|get|register|update|close|remove",
 		"submit":   "usage: molq job submit CLUSTER --project-root PATH [--spec JSON | -- ARGV]",
 		"status":   "usage: molq job status --ref JSON",
 		"cancel":   "usage: molq job cancel --ref JSON",
@@ -92,6 +89,8 @@ func dispatchCommand(client *caller, command string, flags map[string][]string, 
 		return clusterCommand(client, positionals, flags)
 	case "job":
 		return jobCommand(client, positionals, flags)
+	case "image":
+		return imageCommand(client, positionals, flags)
 	case "transfer":
 		return transferCommand(client, positionals, transferSeconds)
 	case "preset":
@@ -99,13 +98,13 @@ func dispatchCommand(client *caller, command string, flags map[string][]string, 
 	case "project":
 		return projectCommand(client, positionals, flags)
 	default:
-		return nil, protocol.Fail("INVALID_INPUT", "usage: molq cluster|job|preset|project|transfer|discover|serve|rpc|watch|ping|health|doctor", nil)
+		return nil, protocol.Fail("INVALID_INPUT", "usage: molq cluster|job|preset|project|image|transfer|discover|serve|rpc|watch|ping|health|doctor", nil)
 	}
 }
 
 func jobCommand(client *caller, positionals []string, flags map[string][]string) (any, error) {
 	if len(positionals) == 0 {
-		return nil, protocol.Fail("INVALID_INPUT", "usage: molq job list|submit|preview|status|cancel|requeue|connect|ssh|logs|wait|history|observe|queue-wait", nil)
+		return nil, protocol.Fail("INVALID_INPUT", "usage: molq job list|submit|preview|status|cancel|requeue|logs|wait|history|observe|queue-wait", nil)
 	}
 	verb, rest := positionals[0], positionals[1:]
 	switch verb {
@@ -146,12 +145,6 @@ func jobCommand(client *caller, positionals []string, flags map[string][]string)
 			params["request_key"] = key
 		}
 		return client.Call("jobs."+verb, params)
-	case "connect":
-		ref, err := readJSON(required(flags, "--ref"))
-		if err != nil {
-			return nil, err
-		}
-		return client.Call("jobs.connect", map[string]any{"ref": ref})
 	case "logs":
 		ref, err := readJSON(required(flags, "--ref"))
 		if err != nil {
@@ -181,13 +174,13 @@ func jobCommand(client *caller, positionals []string, flags map[string][]string)
 		return queueWaitCommand(client, rest, flags)
 
 	default:
-		return nil, protocol.Fail("INVALID_INPUT", "usage: molq job list|submit|preview|status|cancel|requeue|connect|ssh|logs|wait|history|observe|queue-wait", nil)
+		return nil, protocol.Fail("INVALID_INPUT", "usage: molq job list|submit|preview|status|cancel|requeue|logs|wait|history|observe|queue-wait", nil)
 	}
 }
 
 func clusterCommand(client *caller, positionals []string, flags map[string][]string) (any, error) {
 	if len(positionals) == 0 {
-		return nil, protocol.Fail("INVALID_INPUT", "usage: molq cluster list|get|register|update|remove", nil)
+		return nil, protocol.Fail("INVALID_INPUT", "usage: molq cluster list|get|register|update|close|remove", nil)
 	}
 	switch positionals[0] {
 	case "list":
@@ -218,6 +211,11 @@ func clusterCommand(client *caller, positionals []string, flags map[string][]str
 		return client.Call("clusters.update", map[string]any{
 			"cluster": positionals[1], "definition": definition, "expected_revision": numberOr(required(flags, "--revision"), 0),
 		})
+	case "close":
+		if len(positionals) != 2 {
+			return nil, protocol.Fail("INVALID_INPUT", "usage: molq cluster close CLUSTER", nil)
+		}
+		return client.Call("clusters.close", map[string]any{"cluster": positionals[1]})
 	case "remove":
 		if len(positionals) != 2 {
 			return nil, protocol.Fail("INVALID_INPUT", "usage: molq cluster remove CLUSTER --revision N", nil)
@@ -226,7 +224,7 @@ func clusterCommand(client *caller, positionals []string, flags map[string][]str
 			"cluster": positionals[1], "expected_revision": numberOr(required(flags, "--revision"), 0),
 		})
 	default:
-		return nil, protocol.Fail("INVALID_INPUT", "usage: molq cluster list|get|register|update|remove", nil)
+		return nil, protocol.Fail("INVALID_INPUT", "usage: molq cluster list|get|register|update|close|remove", nil)
 	}
 }
 
@@ -237,6 +235,7 @@ func jobSubmission(verb string, positionals []string, flags map[string][]string)
 	scheduling := map[string]any{}
 	resources := map[string]any{}
 	var watchdog any
+	image := ""
 	for flag, values := range flags {
 		if flag == "--preset" {
 			continue
@@ -251,6 +250,8 @@ func jobSubmission(verb string, positionals []string, flags map[string][]string)
 			scheduling[strings.TrimPrefix(flag, "--")] = value
 		case "--memory-bytes":
 			resources["memory_bytes"] = value
+		case "--image":
+			image = value
 		case "--gpu-watchdog":
 			gpu, err := readJSON(value)
 			if err != nil {
@@ -273,8 +274,8 @@ func jobSubmission(verb string, positionals []string, flags map[string][]string)
 	}
 	var spec any
 	if specText != "" {
-		if len(positionals) != 1 || len(scheduling)+len(resources) != 0 || watchdog != nil {
-			return nil, protocol.Fail("INVALID_INPUT", "Provide scheduling, resources and watchdog in --spec", nil)
+		if len(positionals) != 1 || len(scheduling)+len(resources) != 0 || watchdog != nil || image != "" {
+			return nil, protocol.Fail("INVALID_INPUT", "Provide scheduling, resources, image and watchdog in --spec", nil)
 		}
 		value, err := readJSON(specText)
 		if err != nil {
@@ -287,6 +288,9 @@ func jobSubmission(verb string, positionals []string, flags map[string][]string)
 		}}
 		if watchdog != nil {
 			execution["watchdog"] = watchdog
+		}
+		if image != "" {
+			execution["container"] = map[string]any{"image": image}
 		}
 		body := map[string]any{"execution": execution}
 		if len(scheduling) > 0 {

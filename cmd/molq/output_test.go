@@ -46,8 +46,10 @@ func TestClusterListTable(t *testing.T) {
 	text := renderClusters([]any{map[string]any{
 		"name": "Arrhenius", "scheduler": "slurm", "revision": float64(2),
 		"transport": map[string]any{"kind": "ssh", "alias": "Arrhenius"},
+	}, map[string]any{
+		"name": "box", "scheduler": "shell", "revision": float64(1), "machine": map[string]any{"state": "opening"},
 	}})
-	if !strings.Contains(text, "Arrhenius") || !strings.Contains(text, "ssh Arrhenius") || !strings.Contains(text, "slurm") {
+	if !strings.Contains(text, "Arrhenius") || !strings.Contains(text, "ssh Arrhenius") || !strings.Contains(text, "machine opening") || !strings.Contains(text, "slurm") {
 		t.Fatal(text)
 	}
 	if strings.Contains(text, "2.000") {

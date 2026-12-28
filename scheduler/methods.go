@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"strconv"
 	"time"
 
 	"github.com/MolCrafts/molq/protocol"
@@ -15,18 +16,6 @@ type core struct {
 
 func unsupported(message string) error {
 	return protocol.Fail("SCHEDULER_UNSUPPORTED", message, nil)
-}
-
-// rejectContainer refuses a Job-level image. These Schedulers wrap unit
-// commands (for example with Apptainer) and cannot make an image the
-// allocation's runtime environment, so the field is never silently dropped.
-func rejectContainer(spec map[string]any, name string) error {
-	if _, ok := mapAny(spec["execution"])["container"]; ok {
-		return protocol.Fail("SCHEDULER_UNSUPPORTED", name+" cannot run a Job-level container image; wrap unit commands with an environment such as Apptainer instead", map[string]any{
-			"field": "execution.container", "scheduler": name,
-		})
-	}
-	return nil
 }
 
 func explainedTransport(kind string) bool {
@@ -55,31 +44,7 @@ func (c *core) native(ctx context.Context, argv []string, mutation bool, input [
 func (c *core) nativeWithLabel(ctx context.Context, argv []string, command string, mutation bool, input []byte, hasInput bool) (string, error) {
 	result, err := c.transport.Run(ctx, argv, 30*time.Second, input, hasInput)
 	if err != nil {
-		item, ok := err.(*protocol.Error)
-		if !ok {
-			return "", err
-		}
-		if !mutation && item.Kind == "PARTIAL_FAILURE" {
-			return "", err
-		}
-		dispatched := item.Context["dispatched"] != false
-		// Authentication never ran the scheduler command. A dropped connection
-		// after dispatch still leaves a mutation outcome unknown.
-		if mutation && dispatched && item.Kind != "AUTH_REQUIRED" && item.Kind != "PERMISSION_DENIED" {
-			extra := map[string]any{"command": command}
-			if diagnostic, ok := item.Context["diagnostic"]; ok {
-				extra["diagnostic"] = diagnostic
-			}
-			return "", protocol.FailOutcome("OUTCOME_UNKNOWN", "Native mutation outcome is unknown", "unknown", extra)
-		}
-		if explainedTransport(item.Kind) {
-			return "", withCommand(item, command)
-		}
-		extra := map[string]any{"command": command, "cause": item.Kind, "detail": item.Message}
-		if diagnostic, ok := item.Context["diagnostic"]; ok {
-			extra["diagnostic"] = diagnostic
-		}
-		return "", protocol.Fail("SCHEDULER_UNAVAILABLE", "Native scheduler operation unavailable", extra)
+		return "", unanswered(err, command, mutation)
 	}
 	if result.ReturnCode != 0 {
 		kind := "SCHEDULER_UNAVAILABLE"
@@ -101,12 +66,38 @@ func (c *core) nativeWithLabel(ctx context.Context, argv []string, command strin
 	return result.Text(), nil
 }
 
-func (c *core) Requeue(context.Context, Job) error {
-	return unsupported("This scheduler does not support native requeue")
+// unanswered explains a command that brought no result: it never ran, or nobody
+// knows what became of it.
+func unanswered(err error, command string, mutation bool) error {
+	item, ok := err.(*protocol.Error)
+	if !ok {
+		return err
+	}
+	if !mutation && item.Kind == "PARTIAL_FAILURE" {
+		return err
+	}
+	dispatched := item.Context["dispatched"] != false
+	// Authentication never ran the scheduler command. A dropped connection
+	// after dispatch still leaves a mutation outcome unknown.
+	if mutation && dispatched && item.Kind != "AUTH_REQUIRED" && item.Kind != "PERMISSION_DENIED" {
+		extra := map[string]any{"command": command}
+		if diagnostic, ok := item.Context["diagnostic"]; ok {
+			extra["diagnostic"] = diagnostic
+		}
+		return protocol.FailOutcome("OUTCOME_UNKNOWN", "Native mutation outcome is unknown", "unknown", extra)
+	}
+	if explainedTransport(item.Kind) {
+		return withCommand(item, command)
+	}
+	extra := map[string]any{"command": command, "cause": item.Kind, "detail": item.Message}
+	if diagnostic, ok := item.Context["diagnostic"]; ok {
+		extra["diagnostic"] = diagnostic
+	}
+	return protocol.Fail("SCHEDULER_UNAVAILABLE", "Native scheduler operation unavailable", extra)
 }
 
-func (c *core) Connect(context.Context, Job) (map[string]any, error) {
-	return nil, unsupported("This scheduler does not provide an SSH destination for allocations")
+func (c *core) Requeue(context.Context, Job) error {
+	return unsupported("This scheduler does not support native requeue")
 }
 
 // stageScript receives a complete script before the target can submit it.
@@ -135,8 +126,8 @@ func (c *core) launch(unit map[string]any, payload string) (string, error) {
 	if launcher == "mpiexec" {
 		flag = "-n"
 	}
-	ranks, _ := AsInt(intent["ranks"])
-	return launcher + " " + flag + " " + itoa(ranks) + " " + payload, nil
+	ranks, _ := protocol.Int(intent["ranks"])
+	return launcher + " " + flag + " " + strconv.Itoa(ranks) + " " + payload, nil
 }
 
 func (c *core) validate(spec map[string]any) error {

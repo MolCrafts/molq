@@ -72,7 +72,7 @@ Complete programs are in [`examples`](examples).
 
 The CLI and SDKs send job descriptions to one service. Each scheduler adapter
 translates a request or rejects it when the site cannot express the requested
-allocation. The registry keeps cluster definitions and submission records.
+allocation. The registry keeps clusters, settings, jobs and the output of finished jobs.
 
 For batch jobs, the scheduler supplies live status and accounting history. For
 local jobs, the service reads receipts written by the job itself.
@@ -160,9 +160,9 @@ generated file is out of date.
   rendering, submission, queries and state normalization
 - [`transport`](transport): Local and SSH process and file operations on the
   target
-- [`registry`](registry): The SQLite registry of clusters and submission
-  records
-- [`config`](config): The settings and presets file
+- [`registry`](registry): The one database: settings, clusters, machines, jobs
+  and their output
+- [`config`](config): The configuration file: listen address and connection
 - [`rpc`](rpc): JSON-RPC over stdio, HTTP and WebSocket
 - [`protocol`](protocol): The RPC contract, `contract.json`, and its loader
 - [`client`](client): The RPC wire used by the Go clients
@@ -234,12 +234,14 @@ molq is distributed under the [BSD 3-Clause License](LICENSE).
 - Service
   - Transports: local, and SSH through the system OpenSSH, reusing an existing
     `ControlPath` master
+  - Programs of the site in place of the transport, the scheduler, the machine
+    lifecycle and the image builder
   - RPC: JSON-RPC 2.0 over stdio, HTTP and WebSocket, with bearer-token
     authentication on the network endpoints
-  - Storage: one SQLite registry of cluster definitions and submission records;
-    settings and presets in a JSON or YAML file
+  - Storage: one SQLite registry of settings, clusters, machines, jobs and the
+    output of finished jobs, deleted after 3 days
 - Clients
-  - Command line: `cluster`, `job`, `transfer`, `serve`, `watch`, `rpc`,
+  - Command line: `cluster`, `job`, `image`, `transfer`, `serve`, `watch`, `rpc`,
     `discover`, `ping`, `health`, `doctor`
   - Python: `submit` and `Molq`, and the asynchronous `asubmit` and
     `AsyncMolq`

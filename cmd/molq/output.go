@@ -51,7 +51,7 @@ func renderClusters(items []any) string {
 		rows = append(rows, []string{
 			cell(cluster["name"]),
 			cell(cluster["scheduler"]),
-			transportCell(cluster["transport"]),
+			transportCell(cluster),
 			cell(cluster["revision"]),
 		})
 	}
@@ -74,8 +74,11 @@ func renderJobs(body map[string]any) string {
 	return table([]string{"NATIVE_ID", "NAME", "STATE", "SUBMITTED"}, rows)
 }
 
-func transportCell(value any) string {
-	item, ok := value.(map[string]any)
+func transportCell(cluster map[string]any) string {
+	if machine, ok := cluster["machine"].(map[string]any); ok {
+		return "machine " + cell(machine["state"])
+	}
+	item, ok := cluster["transport"].(map[string]any)
 	if !ok {
 		return "local"
 	}

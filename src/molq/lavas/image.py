@@ -1,7 +1,9 @@
-"""The ``lavas`` image preparer: content-addressed builds through Lavas ImageBuild.
+"""Lavas images for ``molq image``: content-addressed builds through ImageBuild.
 
-Registered under molq's ``molq.image_preparers`` entry point group as
-``lavas``. It follows willmat-pipeline ``images/build.py`` rule for rule:
+A cluster definition names it as ``"image": {"command": ["<python>", "-m",
+"molq.lavas.image"], "config": {...}}``; the config is the same as for the
+devbox, with ``image_build``. It follows willmat-pipeline ``images/build.py``
+rule for rule:
 
 - the build context is ordinary, unlinked files with no private material and
   a ``Dockerfile``; every external ``FROM`` is pinned by digest;
@@ -32,20 +34,11 @@ ImageBuild records and receipts instead of Harbor, the build log may show the
 outcome before Lavas does, the pushed digest is parsed strictly from the log,
 and the digest the tag finally names is confirmed by a resolve probe
 (:mod:`molq.lavas.image_build`). willmat reads the target from Harbor instead.
-
-Every approved image is recorded in the cluster's ``built_images`` registry
-(:mod:`molq.lavas.built`), which the Scheduler uses to name the tag Lavas
-pulls.
-
-The preparer reads the molq cluster definition named by ``$LAVAS_CLUSTER_FILE``
-(or given to the constructor): its ``external.config`` is the Lavas cluster
-config, including ``harbor``, ``image_build`` and ``built_images``.
 """
 
 from __future__ import annotations
 
 import hashlib
-import os
 import re
 import time
 from collections.abc import Callable, Mapping
@@ -53,8 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from molq.errors import MolqError
-from molq.image import ImagePlan, ImagePreparer, ImageRequest, PreparedImage
-from molq.lavas import budget, built
+from molq.image import ImageBuilder, ImagePlan, ImageRequest, PreparedImage, main
 from molq.lavas import request as wire
 from molq.lavas.config import BuildSettings, LavasConfig
 from molq.lavas.harbor import PIPELINE_PREFIX, Harbor, Refused, base_tag, parse
@@ -65,7 +57,6 @@ from molq.lavas.image_context import (
     check_dockerfile,
     context_digest,
     detail,
-    load_cluster,
     load_mirrors,
     locked,
     preferred_entry,
@@ -76,8 +67,6 @@ from molq.lavas.image_context import (
     write_json,
 )
 
-CLUSTER_ENV = "LAVAS_CLUSTER_FILE"
-PLATFORM = "linux/amd64"
 PROFILE_KEYS = {"context", "family"}
 _FAMILY = re.compile(r"[a-z0-9][a-z0-9-]{0,48}")
 _DENIED = {401, 403}
@@ -87,67 +76,49 @@ _SOURCE_EVIDENCE = (
 )
 
 
-# -- the preparer -------------------------------------------------------------------
+# -- the builder -------------------------------------------------------------------
 
 
-class LavasImagePreparer(ImagePreparer):
+class LavasImageBuilder(ImageBuilder):
     """Build digest-addressed images with Lavas ImageBuild.
 
     ``ImageRequest`` fields:
 
     - ``profile``: ``{"context": "<absolute directory with a Dockerfile>",
       "family": "<image family, [a-z0-9][a-z0-9-]{0,48}>"}``; nothing else.
-    - ``platform``: must be ``linux/amd64``.
-    - ``target``: optional; when given it must equal the cluster name.
     - ``lock``: optional ``details`` of an earlier :class:`PreparedImage`;
       when its target and context digest match and Harbor still maps the
       target tag to its digest, that image is returned without any build.
 
     Args:
-        cluster_file: molq cluster definition; default ``$LAVAS_CLUSTER_FILE``.
+        config: Lavas settings with an ``image_build`` section.
         sleep: Waits between build polls (tests replace it).
         clock: Monotonic clock of the build deadline.
     """
 
     def __init__(
         self,
-        cluster_file: str | None = None,
+        config: Mapping[str, Any],
         *,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self.cluster_file = cluster_file
+        super().__init__(config)
+        self.settings = LavasConfig.parse(config)
         self.sleep = sleep
         self.clock = clock
 
     # -- configuration and request -------------------------------------------------
 
+    def _configured(self) -> tuple[LavasConfig, BuildSettings]:
+        if self.settings.image_build is None:
+            raise refused("the image config has no image_build section")
+        return self.settings, self.settings.image_build
+
     def _setup(
         self, request: ImageRequest
     ) -> tuple[LavasConfig, BuildSettings, Harbor, Path, str]:
-        path = self.cluster_file or os.environ.get(CLUSTER_ENV)
-        if not path:
-            raise MolqError(
-                "IMAGE_PREPARER_UNAVAILABLE",
-                f"Set {CLUSTER_ENV} to the Lavas cluster definition file",
-            )
-        name, config = load_cluster(path)
-        if config.image_build is None:
-            raise MolqError(
-                "IMAGE_PREPARER_UNAVAILABLE",
-                "The Lavas cluster config has no image_build section",
-                path=path,
-            )
-        if request.target is not None and name is not None and request.target != name:
-            raise refused(
-                "ImageRequest.target names another cluster",
-                target=request.target,
-                cluster=name,
-            )
-        if request.platform != PLATFORM:
-            raise refused(
-                f"Lavas ImageBuild builds {PLATFORM} only", platform=request.platform
-            )
+        config, build = self._configured()
         profile = dict(request.profile)
         unknown = sorted(set(profile) - PROFILE_KEYS)
         if unknown:
@@ -163,7 +134,7 @@ class LavasImagePreparer(ImagePreparer):
         directory = Path(context).resolve()
         if not directory.is_dir():
             raise refused("build context is not a directory", context=context)
-        return config, config.image_build, Harbor(config), directory, family
+        return config, build, Harbor(config), directory, family
 
     # -- bases (willmat ``resolve_build_base`` / ``check_build_bases``) --------------
 
@@ -329,7 +300,7 @@ class LavasImagePreparer(ImagePreparer):
 
     # -- resolve -------------------------------------------------------------------
 
-    def resolve(self, reference: str, target: str | None = None) -> PreparedImage:
+    def resolve(self, reference: str) -> PreparedImage:
         """The digest a Harbor tag names now, read with the user's own account.
 
         A public tag is read from Harbor anonymously. A tag in a private
@@ -344,23 +315,7 @@ class LavasImagePreparer(ImagePreparer):
                 digest, ``IMAGE_BACKEND_UNAVAILABLE`` when Harbor or Lavas
                 cannot answer.
         """
-        path = self.cluster_file or os.environ.get(CLUSTER_ENV)
-        if not path:
-            raise MolqError(
-                "IMAGE_PREPARER_UNAVAILABLE",
-                f"Set {CLUSTER_ENV} to the Lavas cluster definition file",
-            )
-        name, config = load_cluster(path)
-        if config.image_build is None:
-            raise MolqError(
-                "IMAGE_PREPARER_UNAVAILABLE",
-                "The Lavas cluster config has no image_build section",
-                path=path,
-            )
-        if target is not None and name is not None and target != name:
-            raise refused(
-                "resolve target names another cluster", target=target, cluster=name
-            )
+        config, build = self._configured()
         harbor = Harbor(config)
         try:
             parsed = harbor.canonical(reference)
@@ -368,17 +323,14 @@ class LavasImagePreparer(ImagePreparer):
             raise refused(str(error), reference=reference) from None
         if parsed.digest is not None:
             return PreparedImage(
-                reference=parsed.pinned(parsed.digest),
+                reference=reference,
                 details={"source": "already pinned", "reference": reference},
             )
         tagged = parsed.tagged(str(parsed.tag))
         try:
             digest = harbor.digest(parsed)
         except HTTPFailure as error:
-            if (
-                error.status not in _DENIED
-                or not config.image_build.digest_from_build_log
-            ):
+            if error.status not in _DENIED or not build.digest_from_build_log:
                 raise unavailable(
                     "Harbor tag lookup failed", detail=detail(error)
                 ) from None
@@ -390,12 +342,11 @@ class LavasImagePreparer(ImagePreparer):
             if digest is None:
                 raise refused("Harbor has no such tag", reference=tagged)
             return PreparedImage(
-                reference=parsed.pinned(digest),
+                reference=f"{tagged}@{digest}",
                 details={"source": "harbor", "reference": tagged, "digest": digest},
             )
         lavas = ImageBuilds(config)
         lavas.require_owner()
-        build = config.image_build
         probe = lavas.resolve(
             tagged,
             timeout=build.resolve_timeout_seconds,
@@ -411,7 +362,7 @@ class LavasImagePreparer(ImagePreparer):
                 probe_build_id=probe["build_id"],
             )
         return PreparedImage(
-            reference=parsed.pinned(str(probe["digest"])),
+            reference=f"{tagged}@{probe['digest']}",
             details={
                 "source": "lavas resolve probe (Harbor read denied)",
                 "reference": tagged,
@@ -422,7 +373,7 @@ class LavasImagePreparer(ImagePreparer):
 
     # -- prepare -------------------------------------------------------------------
 
-    def prepare(self, request: ImageRequest) -> PreparedImage:
+    def build(self, request: ImageRequest) -> PreparedImage:
         """Build (or reuse) the image and return its Harbor digest reference."""
         plan = self._plan(request)
         config: LavasConfig = plan["_config"]
@@ -448,7 +399,6 @@ class LavasImagePreparer(ImagePreparer):
                     actual=current,
                     expected=record["image"],
                 )
-            self._register(config, record, receipt)
             return _prepared(record, receipt)
         record = self._wait(lavas, plan, record, receipt, config)
         return self._approve(lavas, harbor, plan, record, receipt, out)
@@ -475,7 +425,9 @@ class LavasImagePreparer(ImagePreparer):
             if receipt.get("image") != image:
                 return None
             details = {**dict(lock), "reused_lock": True, "target_check": "receipt"}
-            return PreparedImage(reference=image, details=details)
+            return PreparedImage(
+                reference=_named(plan["target"], image), details=details
+            )
         if current != image.rsplit("@", 1)[1]:
             raise MolqError(
                 "IMAGE_TARGET_CHANGED",
@@ -485,7 +437,8 @@ class LavasImagePreparer(ImagePreparer):
                 expected=image,
             )
         return PreparedImage(
-            reference=image, details={**dict(lock), "reused_lock": True}
+            reference=_named(plan["target"], image),
+            details={**dict(lock), "reused_lock": True},
         )
 
     def _reconcile(
@@ -582,33 +535,17 @@ class LavasImagePreparer(ImagePreparer):
         )
         write_json(out / "spec.json", body)
         write_json(receipt, {**record, "state": "create_requested"})
-        ledger = config.cpu_budget
-        owner = "image:" + plan["build_key"]
-        if ledger:
-            record["cpu_reservation"] = budget.acquire(
-                ledger, build.cpu, owner, kind=budget.IMAGE
-            )
-            write_json(receipt, {**record, "state": "create_requested"})
         try:
             created = lavas.create(body)
         except MolqError as error:
             if error.outcome == "not_applied" and not lavas.matching(
                 plan["name"], plan["target"], quiet=True
             ):
-                if ledger:
-                    budget.release(
-                        ledger,
-                        owner,
-                        "backend rejected; exact remote name and target absent",
-                        kind=budget.IMAGE,
-                    )
                 write_json(
                     receipt,
                     {**record, "state": "rejected_before_create", "error": error.kind},
                 )
             raise
-        if ledger:
-            budget.bind(ledger, owner, created["id"], kind=budget.IMAGE)
         record["id"] = created["id"]
         write_json(receipt, record)
         return record
@@ -649,13 +586,6 @@ class LavasImagePreparer(ImagePreparer):
                 record["remote_state"] = "IMAGE_BUILD_STATE_" + row["state"]
                 record["namespace"] = row["namespace"]
                 if row["state"] in wire.BUILD_TERMINAL:
-                    if config.cpu_budget:
-                        budget.release(
-                            config.cpu_budget,
-                            "image:" + plan["build_key"],
-                            "image build confirmed " + row["state"],
-                            kind=budget.IMAGE,
-                        )
                     write_json(receipt, record)
                     return record
                 write_json(receipt, record)
@@ -717,7 +647,6 @@ class LavasImagePreparer(ImagePreparer):
         record["image"] = target.pinned(digest)
         record["catalog_entry"] = {"image": record["image"], "tags": [plan["tag"]]}
         write_json(receipt, record)
-        self._register(plan["_config"], record, receipt)
         return _prepared(record, receipt)
 
     def _private_digest(
@@ -764,29 +693,6 @@ class LavasImagePreparer(ImagePreparer):
         )
         return str(probe["digest"])
 
-    @staticmethod
-    def _register(config: LavasConfig, record: dict[str, Any], receipt: Path) -> None:
-        """Add the approved image to the cluster's ``built_images`` registry."""
-        if not config.built_images:
-            return
-        try:
-            built.record(
-                config.built_images,
-                record["image"],
-                {
-                    "tag": record["target"],
-                    "build_id": record.get("id"),
-                    "receipt": str(receipt),
-                    "context_sha256": record.get("context_sha256"),
-                    "digest_source": record.get("digest_source"),
-                    "pushed_digest": record.get("pushed_digest"),
-                },
-            )
-        except built.Invalid as error:
-            raise MolqError(
-                "IMAGE_TARGET_CHANGED", str(error), image=record["image"]
-            ) from None
-
 
 # -- results -----------------------------------------------------------------------
 
@@ -797,6 +703,11 @@ def _public(plan: dict[str, Any]) -> dict[str, Any]:
         for k, v in plan.items()
         if not k.startswith("_") and k != "rendered_dockerfile"
     }
+
+
+def _named(target: str, image: str) -> str:
+    """``repo:tag@digest``: Lavas pulls by tag, and molq checks the digest."""
+    return target + "@" + image.rsplit("@", 1)[1]
 
 
 def _prepared(record: dict[str, Any], receipt: Path) -> PreparedImage:
@@ -823,4 +734,10 @@ def _prepared(record: dict[str, Any], receipt: Path) -> PreparedImage:
     }
     details["build_id"] = record.get("id")
     details["receipt"] = str(receipt)
-    return PreparedImage(reference=record["image"], details=details)
+    return PreparedImage(
+        reference=_named(record["target"], record["image"]), details=details
+    )
+
+
+if __name__ == "__main__":
+    main(LavasImageBuilder)

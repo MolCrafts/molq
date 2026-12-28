@@ -53,7 +53,7 @@ func (s *Service) fileBinding(name string) (map[string]any, transport.Transport,
 	if err != nil {
 		return nil, nil, err
 	}
-	return definition, transport.Create(clusterTransport(definition)), nil
+	return definition, s.runner(definition), nil
 }
 
 func scopedPath(ctx context.Context, runner transport.Transport, value map[string]any, key string) (string, error) {

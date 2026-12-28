@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -18,7 +19,7 @@ func TestGlobalEnvironmentRenderedOnceForManyUnits(t *testing.T) {
 	large := strings.Repeat("x", 500*1024)
 	units, children := make([]any, 256), make([]any, 256)
 	for i := range units {
-		id := itoa(i)
+		id := strconv.Itoa(i)
 		units[i] = map[string]any{"id": id, "command": map[string]any{"kind": "argv", "argv": []any{"true"}}}
 		children[i] = map[string]any{"kind": "unit", "ref": id}
 	}

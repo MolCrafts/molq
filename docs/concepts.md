@@ -20,8 +20,9 @@ when you want separate allocations. See [execution plans](jobs.md#execution-plan
 ## Where state lives
 
 The scheduler owns queue and accounting records. For local Shell jobs, target
-launch and exit receipts provide execution evidence. The registry stores cluster
-definitions; it does not copy job history into a database.
+launch and exit receipts provide execution evidence. When a job has ended, molq
+stores its end and its output in the registry for 3 days and removes its own
+files from the project. See [configuration](configuration.md#what-is-kept-and-for-how-long).
 
 A reference includes the native ID and its incarnation. Keep the whole reference:
 a bare Slurm or PBS number is insufficient to identify a molq job safely.

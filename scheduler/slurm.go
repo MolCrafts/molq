@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,34 +36,31 @@ func (s *Slurm) launch(unit map[string]any, payload string) (string, error) {
 	}
 	placement := mapAny(unit["placement"])
 	if intent["kind"] == "mpi" && s.cluster["launcher"] == "srun" {
-		ranks, _ := AsInt(intent["ranks"])
-		threads, ok := AsInt(intent["threads"])
+		ranks, _ := protocol.Int(intent["ranks"])
+		threads, ok := protocol.Int(intent["threads"])
 		if !ok {
 			threads = 1
 		}
-		return "srun --exclusive --ntasks=" + itoa(ranks) + " --cpus-per-task=" + itoa(threads) + " " + payload, nil
+		return "srun --exclusive --ntasks=" + strconv.Itoa(ranks) + " --cpus-per-task=" + strconv.Itoa(threads) + " " + payload, nil
 	}
 	if intent["kind"] == "direct" && len(placement) > 0 {
-		tasks, ok := AsInt(placement["tasks"])
+		tasks, ok := protocol.Int(placement["tasks"])
 		if !ok {
 			tasks = 1
 		}
 		if tasks != 1 {
 			return "", unsupported("Direct placement is exactly one task; use MPI for multiple ranks")
 		}
-		cpus, ok := AsInt(placement["cpus_per_task"])
+		cpus, ok := protocol.Int(placement["cpus_per_task"])
 		if !ok {
 			cpus = 1
 		}
-		return "srun --exclusive --ntasks=1 --cpus-per-task=" + itoa(cpus) + " " + payload, nil
+		return "srun --exclusive --ntasks=1 --cpus-per-task=" + strconv.Itoa(cpus) + " " + payload, nil
 	}
 	return s.core.launch(unit, payload)
 }
 
 func (s *Slurm) Validate(spec map[string]any) error {
-	if err := rejectContainer(spec, "slurm"); err != nil {
-		return err
-	}
 	if _, err := arrayIndices(spec); err != nil {
 		return err
 	}
@@ -73,7 +71,7 @@ func (s *Slurm) Validate(spec map[string]any) error {
 	if _, err := memoryMiB(resources); err != nil {
 		return err
 	}
-	nodes, ok := AsInt(resources["nodes"])
+	nodes, ok := protocol.Int(resources["nodes"])
 	if !ok {
 		if mapAny(spec["execution"])["watchdog"] != nil {
 			// Without --nodes Slurm may spread tasks over several nodes, and
@@ -109,29 +107,29 @@ func (s *Slurm) Validate(spec map[string]any) error {
 			}
 		}
 	}
-	tasks, hasTasks := AsInt(resources["tasks"])
+	tasks, hasTasks := protocol.Int(resources["tasks"])
 	if !hasTasks {
 		tasks = 1
 	}
 	if len(units) > 1 && !hasTasks {
 		return protocol.Fail("RESOURCE_REQUEST_INVALID", "Multi-unit batch execution requires an explicit task budget", nil)
 	}
-	cpus, hasCPUs := AsInt(resources["cpus_per_task"])
+	cpus, hasCPUs := protocol.Int(resources["cpus_per_task"])
 	if !hasCPUs {
 		cpus = 1
 	}
 	for _, item := range units {
 		launch := mapAny(mapAny(item)["launch"])
-		ranks, ok := AsInt(launch["ranks"])
+		ranks, ok := protocol.Int(launch["ranks"])
 		if !ok {
 			ranks = 1
 		}
-		threads, ok := AsInt(launch["threads"])
+		threads, ok := protocol.Int(launch["threads"])
 		if !ok {
 			threads = 1
 		}
 		placement := mapAny(mapAny(item)["placement"])
-		if placed, ok := AsInt(placement["cpus_per_task"]); ok && placed > cpus {
+		if placed, ok := protocol.Int(placement["cpus_per_task"]); ok && placed > cpus {
 			return protocol.Fail("EXECUTION_RESOURCE_CONFLICT", "Placement exceeds CPUs per allocation task", nil)
 		}
 		if ranks > tasks || threads > cpus {
@@ -191,8 +189,8 @@ func (s *Slurm) render(spec map[string]any, directives []string) (string, error)
 	}
 	resources, scheduling := mapAny(spec["resources"]), mapAny(spec["scheduling"])
 	for _, pair := range []struct{ field, flag string }{{"nodes", "nodes"}, {"tasks", "ntasks"}, {"cpus_per_task", "cpus-per-task"}} {
-		if value, ok := AsInt(resources[pair.field]); ok {
-			directives = append(directives, "--"+pair.flag+"="+itoa(value))
+		if value, ok := protocol.Int(resources[pair.field]); ok {
+			directives = append(directives, "--"+pair.flag+"="+strconv.Itoa(value))
 		}
 	}
 	if memory, err := memoryMiB(resources); err != nil {
@@ -200,8 +198,8 @@ func (s *Slurm) render(spec map[string]any, directives []string) (string, error)
 	} else if memory != "" {
 		directives = append(directives, "--mem="+memory+"M")
 	}
-	if seconds, ok := AsInt(resources["time_limit_seconds"]); ok {
-		directives = append(directives, "--time="+itoa(seconds/3600)+":"+two(seconds%3600/60)+":"+two(seconds%60))
+	if seconds, ok := protocol.Int(resources["time_limit_seconds"]); ok {
+		directives = append(directives, "--time="+strconv.Itoa(seconds/3600)+":"+two(seconds%3600/60)+":"+two(seconds%60))
 	}
 	name := stringField(scheduling["name"])
 	if name == "" {
@@ -219,20 +217,20 @@ func (s *Slurm) render(spec map[string]any, directives []string) (string, error)
 			directives = append(directives, "--"+pair.flag+"="+value)
 		}
 	}
-	if priority, ok := AsInt(scheduling["priority"]); ok {
-		directives = append(directives, "--priority="+itoa(priority))
+	if priority, ok := protocol.Int(scheduling["priority"]); ok {
+		directives = append(directives, "--priority="+strconv.Itoa(priority))
 	}
 	if scheduling["exclusive"] == true {
 		directives = append(directives, "--exclusive")
 	}
 	for _, item := range anySlice(resources["accelerators"]) {
 		acc := mapAny(item)
-		quantity, _ := AsInt(acc["quantity"])
+		quantity, _ := protocol.Int(acc["quantity"])
 		if acc["kind"] == "nvidia_mps" {
-			directives = append(directives, "--gres=mps:"+itoa(quantity))
+			directives = append(directives, "--gres=mps:"+strconv.Itoa(quantity))
 			continue
 		}
-		resource := itoa(quantity)
+		resource := strconv.Itoa(quantity)
 		if model, ok := acc["model"].(string); ok && model != "" {
 			resource = model + ":" + resource
 		}
@@ -320,7 +318,7 @@ func (s *Slurm) QueryMany(ctx context.Context, ids []string, _ string) (map[stri
 			return nil, err
 		}
 		stderr, _ := item.Context["stderr"].(string)
-		code, _ := AsInt(item.Context["returncode"])
+		code, _ := protocol.Int(item.Context["returncode"])
 		if code != 1 || !strings.Contains(stderr, "Invalid job id specified") {
 			return nil, err
 		}
@@ -433,8 +431,8 @@ func (s *Slurm) parse(text, source string) (map[string]Job, error) {
 			}
 			if source == "accounting" && previous.Workdir != nil && job.Workdir != nil &&
 				*previous.Workdir == *job.Workdir && project != "" {
-				old, oldOK := AsInt(previous.NativeDiagnostic["restart_cnt"])
-				next, nextOK := AsInt(job.NativeDiagnostic["restart_cnt"])
+				old, oldOK := protocol.Int(previous.NativeDiagnostic["restart_cnt"])
+				next, nextOK := protocol.Int(job.NativeDiagnostic["restart_cnt"])
 				if oldOK && nextOK {
 					if next > old && job.Incarnation > previous.Incarnation {
 						out[job.NativeID] = job
@@ -621,7 +619,7 @@ func slurmNumber(value any) *int {
 		}
 		value = object["number"]
 	}
-	number, ok := AsInt(value)
+	number, ok := protocol.Int(value)
 	if !ok {
 		return nil
 	}
@@ -649,9 +647,9 @@ func prefix(flag string, lines []string) string {
 
 func two(value int) string {
 	if value < 10 {
-		return "0" + itoa(value)
+		return "0" + strconv.Itoa(value)
 	}
-	return itoa(value)
+	return strconv.Itoa(value)
 }
 
 func firstString(value any) string {
@@ -680,11 +678,11 @@ func stringField(value any) string {
 	case json.Number:
 		return item.String()
 	case float64:
-		return itoa(int(item))
+		return strconv.Itoa(int(item))
 	case int:
-		return itoa(item)
+		return strconv.Itoa(item)
 	case int64:
-		return itoa(int(item))
+		return strconv.Itoa(int(item))
 	default:
 		return ""
 	}

@@ -26,9 +26,6 @@ func NewLSF(target transport.Transport, cluster map[string]any) *LSF {
 }
 
 func (l *LSF) Validate(spec map[string]any) error {
-	if err := rejectContainer(spec, "lsf"); err != nil {
-		return err
-	}
 	if err := l.validate(spec); err != nil {
 		return err
 	}
@@ -52,7 +49,7 @@ func (l *LSF) Validate(spec map[string]any) error {
 		}
 	}
 	if len(anySlice(mapAny(spec["execution"])["units"])) > 1 {
-		if _, ok := AsInt(resources["tasks"]); !ok {
+		if _, ok := protocol.Int(resources["tasks"]); !ok {
 			return protocol.Fail("RESOURCE_REQUEST_INVALID", "Multi-unit batch execution requires explicit tasks", nil)
 		}
 	}
@@ -66,19 +63,19 @@ func (l *LSF) Render(spec map[string]any, directory string) (string, error) {
 	resources, scheduling := mapAny(spec["resources"]), mapAny(spec["scheduling"])
 	directives := []string{
 		"-cwd " + quote(directory), "-o " + quote(path.Join(directory, "stdout")), "-e " + quote(path.Join(directory, "stderr")),
-		"-n " + itoa(defaultInt(resources["tasks"], 1)), `-R "span[hosts=1]"`,
+		"-n " + strconv.Itoa(defaultInt(resources["tasks"], 1)), `-R "span[hosts=1]"`,
 	}
-	if seconds, ok := AsInt(resources["time_limit_seconds"]); ok {
+	if seconds, ok := protocol.Int(resources["time_limit_seconds"]); ok {
 		minutes := (seconds + 59) / 60
-		directives = append(directives, "-W "+itoa(minutes/60)+":"+two(minutes%60))
+		directives = append(directives, "-W "+strconv.Itoa(minutes/60)+":"+two(minutes%60))
 	}
 	for _, pair := range []struct{ field, flag string }{{"name", "J"}, {"partition", "q"}, {"account", "P"}} {
 		if value, ok := scheduling[pair.field].(string); ok && value != "" {
 			directives = append(directives, "-"+pair.flag+" "+value)
 		}
 	}
-	if priority, ok := AsInt(scheduling["priority"]); ok {
-		directives = append(directives, "-sp "+itoa(priority))
+	if priority, ok := protocol.Int(scheduling["priority"]); ok {
+		directives = append(directives, "-sp "+strconv.Itoa(priority))
 	}
 	if scheduling["exclusive"] == true {
 		directives = append(directives, "-x")
@@ -195,7 +192,7 @@ func parseLSF(text string) (map[string]Job, error) {
 			if number, err := strconv.Atoi(text); err == nil {
 				code = &number
 			}
-		} else if number, ok := AsInt(row["EXIT_CODE"]); ok {
+		} else if number, ok := protocol.Int(row["EXIT_CODE"]); ok {
 			code = &number
 		}
 		output := stringField(row["OUTPUT_FILE"])

@@ -11,8 +11,8 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// File is the on-disk configuration. settings and presets are preserved for
-// later serve-owned validation; this loader records the fields needed to start.
+// File is what a process needs before it can ask serve anything. Everything
+// else is kept in the registry.
 type File struct {
 	Serve struct {
 		Host  string `json:"host" yaml:"host"`
@@ -30,6 +30,9 @@ type File struct {
 			NerveEndpoint string   `json:"nerve_endpoint" yaml:"nerve_endpoint"`
 		} `json:"watch" yaml:"watch"`
 	} `json:"client" yaml:"client"`
+	Settings any `json:"settings" yaml:"settings"`
+	Presets  any `json:"presets" yaml:"presets"`
+	Projects any `json:"projects" yaml:"projects"`
 }
 
 // DefaultPath is the configuration file used when --config is omitted.
@@ -62,6 +65,11 @@ func Load(path string) (File, error) {
 	}
 	if err != nil {
 		return File{}, protocol.Fail("INVALID_INPUT", "Cannot read configuration file", map[string]any{"path": path})
+	}
+	if file.Settings != nil || file.Presets != nil || file.Projects != nil {
+		return File{}, protocol.Fail("INVALID_INPUT",
+			"settings, presets and projects are kept in the registry; set them with config.set, presets.set and projects.set, then remove them from this file",
+			map[string]any{"path": path})
 	}
 	return file, nil
 }

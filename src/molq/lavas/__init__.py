@@ -1,1 +1,1 @@
-"""Lavas external Scheduler for molq, run as ``molq-scheduler-lavas``."""
+"""Lavas for molq: open and close a devbox, and build images."""

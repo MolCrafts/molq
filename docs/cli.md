@@ -75,6 +75,18 @@ for site-specific scheduling and container requirements.
 [quickstart](getting-started.md#command-line) shows how to extract it.
 Wait timeouts and intervals are in seconds.
 
+## Images
+
+```sh
+molq image plan gpu-box --profile @profile.json
+molq image build gpu-box --profile @profile.json
+molq image resolve gpu-box registry.site/me/task:3
+```
+
+These run the [image program](programs.md#image) of the cluster on this computer.
+`job submit --image REFERENCE` runs an argv command in
+[an image of its own](jobs.md#an-image-of-its-own).
+
 ## Queue and history
 
 ```sh
@@ -85,20 +97,14 @@ molq job observe hpc
 molq job queue-wait hpc --since 2026-12-01T00:00:00Z
 molq watch --cluster hpc --interval 5
 molq job requeue --ref @ref.json
-molq job connect --ref @ref.json
-molq job ssh --ref @ref.json [-- COMMAND...]
 ```
-
-`job ssh` runs system ssh to a running allocation and exits with ssh's status;
-see [interactive allocations](jobs.md#interactive-allocations).
 
 `--state` is repeatable. Slurm range history accepts `--since` and `--until` as
 RFC3339 timestamps and filters completion time in `[since, until)`; the default
 window is 24 hours. `--refs` takes a JSON array and excludes range filters.
 See [monitoring](monitoring.md) for coverage and cursor semantics.
 For Shell, pass `--project-root PATH` to `job list`, `job observe`, and
-`watch`. See [legacy maintenance](configuration.md#layout-upgrade-and-legacy-maintenance)
-to inspect old archives.
+`watch`.
 
 `job queue-wait CLUSTER [--since TIME] [--until TIME]` summarizes how long your
 jobs waited, grouped by native partition, account and QoS. It reports
@@ -129,7 +135,6 @@ molq ping
 molq health
 molq doctor
 molq discover
-molq rpc config.reload
 ```
 
 `ping`, `health`, and `doctor` do not submit work. `rpc METHOD --params` accepts

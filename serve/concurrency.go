@@ -15,8 +15,14 @@ const batchConcurrency = 8
 func runBatches(count int, execute func(int)) {
 	var next atomic.Int64
 	var workers sync.WaitGroup
+	var failure atomic.Pointer[any]
 	for range min(count, batchConcurrency) {
 		workers.Go(func() {
+			defer func() {
+				if cause := recover(); cause != nil {
+					failure.Store(&cause)
+				}
+			}()
 			for {
 				index := int(next.Add(1)) - 1
 				if index >= count {
@@ -27,6 +33,9 @@ func runBatches(count int, execute func(int)) {
 		})
 	}
 	workers.Wait()
+	if cause := failure.Load(); cause != nil {
+		panic(*cause) // In the caller, which reports it.
+	}
 }
 
 func (s *Service) acquire(ctx context.Context, id string) (func(), error) {

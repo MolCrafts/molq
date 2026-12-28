@@ -11,7 +11,7 @@ from molq.protocol import contract
 from molq.protocol.types import JobsHistoryParams1, JobSnapshot
 
 
-def test_no_service_submit_wait_restart_and_no_job_tables(tmp_path):
+def test_no_service_submit_wait_restart(tmp_path):
     registry = tmp_path / "registry.db"
     with Molq(registry=registry) as mq:
         mq.clusters.register(name="local", scheduler="shell")
@@ -33,7 +33,7 @@ def test_no_service_submit_wait_restart_and_no_job_tables(tmp_path):
             r[0]
             for r in db.execute("select name from sqlite_master where type='table'")
         }
-    assert tables == {"schema_meta", "clusters", "submission_operations"}
+    assert tables == {"settings", "clusters", "machines", "jobs", "job_output"}
 
 
 def test_unknown_cluster_is_not_local(tmp_path):
@@ -94,12 +94,3 @@ def test_contract_and_runtime_have_no_independent_protocol_version(tmp_path):
         assert hello["release"] == "0.9.0"
         assert hello["registry_id"]
         assert not {"version", "protocol_version", "schema_version"} & hello.keys()
-
-
-def test_legacy_archive_maintenance_is_explicit(tmp_path):
-    methods = contract()["methods"]
-    assert "jobs.purge" not in methods
-    assert "maintenance.prune" in methods
-    with Molq(registry=tmp_path / "registry.db") as mq:
-        mq.clusters.register(name="local", scheduler="shell")
-        assert mq.rpc("maintenance.inspect", cluster="local") == {"entries": []}

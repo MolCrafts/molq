@@ -47,11 +47,3 @@ func TestMain(m *testing.M) {
 	os.RemoveAll(root)
 	os.Exit(code)
 }
-
-func TestExternalSchedulerKindsHaveDocumentedExitCodes(t *testing.T) {
-	for kind, want := range map[string]int{"SCHEDULER_TIMEOUT": 6, "SCHEDULER_CONTRACT_MISMATCH": 5} {
-		if got := exitCode(kind); got != want {
-			t.Errorf("exitCode(%s) = %d, want %d", kind, got, want)
-		}
-	}
-}

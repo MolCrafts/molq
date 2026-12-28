@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path"
+	"reflect"
 	"strings"
 	"time"
 
@@ -22,12 +23,16 @@ type location struct {
 	root      string
 }
 
-func (l location) ssh() bool { return l.transport["kind"] == "ssh" }
+// far returns the Transport of a location on another machine, or nil.
+func (l location) far() transport.Remote {
+	remote, _ := transport.Create(l.transport).(transport.Remote)
+	return remote
+}
 
 // operand spells the location the way rsync reads it from the side that runs.
 func (l location) operand(remote bool) string {
 	if remote {
-		return stringField(l.transport["alias"]) + ":" + l.path
+		return l.far().Destination() + ":" + l.path
 	}
 	if l.path == "" {
 		return "."
@@ -82,7 +87,7 @@ func (s *Service) transfer(ctx context.Context, params map[string]any) (any, err
 		}
 	}
 	deadline := transferTimeout
-	if seconds, ok := asInt(params["timeout_seconds"]); ok {
+	if seconds, ok := protocol.Int(params["timeout_seconds"]); ok {
 		deadline = time.Duration(seconds) * time.Second
 	}
 	result, err := runner.Run(ctx, args, deadline, nil, false)
@@ -101,8 +106,8 @@ func (s *Service) transfer(ctx context.Context, params map[string]any) (any, err
 }
 
 // transferRoute chooses the side that runs rsync. One shared host runs it
-// there with plain paths; otherwise the serve host runs it and names the SSH
-// side by alias, as rsync itself allows exactly one remote side. The returned
+// there with plain paths; otherwise the serve host runs it and names the other
+// side by its destination, as rsync itself allows exactly one remote side. The returned
 // rsh options must precede the operand separator.
 func transferRoute(sources []location, destination location) (transport.Transport, []string, []string, error) {
 	operands := make([]string, 0, len(sources)+1)
@@ -115,30 +120,30 @@ func transferRoute(sources []location, destination location) (transport.Transpor
 		}
 		return transport.Create(sources[0].transport), nil, append(operands, destination.operand(false)), nil
 	}
-	if sources[0].ssh() && destination.ssh() {
-		return nil, nil, nil, protocol.Fail("TRANSFER_UNSUPPORTED", "Two distinct SSH targets require explicit staging; no remote alias guessing", nil)
+	remote := sources[0].far()
+	fetch := remote != nil
+	if !fetch {
+		remote = destination.far()
+	} else if destination.far() != nil {
+		return nil, nil, nil, protocol.Fail("TRANSFER_UNSUPPORTED", "Two distinct remote targets require explicit staging; no remote alias guessing", nil)
 	}
 	// Older rsync clients pass remote operands through the login shell.
 	// A scoped operand must not expand into paths the scope check never saw.
 	for _, item := range append(append([]location{}, sources...), destination) {
-		if item.ssh() && item.root != "" && strings.ContainsAny(item.path, " \t\r\n*?[]\\'\"$`;&|<>(){}!#~") {
-			return nil, nil, nil, protocol.Fail("INVALID_INPUT", "Scoped SSH transfer requires a literal shell-safe path", nil)
+		if item.far() != nil && item.root != "" && strings.ContainsAny(item.path, " \t\r\n*?[]\\'\"$`;&|<>(){}!#~") {
+			return nil, nil, nil, protocol.Fail("INVALID_INPUT", "Scoped remote transfer requires a literal shell-safe path", nil)
 		}
 	}
 	for _, source := range sources {
-		operands = append(operands, source.operand(source.ssh()))
+		operands = append(operands, source.operand(fetch))
 	}
-	operands = append(operands, destination.operand(destination.ssh()))
-	alias := stringField(destination.transport["alias"])
-	if sources[0].ssh() {
-		alias = stringField(sources[0].transport["alias"])
-	}
-	sshArgs, err := transport.SSHCommand(alias)
+	operands = append(operands, destination.operand(!fetch))
+	shell, err := remote.Command()
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	quoted := make([]string, len(sshArgs))
-	for i, word := range sshArgs {
+	quoted := make([]string, len(shell))
+	for i, word := range shell {
 		quoted[i] = "'" + strings.ReplaceAll(word, "'", "'\"'\"'") + "'"
 	}
 	return transport.Local{}, []string{"--rsh=" + strings.Join(quoted, " ")}, operands, nil
@@ -164,10 +169,13 @@ func (s *Service) location(ctx context.Context, value map[string]any) (location,
 	if err != nil {
 		return location{}, err
 	}
-	binding := clusterTransport(cluster)
-	if binding["kind"] == "none" {
-		return location{}, protocol.Fail("TRANSPORT_UNAVAILABLE", "This cluster has no serve-side target transport", map[string]any{
-			"cluster": name, "transport": "none", "dispatched": false,
+	binding, err := s.binding(ctx, cluster)
+	if err != nil {
+		return location{}, err
+	}
+	if _, none := transport.Create(binding).(transport.None); none {
+		return location{}, protocol.Fail("TRANSPORT_UNAVAILABLE", "Unknown transport of this Cluster", map[string]any{
+			"cluster": name, "transport": binding["kind"], "dispatched": false,
 		})
 	}
 	resolved, err := clusterPath(binding, requested)
@@ -181,7 +189,7 @@ func (s *Service) location(ctx context.Context, value map[string]any) (location,
 // clusterPath makes a local-transport path absolute against the serve user's
 // home, the directory an SSH login would start in.
 func clusterPath(binding map[string]any, requested string) (string, error) {
-	if binding["kind"] == "ssh" || strings.HasPrefix(requested, "/") {
+	if binding["kind"] != "local" || strings.HasPrefix(requested, "/") {
 		return requested, nil
 	}
 	home, err := os.UserHomeDir()
@@ -216,17 +224,18 @@ func (s *Service) acquireTransfer(ctx context.Context, source, destination locat
 	return func() {}, nil
 }
 
+// clusterTransport is the Transport a Cluster is registered with. A lifecycle
+// stands for one: its machine has an address only while it is open (binding).
 func clusterTransport(cluster map[string]any) map[string]any {
-	binding := mapValue(cluster["transport"])
-	if binding["kind"] == "ssh" {
-		return binding
+	if hasLifecycle(cluster) {
+		return map[string]any{"kind": "lifecycle"}
 	}
-	if binding["kind"] == "none" {
-		return map[string]any{"kind": "none"}
+	if binding := mapValue(cluster["transport"]); len(binding) > 0 {
+		return binding
 	}
 	return map[string]any{"kind": "local"}
 }
 
 func sameTransport(left, right map[string]any) bool {
-	return left["kind"] == right["kind"] && left["alias"] == right["alias"]
+	return reflect.DeepEqual(left, right)
 }

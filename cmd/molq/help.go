@@ -29,6 +29,7 @@ Clusters:
   molq cluster get CLUSTER
   molq cluster register --definition JSON
   molq cluster update CLUSTER --definition JSON --revision N
+  molq cluster close CLUSTER
   molq cluster remove CLUSTER --revision N
 
 Jobs:
@@ -40,7 +41,6 @@ Jobs:
   molq job history CLUSTER
   molq job observe CLUSTER
   molq job cancel --ref JSON
-  molq job ssh --ref JSON
   molq job logs --ref JSON
   molq job wait --ref JSON
   molq job queue-wait CLUSTER [--since TIME] [--until TIME]
@@ -97,12 +97,24 @@ var commandHelp = map[string]string{
   molq cluster get CLUSTER
   molq cluster register --definition JSON
   molq cluster update CLUSTER --definition JSON --revision N
+  molq cluster close CLUSTER
   molq cluster remove CLUSTER --revision N
 
   A cluster is a destination, not an SSH host. CLUSTER is a name or id.
   --definition is a cluster object, or @file. update and remove require the
   revision you last read. On a terminal, list prints a table; --json prints
-  the JSON object.`,
+  the JSON object.
+  With a lifecycle, molq opens the cluster's machine when a job is submitted,
+  runs every job on it and closes it when it has been idle. list and get show
+  its state. close closes it now; it refuses while jobs are unfinished.`,
+	"image": `molq image plan CLUSTER --profile JSON [--lock JSON]
+  molq image build CLUSTER --profile JSON [--lock JSON]
+  molq image resolve CLUSTER REFERENCE
+
+  Make an image that jobs can name as execution.container.image. The program in
+  the cluster's "image" does it, on this computer; it defines what a profile is.
+  plan builds nothing. resolve gives the digest that a tag names now. The answer
+  has the reference and details; pass details as --lock to get the same image.`,
 	"job": `molq job submit CLUSTER --project-root PATH [--preset NAME]... -- ARGV
   molq job submit CLUSTER --project-root PATH [--preset NAME]... --spec JSON [--request-key KEY]
   molq job preview CLUSTER --project-root PATH [--preset NAME]... [--spec JSON | -- ARGV]
@@ -113,8 +125,6 @@ var commandHelp = map[string]string{
   molq job observe CLUSTER [--project-root PATH] [--cursor TOKEN]
   molq job cancel --ref JSON [--request-key KEY]
   molq job requeue --ref JSON
-  molq job connect --ref JSON
-  molq job ssh --ref JSON [-- COMMAND...]
   molq job logs --ref JSON [--stream stdout|stderr|gpu|watchdog] [--offset N] [--limit N]
   molq job wait --ref JSON [--timeout SECONDS] [--interval SECONDS]
   molq job queue-wait CLUSTER [--since TIME] [--until TIME]
@@ -123,7 +133,8 @@ var commandHelp = map[string]string{
   --state may be repeated. On a terminal, list prints a table; --json prints
   the JSON object. In argv mode, optional scheduling flags are --name,
   --comment, --partition and --account. Resource flags are --nodes, --tasks,
-  --cpus-per-task, --memory-bytes and --time-limit-seconds. --gpu-watchdog
+  --cpus-per-task, --memory-bytes and --time-limit-seconds. --image REFERENCE
+  gives the job a machine of its own with that image. --gpu-watchdog
   JSON samples GPU utilization beside the command ({} takes the defaults;
   fields: interval_seconds, grace_seconds, idle_below_percent, idle_seconds,
   action record|terminate; terminate needs a gpu accelerator, Slurm needs
@@ -140,12 +151,7 @@ var commandHelp = map[string]string{
   merged spec and an applied object naming the project binding and presets.
   queue-wait groups your own jobs by native partition, account and QoS and
   reports how long they waited (default window: the last 24 hours) plus what
-  is pending now. It reports evidence only; molq never changes a request.
-  connect prints the SSH destination of a running allocation; ssh runs system
-  ssh to it in this terminal and exits with ssh's status. Keys, known hosts
-  and other options come from your ~/.ssh/config. Submit a long-running job
-  (for example -- sleep infinity) to hold an allocation for interactive work,
-  and cancel it to release the allocation.`,
+  is pending now. It reports evidence only; molq never changes a request.`,
 	"preset": `molq preset list
   molq preset get NAME
   molq preset set NAME --value JSON

@@ -24,7 +24,6 @@ from collections.abc import Callable
 from typing import Any
 
 from molq.errors import MolqError
-from molq.lavas import budget
 from molq.lavas import request as wire
 from molq.lavas.config import LavasConfig
 from molq.lavas.http import (
@@ -218,9 +217,7 @@ class ImageBuilds:
 
         Returns ``{"digest", "build_id", "name", "cancel_settled"}``;
         ``digest`` is ``None`` when the log named none or several. The probe
-        build is always cancelled until it stays terminal (:meth:`settle`);
-        its CPU reservation is released only then (else it stays bound for
-        willmat's reaper).
+        build is always cancelled until it stays terminal (:meth:`settle`).
         """
         build = self.config.image_build
         assert build is not None
@@ -242,17 +239,7 @@ class ImageBuilds:
             comment=f"molq: resolve the digest of {reference}; fails on purpose, "
             "nothing pushed",
         )
-        ledger, owner = self.config.cpu_budget, "image-resolve:" + stamp
-        if ledger:
-            budget.acquire(ledger, build.cpu, owner, kind=budget.IMAGE)
-        try:
-            row = self.create(body)
-        except MolqError as error:
-            if ledger and error.outcome == "not_applied":
-                budget.release(ledger, owner, "resolve probe not created", budget.IMAGE)
-            raise
-        if ledger:
-            budget.bind(ledger, owner, row["id"], kind=budget.IMAGE)
+        row = self.create(body)
         found: set[str] = set()
         start = clock()
         try:
@@ -265,13 +252,6 @@ class ImageBuilds:
                 sleep(poll)
         finally:
             settled = self.settle(row["id"], poll=poll, sleep=sleep)
-            if ledger and settled is not None:
-                budget.release(
-                    ledger,
-                    owner,
-                    "resolve probe confirmed " + settled,
-                    kind=budget.IMAGE,
-                )
         digest = found.pop() if len(found) == 1 else None
         return {
             "digest": digest,
@@ -293,8 +273,7 @@ class ImageBuilds:
 
         Lavas re-runs a failed build, which can move a just-cancelled probe
         back to ``PENDING`` (observed live): it is cancelled again. Returns the
-        terminal state, or ``None`` when it never held (the reservation then
-        stays bound for willmat's reaper).
+        terminal state, or ``None`` when it never held.
         """
         self.cancel(build_id)
         stable = 0

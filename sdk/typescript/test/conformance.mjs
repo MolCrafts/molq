@@ -1,10 +1,14 @@
-import test from 'node:test';
+import test, {after} from 'node:test';
+import {mkdtempSync, rmSync} from 'node:fs';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {StdioWire} from '../dist/node.js';
 import {Molq,methods,MolqError,HttpWire,submit as browserSubmit,JobSpec} from '../dist/index.js';
+// The real home has the configuration and the service of this machine.
+process.env.HOME = mkdtempSync(join(tmpdir(), 'molq-home-'));
+after(() => rmSync(process.env.HOME, {recursive: true, force: true}));
 
 test('Native TS client uses the same Runtime and schema',async()=>{
   const temp=await mkdtemp(join(tmpdir(),'molq-ts-'));

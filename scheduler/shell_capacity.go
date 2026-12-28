@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"math/big"
+	"strconv"
 	"strings"
 
 	"github.com/MolCrafts/molq/protocol"
@@ -16,16 +17,20 @@ import (
 //
 //	w.<n>  waiting:  pid, process start, cpus, memory, run directory
 //	r.<n>  running:  pid, process start, cpu list, memory, run directory
+//	g.<n>  the GPUs of a running job that asked for some, as indices
 //	p.<n>  the pipe a waiting job sleeps on
 //
-// Tickets are served in order. A job that starts or ends wakes the first one
+// <n> starts with the priority, highest first, then counts up, so tickets are
+// served in the order of their names. A job that starts or ends wakes the first one
 // waiting; the two-second timeout only covers jobs that were killed. A ticket
 // whose process is gone counts for nothing. A job gets CPUs of its own
 // (taskset), on one NUMA node when one has enough, so nproc tells a build tool
 // the truth and timings do not disturb each other. With "bind": false the CPUs
 // are only counted ("+<count>" in place of the list) and every job may use the
-// whole machine. Memory is counted, not enforced. The run directory gets one more
-// receipt, allocation: submission time, start time and CPU list ("-" while
+// whole machine. Memory is counted, not enforced. A target
+// that declares GPUs gives each job whole ones of its own, named in
+// CUDA_VISIBLE_DEVICES, which is empty for a job that asked for none. The run
+// directory gets one more receipt, allocation: submission time, start time and CPU list ("-" while
 // waiting) and the job name.
 const capacityFunctions = `molq_ticket= molq_limit_pid=
 molq_ticks() {
@@ -71,8 +76,8 @@ molq_wake() {
   done 2>/dev/null
 }
 molq_allocate() {
-  local want=$1 memory=$2 limit=$3 memory_limit=$4 state=$5 bind=$6 submitted name ticks number allowed
-  local other pid start cpus bytes used used_count used_memory list first
+  local want=$1 memory=$2 limit=$3 memory_limit=$4 state=$5 bind=$6 want_gpus=$7 gpu_limit=$8 rank=$9 submitted name ticks number allowed
+  local other pid start cpus bytes used used_count used_memory list first used_gpus gpus index
   local -a running part
   command -v flock >/dev/null && command -v taskset >/dev/null && [ -r /proc/self/stat ] ||
     molq_refuse "a Shell capacity needs Linux with flock and taskset (util-linux) on the target"
@@ -86,7 +91,7 @@ molq_allocate() {
     number=0
     [ ! -f "$state/next" ] || read -r number < "$state/next"
     printf '%s\n' "$((number + 1))" > "$state/next"
-    printf -v number '%012d' "$number"
+    printf -v number '%07d%012d' "$rank" "$number"
     mkfifo -- "$state/p.$number"
     molq_ticket=$state/w.$number
     printf '%s %s %s %s %s\n' "$$" "$ticks" "$want" "$memory" "$PWD" > "$molq_ticket"
@@ -100,14 +105,15 @@ molq_allocate() {
     done 2>/dev/null
     if [ "$first" = "$molq_ticket" ]; then
       # Reading the topology takes seconds on a large machine, so one job reads it for all.
-      if [ ! -s "$state/topology" ]; then
+      if [ "$bind" != 0 ] && [ ! -s "$state/topology" ]; then
         lscpu -p=CPU,CORE,NODE > "$state/topology.tmp" && mv -f -- "$state/topology.tmp" "$state/topology" ||
           molq_refuse "lscpu failed"
       fi
-      used= used_count=0 used_memory=0
+      used= used_count=0 used_memory=0 used_gpus=,
       for other in "$state"/r.*; do
         read -r pid start cpus bytes list < "$other" || continue
-        if ! molq_alive "$pid" "$start"; then rm -f -- "$other"; continue; fi
+        if ! molq_alive "$pid" "$start"; then rm -f -- "$other" "$state/g.${other##*.}"; continue; fi
+        [ ! -f "$state/g.${other##*.}" ] || used_gpus=$used_gpus$(cat -- "$state/g.${other##*.}"),
         used_memory=$((used_memory + bytes))
         case $cpus in
         +*) used_count=$((used_count + ${cpus#+})) ;;
@@ -117,7 +123,11 @@ molq_allocate() {
           ;;
         esac
       done 2>/dev/null
-      if [ "$((used_count + want))" -le "$limit" ] && { [ "$memory_limit" -eq 0 ] || [ "$((used_memory + memory))" -le "$memory_limit" ]; } &&
+      gpus= index=0
+      for ((other = want_gpus; other > 0 && index < gpu_limit; index++)); do
+        case $used_gpus in *",$index,"*) ;; *) gpus=${gpus:+$gpus,}$index other=$((other - 1)) ;; esac
+      done
+      if [ "$other" -eq 0 ] && [ "$((used_count + want))" -le "$limit" ] && { [ "$memory_limit" -eq 0 ] || [ "$((used_memory + memory))" -le "$memory_limit" ]; } &&
         if [ "$bind" = 0 ]; then list=+$want; else list=$({ printf '%s\n' "$allowed"; cat -- "$state/topology"; } | molq_pick_cpus "$want" "$used"); fi; then
         break
       fi
@@ -125,12 +135,14 @@ molq_allocate() {
     read -r -t 2 -u 8 other
   done
   # The new ticket is complete before the next job in line can look.
+  [ -z "$gpus" ] || printf '%s\n' "$gpus" > "$state/g.$number" || molq_refuse "cannot record the GPUs"
   printf '%s %s %s %s %s\n' "$$" "$ticks" "$list" "$memory" "$PWD" > "$state/.r.$number" && mv -f -- "$state/.r.$number" "$state/r.$number" ||
     molq_refuse "cannot record the allocation"
   exec 8<&-
   rm -f -- "$molq_ticket" "$state/p.$number"
   molq_ticket=$state/r.$number
   molq_wake
+  [ "$gpu_limit" -eq 0 ] || export CUDA_VISIBLE_DEVICES=$gpus
   [ "$bind" = 0 ] || taskset -pc "$list" "$$" >/dev/null || molq_refuse "cannot bind to CPUs $list"
   printf '%s %s %s %s\n' "$submitted" "$(date +%s)" "$list" "$name" > allocation.tmp && mv -f -- allocation.tmp allocation
 }
@@ -138,7 +150,7 @@ molq_release() {
   # The limiter goes before its sleep, so the sleep ending is never taken for the limit.
   [ -z "$molq_limit_pid" ] || kill -KILL "$molq_limit_pid" $(ps -A -o pid=,ppid= | awk -v parent="$molq_limit_pid" '$2 == parent { print $1 }') 2>/dev/null
   [ -n "$molq_ticket" ] || return
-  rm -f -- "$molq_ticket" "${molq_ticket%/*}/p.${molq_ticket##*.}"
+  rm -f -- "$molq_ticket" "${molq_ticket%/*}/p.${molq_ticket##*.}" "${molq_ticket%/*}/g.${molq_ticket##*.}"
   molq_wake
 }
 molq_limit() {
@@ -155,10 +167,13 @@ molq_limit() {
 }
 `
 
+// maxPriority is the contract's largest scheduling.priority.
+const maxPriority = 1000000
+
 // capacity returns the CPUs and memory a Shell target shares, or false.
 func (s *Shell) capacity() (cpus int, memory *big.Int, ok bool) {
 	declared := mapAny(s.cluster["capacity"])
-	if cpus, ok = AsInt(declared["cpus"]); !ok {
+	if cpus, ok = protocol.Int(declared["cpus"]); !ok {
 		return 0, nil, false
 	}
 	return cpus, bytesOf(declared["memory_bytes"]), true
@@ -173,17 +188,40 @@ func bytesOf(value any) *big.Int {
 	return amount
 }
 
+// gpuCapacity is the number of GPUs the target declares; zero means that molq
+// leaves them alone.
+func (s *Shell) gpuCapacity() int {
+	gpus, _ := protocol.Int(mapAny(s.cluster["capacity"])["gpus"])
+	return gpus
+}
+
+// requestedGPUs counts whole GPUs. One machine has one kind of them, so a model
+// or a share of a GPU cannot be represented.
+func requestedGPUs(spec map[string]any) (int, error) {
+	total := 0
+	items, _ := mapAny(spec["resources"])["accelerators"].([]any)
+	for _, raw := range items {
+		item := mapAny(raw)
+		if item["kind"] != "gpu" || nonempty(item["model"]) {
+			return 0, unsupported("A Shell capacity gives whole GPUs, without a model or a share")
+		}
+		quantity, _ := protocol.Int(item["quantity"])
+		total += quantity
+	}
+	return total, nil
+}
+
 // request is what one job takes from the capacity. No CPU count means one.
 func request(spec map[string]any) (cpus int, memory *big.Int, seconds int) {
 	resources := mapAny(spec["resources"])
 	cpus, tasks := 1, 1
-	if value, ok := AsInt(resources["cpus_per_task"]); ok {
+	if value, ok := protocol.Int(resources["cpus_per_task"]); ok {
 		cpus = value
 	}
-	if value, ok := AsInt(resources["tasks"]); ok {
+	if value, ok := protocol.Int(resources["tasks"]); ok {
 		tasks = value
 	}
-	seconds, _ = AsInt(resources["time_limit_seconds"])
+	seconds, _ = protocol.Int(resources["time_limit_seconds"])
 	return cpus * tasks, bytesOf(resources["memory_bytes"]), seconds
 }
 
@@ -193,8 +231,12 @@ func (s *Shell) validateCapacity(spec map[string]any) error {
 	for key, value := range mapAny(spec["resources"]) {
 		switch key {
 		case "cpus_per_task", "tasks", "memory_bytes", "time_limit_seconds":
+		case "accelerators":
+			if s.gpuCapacity() == 0 && nonempty(value) {
+				return unsupported("The Shell capacity declares no GPUs")
+			}
 		case "nodes":
-			if nodes, _ := AsInt(value); nodes != 1 {
+			if nodes, _ := protocol.Int(value); nodes != 1 {
 				return unsupported("A Shell target is one node")
 			}
 		default:
@@ -204,7 +246,7 @@ func (s *Shell) validateCapacity(spec map[string]any) error {
 		}
 	}
 	for key, value := range mapAny(spec["scheduling"]) {
-		if key != "name" && nonempty(value) {
+		if key != "name" && key != "priority" && nonempty(value) {
 			return unsupported("A Shell capacity has no scheduling " + key)
 		}
 	}
@@ -214,6 +256,13 @@ func (s *Shell) validateCapacity(spec map[string]any) error {
 	}
 	if memoryLimit.Sign() > 0 && memory.Cmp(memoryLimit) > 0 {
 		return protocol.Fail("INVALID_INPUT", "The job asks for more memory than the target shares", map[string]any{"memory_bytes": memory.String(), "capacity": memoryLimit.String()})
+	}
+	gpus, err := requestedGPUs(spec)
+	if err != nil {
+		return err
+	}
+	if gpus > s.gpuCapacity() {
+		return protocol.Fail("INVALID_INPUT", "The job asks for more GPUs than the target shares", map[string]any{"gpus": gpus, "capacity": s.gpuCapacity()})
 	}
 	return nil
 }
@@ -229,13 +278,15 @@ func (s *Shell) allocationLines(spec map[string]any) string {
 	if memoryLimit.Sign() == 0 {
 		memory = memoryLimit // nothing to count against
 	}
+	gpus, _ := requestedGPUs(spec) // checked by validateCapacity
 	bind := "1"
 	if mapAny(s.cluster["capacity"])["bind"] == false {
 		bind = "0"
 	}
-	lines := []string{"molq_allocate " + strings.Join([]string{itoa(cpus), memory.String(), itoa(limit), memoryLimit.String(), `"` + s.state + `"`, bind}, " ")}
+	priority, _ := protocol.Int(mapAny(spec["scheduling"])["priority"])
+	lines := []string{"molq_allocate " + strings.Join([]string{strconv.Itoa(cpus), memory.String(), strconv.Itoa(limit), memoryLimit.String(), `"` + s.state + `"`, bind, strconv.Itoa(gpus), strconv.Itoa(s.gpuCapacity()), strconv.Itoa(maxPriority - priority)}, " ")}
 	if seconds > 0 {
-		lines = append(lines, "molq_limit "+itoa(seconds)+" & molq_limit_pid=$!; disown")
+		lines = append(lines, "molq_limit "+strconv.Itoa(seconds)+" & molq_limit_pid=$!; disown")
 	}
 	return strings.Join(lines, "\n") + "\n"
 }

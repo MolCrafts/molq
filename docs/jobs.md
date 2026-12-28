@@ -102,6 +102,38 @@ Each unit appears once in the plan. A single unit needs no explicit plan.
 reports the first failure in plan order. Multiple units in a batch job require
 an explicit task budget; parallel branches must fit that budget.
 
+## An image of its own
+
+On a cluster whose machines molq [opens](schedulers.md#open-and-close-the-machine),
+a job can name the image it needs. It then gets a machine for itself, which is
+closed when the job has ended:
+
+```python
+from molq import Container, Execution, ExecutionUnit, JobSpec, Mount
+
+spec = JobSpec(
+    Execution(
+        units=(ExecutionUnit.argv("main", ["python", "/work/run.py"]),),
+        container=Container(
+            image="registry.site/me/task:3@sha256:...",
+            mounts=(Mount("/home/me/work", "/work"),),
+        ),
+    ),
+)
+```
+
+- `mounts` are files and directories where `molq serve` runs. They are copied to
+  the machine before the job starts; changes to them there are lost.
+- What the job writes into its run directory is copied back to the same path
+  where `molq serve` runs. Until then the job counts as `running`. Links that lead
+  out of the directory are left out.
+- Without `resources` the job gets a machine of the cluster's full `capacity`,
+  otherwise one of the size it asks for. It counts against the budgets.
+- The image needs an SSH server, `bash`, `ps`, `flock`, `taskset`, `lscpu` and
+  `rsync`. An image that cannot be opened or lacks one of them fails its own job
+  and no other.
+- Other clusters refuse such a job. `molq job submit --image` sets the image.
+
 ## MPI
 
 Declare ranks and threads, and configure the cluster's launcher:
@@ -181,37 +213,9 @@ reported as `FAILED` can have an `out_of_memory` reason when native accounting
 shows an OOM step. The allocation's original state and the step evidence are
 both preserved.
 
-## Interactive allocations
-
-To work inside an allocation, as `salloc` does on Slurm, submit a job that
-holds it, then connect with system ssh. This needs a Scheduler that provides
-an SSH destination for allocations (an external Scheduler implementing
-`connect`); the built-in Schedulers and Lavas agent sandboxes do not.
-
-```sh
-molq job submit mycluster --project-root /shared/project -- sleep infinity > submit.json
-jq .result.ref submit.json > ref.json
-molq job ssh --ref @ref.json                # interactive shell
-molq job ssh --ref @ref.json -- nvidia-smi  # one remote command
-molq job cancel --ref @ref.json             # release the allocation
-```
-
-`job ssh` asks serve for the allocation's SSH destination (`jobs.connect`) and
-runs `ssh [-l user] [-p port] [-J proxy_jump] -- host [COMMAND...]` in your
-terminal; its exit status is ssh's. Like ssh, the remote command is joined
-with spaces and run by the remote shell. Keys, known hosts and all other
-options come from your `~/.ssh/config`; molq holds no session. `job connect`
-prints the destination as JSON, and `job.connect()` returns it in the SDKs.
-
-The Scheduler supplies the destination. External Schedulers implement
-`scheduler.connect` (see [external schedulers](external-schedulers.md)); the
-built-in Schedulers return `SCHEDULER_UNSUPPORTED`. A finished job returns
-`INVALID_INPUT`. Leaving the ssh session does not end the job: cancel it, or
-give it a time limit.
-
 ## Project logs and outputs
 
 Pass the existing target project directory as `project_root` when submitting.
-Default logs and Shell receipts follow that project. Use an
+The job runs beneath it and leaves its own files there. Use an
 [artifact manifest](api.md#select-named-outputs-with-a-manifest) to download
 named user outputs. See [files and logs](remote-files.md) for log access.

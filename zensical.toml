@@ -24,7 +24,7 @@ nav = [
   ] },
   { "User guide" = [
     { "Clusters" = "schedulers.md" },
-    { "External schedulers" = "external-schedulers.md" },
+    { "Programs of your site" = "programs.md" },
     { "Lavas" = "lavas.md" },
     { "Submit jobs" = "jobs.md" },
     { "Follow jobs" = "monitoring.md" },

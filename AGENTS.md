@@ -37,27 +37,41 @@ backward compatibility.
   submit/query/history/cancel and native state normalization. Runtime does
   not branch on Scheduler names for business logic. Transport is orthogonal
   and owns bounded target I/O.
+- **Transport, Scheduler and Lifecycle are orthogonal**: files and commands,
+  jobs, and opening or closing the machine. A platform program overrides
+  `open`, `status` and `close` (`molq/lifecycle.py`, `lifecycle/`) and nothing
+  else; when to open or close, queueing, budgets, files and jobs are molq's
+  (`serve/machine.go`). A machine's state lives only in the table `machines`.
+- **Every one of them, and the image builder, can be a program of the site**:
+  `{command, config}` in the cluster definition (`docs/programs.md`). A program
+  knows how to do one thing on its platform. Schemas, scripts, queueing, budgets,
+  files, recovery and cleanup are molq's; platform names never appear in Go.
+- **A job with its own image gets its own machine** (`serve/image.go`): molq
+  copies its mounts there and its results back; the lifecycle gets the image name.
 - **No capability inventory, probing, feature negotiation or fallback.**
   Validation proves schema validity and exact representation only; real
   scheduling resources and permissions remain native decisions.
 
 ### Registry, config and job files
 
-- **One SQLite registry on the serve host** for `schema_meta`, `clusters`
-  and `submission_operations`. The upgrade from schema 2 imports legacy key
-  evidence once and reserves those keys. No mirrored Job state/history,
-  event, lease or retry tables. Clients never open the registry.
-- **Settings, presets and project bindings use the JSON or YAML config**, default
-  `~/.molcrafts/molq/config.json`. Do not read `MOLQ_*` environment
+- **One SQLite registry on the serve host, five tables**: `settings`,
+  `clusters`, `machines`, `jobs`, `job_output` (`registry/schema.go`). Nothing
+  else is written on the serve host. Clients never open the registry.
+- **The configuration file holds only what a process needs before it can ask
+  serve**: the listen address and the client connection. Settings, presets and
+  project defaults are in the registry. Do not read `MOLQ_*` environment
   variables.
-- **Native scheduler/accounting and original Shell receipts are task
-  truth.** New submissions receive an explicit target project root and store
-  default logs and Shell receipts beneath `<project_root>/.molq/jobs`; the
-  project owner controls their lifetime. Observation and log reads never
-  copy or delete job files. Explicit legacy maintenance only removes proven
-  duplicates on the serve host and verified imported sidecars.
+- **Budgets are molq's, not a Scheduler's or a plugin's.** `gpu_budget` and
+  `cpu_budget` limit the unfinished jobs of all clusters together. The one
+  wrapper around every Scheduler (`serve/tracked.go`) applies them;
+  submissions without room wait in `jobs`, in order.
+- **While a job runs, its scheduler or its Shell receipts are the truth.**
+  Submissions name a target project root and run beneath
+  `<project_root>/.molq/jobs`. Once the end is confirmed, serve stores it with
+  the output and deletes molq's own files there by name (`serve/output.go`),
+  never the user's; the row goes 3 days later. No other state history.
 - **Cluster stores destination semantics only**: ID/name,
-  Scheduler/Transport binding, SSH alias, defaults and necessary site
+  Scheduler and Transport or lifecycle binding, SSH alias, defaults and necessary site
   launcher/dialect configuration. No cadence or notification policies.
 - **One registry normally has one active serve process**; temporary stdio is
   the no-service mode. Independent instances do not share

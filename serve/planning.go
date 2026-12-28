@@ -67,8 +67,8 @@ func Normalize(spec, defaults map[string]any) (map[string]any, error) {
 		return nil, protocol.Fail("INVALID_INPUT", "Every unit must appear exactly once in the plan", nil)
 	}
 	resources := mapValue(result["resources"])
-	if budget, ok := asInt(resources["tasks"]); ok {
-		perTask, hasPer := asInt(resources["cpus_per_task"])
+	if budget, ok := protocol.Int(resources["tasks"]); ok {
+		perTask, hasPer := protocol.Int(resources["cpus_per_task"])
 		if !hasPer {
 			perTask = 1
 		}
@@ -121,24 +121,24 @@ func visitPlan(plan map[string]any, byID map[string]map[string]any, seen *[]stri
 		}
 		placement := mapValue(unit["placement"])
 		tasks := 1
-		if value, ok := asInt(placement["tasks"]); ok {
+		if value, ok := protocol.Int(placement["tasks"]); ok {
 			tasks = value
 		}
-		if value, ok := asInt(launch["ranks"]); ok {
+		if value, ok := protocol.Int(launch["ranks"]); ok {
 			tasks = value
 		}
 		cpusPer := 1
-		if value, ok := asInt(placement["cpus_per_task"]); ok {
+		if value, ok := protocol.Int(placement["cpus_per_task"]); ok {
 			cpusPer = value
 		}
-		if value, ok := asInt(launch["threads"]); ok {
+		if value, ok := protocol.Int(launch["threads"]); ok {
 			cpusPer = value
 		}
 		if launch["kind"] == "mpi" {
-			if value, ok := asInt(placement["tasks"]); ok && value != tasks {
+			if value, ok := protocol.Int(placement["tasks"]); ok && value != tasks {
 				return 0, 0, protocol.Fail("EXECUTION_RESOURCE_CONFLICT", "MPI ranks and unit placement disagree", nil)
 			}
-			if value, ok := asInt(placement["cpus_per_task"]); ok && value != cpusPer {
+			if value, ok := protocol.Int(placement["cpus_per_task"]); ok && value != cpusPer {
 				return 0, 0, protocol.Fail("EXECUTION_RESOURCE_CONFLICT", "MPI threads and unit placement disagree", nil)
 			}
 		}
@@ -211,19 +211,6 @@ func deepCopy(value any) any {
 		return value
 	}
 	return out
-}
-
-func asInt(value any) (int, bool) {
-	switch item := value.(type) {
-	case int:
-		return item, true
-	case int64:
-		return int(item), true
-	case float64:
-		return int(item), true
-	default:
-		return 0, false
-	}
 }
 
 func cloneMap(value map[string]any) map[string]any {

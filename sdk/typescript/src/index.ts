@@ -1,6 +1,6 @@
 /** Equal OOP projections of molq's public RPC contract. */
 import { HttpWire, Wire, MolqError } from "./wire.js";
-import type { JobSpec as RequestSpec, JobRef, ClusterDefinition, Connection, ObservationResult, JobsListParams, JobsHistoryParams, Preset, Defaults } from "./types.js";
+import type { JobSpec as RequestSpec, JobRef, ClusterDefinition, SchedulerName, ObservationResult, JobsListParams, JobsHistoryParams, Preset, Defaults } from "./types.js";
 export * from "./types.js";
 export { HttpWire, MolqError };
 export type { Wire };
@@ -16,7 +16,7 @@ export const JobSpec = {
     },
 };
 /** Browser/shared-service destination binding. Node's entry also supports stdio. */
-export async function submit(name: string, kindOrOptions?: ClusterDefinition["scheduler"] | "local" | SubmitOptions, options: SubmitOptions = {}): Promise<Destination> {
+export async function submit(name: string, kindOrOptions?: SchedulerName | "local" | SubmitOptions, options: SubmitOptions = {}): Promise<Destination> {
     const kind = typeof kindOrOptions === "string" ? kindOrOptions : undefined;
     if (typeof kindOrOptions === "object")
         options = kindOrOptions;
@@ -113,6 +113,8 @@ export class Cluster {
     definition(): Promise<unknown> { return this.molq.rpc("clusters.get", { cluster: this.name }); }
     /** Replace a destination definition using its expected revision. */
     update(definition: ClusterDefinition, expectedRevision: number): Promise<unknown> { return this.molq.rpc("clusters.update", { cluster: this.name, definition, expected_revision: expectedRevision }); }
+    /** Close the machine of a destination with a `lifecycle` now; the next job opens it again. */
+    closeMachine(): Promise<unknown> { return this.molq.rpc("clusters.close", { cluster: this.name }); }
     /** Remove a destination definition without cancelling native jobs. */
     remove(expectedRevision: number): Promise<unknown> { return this.molq.rpc("clusters.remove", { cluster: this.name, expected_revision: expectedRevision }); }
     /** Copy a path from this destination to another with one rsync run; options pass to rsync unchanged. */
@@ -169,7 +171,6 @@ export class Job {
     /** Request native cancellation; acceptance does not confirm completion. */
     requeue(): Promise<unknown> { return this.molq.rpc("jobs.requeue", { ref: this.ref }); }
     /** SSH destination of this running allocation; run system ssh with it (molq opens no session). */
-    connect(): Promise<{ ref: JobRef; connection: Connection }> { return this.molq.rpc("jobs.connect", { ref: this.ref }); }
     cancel(requestKey?: string): Promise<unknown> { return this.molq.rpc("jobs.cancel", { ref: this.ref, ...(requestKey ? { request_key: requestKey } : {}) }); }
     /** Observe until terminal completion; timeout and interval are seconds. */
     wait(timeout = 3600, interval = 1): Promise<Observation> { return this.molq.jobs([this.ref]).wait(timeout, interval); }

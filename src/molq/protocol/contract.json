@@ -514,6 +514,43 @@
       ],
       "additionalProperties": false
     },
+    "Container": {
+      "type": "object",
+      "properties": {
+        "image": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^\\S+$"
+        },
+        "mounts": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "properties": {
+              "source": {
+                "type": "string",
+                "pattern": "^/"
+              },
+              "target": {
+                "type": "string",
+                "pattern": "^/"
+              }
+            },
+            "required": [
+              "source",
+              "target"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "image"
+      ],
+      "additionalProperties": false
+    },
     "JobSpec": {
       "type": "object",
       "properties": {
@@ -559,6 +596,36 @@
       "required": [],
       "additionalProperties": false
     },
+    "Program": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "config": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "additionalProperties": false
+    },
+    "SchedulerName": {
+      "enum": [
+        "shell",
+        "slurm",
+        "pbs",
+        "lsf"
+      ]
+    },
     "TransportDefinition": {
       "oneOf": [
         {
@@ -591,55 +658,9 @@
           "additionalProperties": false
         },
         {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "const": "none"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "additionalProperties": false
+          "$ref": "#/$defs/Program"
         }
       ]
-    },
-    "ExternalScheduler": {
-      "type": "object",
-      "properties": {
-        "command": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 4096
-          },
-          "minItems": 1,
-          "maxItems": 64
-        },
-        "name": {
-          "type": "string",
-          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
-        },
-        "timeout_seconds": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 3600
-        },
-        "max_concurrency": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 64
-        },
-        "config": {
-          "type": "object"
-        }
-      },
-      "required": [
-        "command",
-        "name"
-      ],
-      "additionalProperties": false
     },
     "Capacity": {
       "type": "object",
@@ -655,10 +676,42 @@
         },
         "bind": {
           "type": "boolean"
+        },
+        "gpus": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
         }
       },
       "required": [
         "cpus"
+      ],
+      "additionalProperties": false
+    },
+    "Lifecycle": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "config": {
+          "type": "object"
+        },
+        "idle_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 604800
+        }
+      },
+      "required": [
+        "command"
       ],
       "additionalProperties": false
     },
@@ -670,12 +723,13 @@
           "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
         },
         "scheduler": {
-          "enum": [
-            "shell",
-            "slurm",
-            "pbs",
-            "lsf",
-            "external"
+          "oneOf": [
+            {
+              "$ref": "#/$defs/SchedulerName"
+            },
+            {
+              "$ref": "#/$defs/Program"
+            }
           ]
         },
         "transport": {
@@ -696,11 +750,14 @@
             "openpbs"
           ]
         },
-        "external": {
-          "$ref": "#/$defs/ExternalScheduler"
-        },
         "capacity": {
           "$ref": "#/$defs/Capacity"
+        },
+        "lifecycle": {
+          "$ref": "#/$defs/Lifecycle"
+        },
+        "image": {
+          "$ref": "#/$defs/Program"
         }
       },
       "required": [
@@ -709,49 +766,6 @@
       ],
       "additionalProperties": false,
       "allOf": [
-        {
-          "if": {
-            "properties": {
-              "scheduler": {
-                "const": "external"
-              }
-            }
-          },
-          "then": {
-            "required": [
-              "external",
-              "transport"
-            ]
-          },
-          "else": {
-            "not": {
-              "anyOf": [
-                {
-                  "required": [
-                    "external"
-                  ]
-                },
-                {
-                  "required": [
-                    "transport"
-                  ],
-                  "properties": {
-                    "transport": {
-                      "properties": {
-                        "kind": {
-                          "const": "none"
-                        }
-                      },
-                      "required": [
-                        "kind"
-                      ]
-                    }
-                  }
-                }
-              ]
-            }
-          }
-        },
         {
           "if": {
             "required": [
@@ -765,65 +779,27 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "required": [
+              "lifecycle"
+            ]
+          },
+          "then": {
+            "required": [
+              "capacity"
+            ],
+            "properties": {
+              "transport": {
+                "required": [
+                  "command"
+                ]
+              }
+            }
+          }
         }
       ]
-    },
-    "Container": {
-      "type": "object",
-      "properties": {
-        "image": {
-          "type": "string",
-          "maxLength": 512,
-          "pattern": "^[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]{1,5})?(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)+@sha256:[0-9a-f]{64}$",
-          "description": "Image reference repo@sha256:<64 hex>; Schedulers that cannot run it reject the Job."
-        },
-        "env": {
-          "type": "object",
-          "propertyNames": {
-            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
-          },
-          "additionalProperties": {
-            "type": "string"
-          }
-        },
-        "workdir": {
-          "type": "string",
-          "pattern": "^/",
-          "maxLength": 4096
-        },
-        "mounts": {
-          "type": "array",
-          "maxItems": 16,
-          "items": {
-            "type": "object",
-            "properties": {
-              "source": {
-                "type": "string",
-                "pattern": "^/",
-                "maxLength": 4096
-              },
-              "target": {
-                "type": "string",
-                "pattern": "^/",
-                "maxLength": 4096
-              },
-              "read_only": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "source",
-              "target"
-            ],
-            "additionalProperties": false
-          },
-          "description": "Extra target paths shown inside the container. A Scheduler that cannot place a mount exactly (source, target, read-only) rejects the Job."
-        }
-      },
-      "required": [
-        "image"
-      ],
-      "additionalProperties": false
     },
     "SchedulingDefaults": {
       "type": "object",
@@ -1285,12 +1261,13 @@
           "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
         },
         "scheduler": {
-          "enum": [
-            "shell",
-            "slurm",
-            "pbs",
-            "lsf",
-            "external"
+          "oneOf": [
+            {
+              "$ref": "#/$defs/SchedulerName"
+            },
+            {
+              "$ref": "#/$defs/Program"
+            }
           ]
         },
         "transport": {
@@ -1311,11 +1288,14 @@
             "openpbs"
           ]
         },
-        "external": {
-          "$ref": "#/$defs/ExternalScheduler"
-        },
         "capacity": {
           "$ref": "#/$defs/Capacity"
+        },
+        "lifecycle": {
+          "$ref": "#/$defs/Lifecycle"
+        },
+        "image": {
+          "$ref": "#/$defs/Program"
         },
         "id": {
           "type": "string",
@@ -1326,6 +1306,31 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 1000000
+        },
+        "machine": {
+          "type": "object",
+          "properties": {
+            "state": {
+              "enum": [
+                "opening",
+                "open",
+                "closing",
+                "closed"
+              ]
+            },
+            "since": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "error": {
+              "$ref": "#/$defs/ErrorData"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -1357,15 +1362,189 @@
           "type": "string",
           "maxLength": 1024,
           "pattern": "^[^-\\s][^\\s]*$"
+        },
+        "identity_file": {
+          "type": "string",
+          "maxLength": 1024,
+          "pattern": "^[^-\\s][^\\s]*$"
         }
       },
       "required": [
         "host"
       ],
       "additionalProperties": false,
-      "description": "SSH destination of a running allocation: ssh [-l user] [-p port] [-J proxy_jump] host."
+      "description": "SSH destination of an open machine: ssh [-l user] [-p port] [-J proxy_jump] [-i identity_file] host."
     },
-    "SchedulerJob": {
+    "LifecycleReply": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "result": {
+              "type": "object",
+              "properties": {
+                "state": {
+                  "enum": [
+                    "opening",
+                    "open",
+                    "closed"
+                  ]
+                },
+                "connection": {
+                  "type": "object"
+                },
+                "reason": {
+                  "type": "string",
+                  "maxLength": 4096
+                }
+              },
+              "required": [],
+              "additionalProperties": false,
+              "if": {
+                "required": [
+                  "state"
+                ],
+                "properties": {
+                  "state": {
+                    "const": "open"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "connection"
+                ]
+              }
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/ErrorData"
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ImageReply": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "result": {
+              "type": "object",
+              "properties": {
+                "reference": {
+                  "type": "string",
+                  "maxLength": 512,
+                  "pattern": "^[^\\s@]+/[^\\s@]+@sha256:[0-9a-f]{64}$"
+                },
+                "details": {
+                  "type": "object"
+                }
+              },
+              "required": [],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/ErrorData"
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "SchedulerMessage": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "run": {
+              "type": "object",
+              "properties": {
+                "argv": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "maxLength": 131072
+                  },
+                  "minItems": 1,
+                  "maxItems": 4096
+                },
+                "input": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "argv"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "run"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "result": {
+              "type": "object",
+              "properties": {
+                "jobs": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/ProgramJob"
+                  }
+                }
+              },
+              "required": [],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "error": {
+              "$ref": "#/$defs/ErrorData"
+            }
+          },
+          "required": [
+            "error"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ProgramJob": {
       "type": "object",
       "properties": {
         "native_id": {
@@ -1388,108 +1567,42 @@
             "unknown"
           ]
         },
-        "source": {
-          "enum": [
-            "queue",
-            "accounting"
-          ]
-        },
         "raw_state": {
           "type": "string",
+          "minLength": 1,
           "maxLength": 4096
         },
         "exit_code": {
-          "type": [
-            "integer",
-            "null"
-          ]
+          "type": "integer"
         },
         "failure_reason": {
-          "enum": [
-            "out_of_memory",
-            "node_failure",
-            "preempted",
-            "timeout",
-            "cancelled",
-            "boot_failure",
-            "deadline",
-            "failed"
-          ]
-        },
-        "native_diagnostic": {
-          "type": "object",
-          "additionalProperties": true
-        },
-        "members": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/SchedulerJob"
-          },
-          "maxItems": 64
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
         },
         "workdir": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "maxLength": 4096
-        },
-        "name": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "maxLength": 4096
-        },
-        "comment": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "maxLength": 4096
-        },
-        "stdout_path": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "maxLength": 4096
-        },
-        "stderr_path": {
-          "type": [
-            "string",
-            "null"
-          ],
+          "type": "string",
           "maxLength": 4096
         },
         "submitted_at": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "maxLength": 4096
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
         },
         "started_at": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "maxLength": 4096
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
         },
         "ended_at": {
-          "type": [
-            "string",
-            "null"
-          ],
-          "maxLength": 4096
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
         }
       },
       "required": [
         "native_id",
-        "incarnation",
-        "state",
-        "source",
-        "raw_state"
+        "state"
       ],
       "additionalProperties": false
     }
@@ -1571,6 +1684,20 @@
       "required": [
         "cluster",
         "expected_revision"
+      ],
+      "additionalProperties": false
+    },
+    "clusters.close": {
+      "type": "object",
+      "properties": {
+        "cluster": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "cluster"
       ],
       "additionalProperties": false
     },
@@ -1920,18 +2047,6 @@
       ],
       "additionalProperties": false
     },
-    "jobs.connect": {
-      "type": "object",
-      "properties": {
-        "ref": {
-          "$ref": "#/$defs/JobRef"
-        }
-      },
-      "required": [
-        "ref"
-      ],
-      "additionalProperties": false
-    },
     "jobs.cancel_many": {
       "type": "object",
       "properties": {
@@ -1947,55 +2062,6 @@
       "required": [
         "refs"
       ],
-      "additionalProperties": false
-    },
-    "maintenance.inspect": {
-      "type": "object",
-      "properties": {
-        "cluster": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 4096
-        },
-        "after": {
-          "type": "string",
-          "maxLength": 4096
-        }
-      },
-      "required": [
-        "cluster"
-      ],
-      "additionalProperties": false
-    },
-    "maintenance.prune": {
-      "type": "object",
-      "properties": {
-        "cluster": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 4096
-        },
-        "entries": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
-          },
-          "minItems": 1,
-          "maxItems": 128,
-          "uniqueItems": true
-        }
-      },
-      "required": [
-        "cluster",
-        "entries"
-      ],
-      "additionalProperties": false
-    },
-    "maintenance.prune_submissions": {
-      "type": "object",
-      "properties": {},
-      "required": [],
       "additionalProperties": false
     },
     "logs.read": {
@@ -2301,12 +2367,6 @@
         "cluster",
         "path"
       ],
-      "additionalProperties": false
-    },
-    "config.reload": {
-      "type": "object",
-      "properties": {},
-      "required": [],
       "additionalProperties": false
     },
     "config.get": {
@@ -2619,8 +2679,8 @@
     "clusters.register",
     "clusters.update",
     "clusters.remove",
+    "clusters.close",
     "config.set",
-    "config.reload",
     "presets.set",
     "presets.remove",
     "projects.set",
@@ -2629,8 +2689,6 @@
     "jobs.cancel",
     "jobs.requeue",
     "jobs.cancel_many",
-    "maintenance.prune",
-    "maintenance.prune_submissions",
     "files.transfer",
     "files.write",
     "files.mkdir",
@@ -2640,458 +2698,5 @@
     "files.chmod",
     "files.symlink"
   ],
-  "scheduler_plugin": {
-    "methods": {
-      "scheduler.hello": {
-        "params": {
-          "type": "object",
-          "properties": {
-            "molq_version": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 4096
-            },
-            "contract_sha256": {
-              "type": "string",
-              "pattern": "^[0-9a-f]{64}$"
-            },
-            "config": {
-              "type": "object"
-            }
-          },
-          "required": [
-            "molq_version",
-            "contract_sha256",
-            "config"
-          ],
-          "additionalProperties": false
-        },
-        "result": {
-          "type": "object",
-          "properties": {
-            "name": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
-            },
-            "molq_version": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 4096
-            },
-            "contract_sha256": {
-              "type": "string",
-              "pattern": "^[0-9a-f]{64}$"
-            }
-          },
-          "required": [
-            "name",
-            "molq_version",
-            "contract_sha256"
-          ],
-          "additionalProperties": false
-        }
-      },
-      "scheduler.validate": {
-        "params": {
-          "type": "object",
-          "properties": {
-            "spec": {
-              "$ref": "#/$defs/JobSpec"
-            }
-          },
-          "required": [
-            "spec"
-          ],
-          "additionalProperties": false
-        },
-        "result": {
-          "type": "object",
-          "properties": {},
-          "required": [],
-          "additionalProperties": false
-        }
-      },
-      "scheduler.render": {
-        "params": {
-          "type": "object",
-          "properties": {
-            "spec": {
-              "$ref": "#/$defs/JobSpec"
-            },
-            "directory": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 4096
-            },
-            "allocation_script": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 524288
-            }
-          },
-          "required": [
-            "spec",
-            "directory",
-            "allocation_script"
-          ],
-          "additionalProperties": false
-        },
-        "result": {
-          "type": "object",
-          "properties": {
-            "text": {
-              "type": "string",
-              "maxLength": 786432
-            }
-          },
-          "required": [
-            "text"
-          ],
-          "additionalProperties": false
-        }
-      },
-      "scheduler.submit": {
-        "params": {
-          "type": "object",
-          "properties": {
-            "spec": {
-              "$ref": "#/$defs/JobSpec"
-            },
-            "directory": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 4096
-            },
-            "allocation_script": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 524288
-            },
-            "request_key": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
-            }
-          },
-          "required": [
-            "spec",
-            "directory",
-            "allocation_script"
-          ],
-          "additionalProperties": false
-        },
-        "result": {
-          "type": "object",
-          "properties": {
-            "job": {
-              "$ref": "#/$defs/SchedulerJob"
-            }
-          },
-          "required": [
-            "job"
-          ],
-          "additionalProperties": false
-        }
-      },
-      "scheduler.recover_submission": {
-        "params": {
-          "type": "object",
-          "properties": {
-            "directory": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 4096
-            },
-            "native_id": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.;-]{0,255}$"
-            },
-            "name": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
-            },
-            "since": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 64
-            },
-            "indices": {
-              "type": "array",
-              "items": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 2147483647
-              },
-              "minItems": 1,
-              "maxItems": 64,
-              "uniqueItems": true
-            },
-            "request_key": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
-            }
-          },
-          "required": [
-            "directory",
-            "since"
-          ],
-          "additionalProperties": false
-        },
-        "result": {
-          "type": "object",
-          "properties": {
-            "job": {
-              "$ref": "#/$defs/SchedulerJob"
-            }
-          },
-          "required": [
-            "job"
-          ],
-          "additionalProperties": false
-        }
-      },
-      "scheduler.query_many": {
-        "params": {
-          "type": "object",
-          "properties": {
-            "ids": {
-              "type": "array",
-              "items": {
-                "type": "string",
-                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.;-]{0,255}$"
-              },
-              "maxItems": 1024
-            },
-            "project_root": {
-              "type": "string",
-              "maxLength": 4096
-            }
-          },
-          "required": [
-            "ids"
-          ],
-          "additionalProperties": false
-        },
-        "result": {
-          "type": "object",
-          "properties": {
-            "jobs": {
-              "type": "object",
-              "additionalProperties": {
-                "$ref": "#/$defs/SchedulerJob"
-              },
-              "maxProperties": 1024
-            }
-          },
-          "required": [
-            "jobs"
-          ],
-          "additionalProperties": false
-        }
-      },
-      "scheduler.list": {
-        "params": {
-          "type": "object",
-          "properties": {
-            "project_root": {
-              "type": "string",
-              "maxLength": 4096
-            }
-          },
-          "required": [],
-          "additionalProperties": false
-        },
-        "result": {
-          "type": "object",
-          "properties": {
-            "jobs": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/SchedulerJob"
-              },
-              "maxItems": 1024
-            }
-          },
-          "required": [
-            "jobs"
-          ],
-          "additionalProperties": false
-        }
-      },
-      "scheduler.history": {
-        "params": {
-          "type": "object",
-          "properties": {
-            "ids": {
-              "type": "array",
-              "items": {
-                "type": "string",
-                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.;-]{0,255}$"
-              },
-              "maxItems": 1024
-            }
-          },
-          "required": [
-            "ids"
-          ],
-          "additionalProperties": false
-        },
-        "result": {
-          "type": "object",
-          "properties": {
-            "jobs": {
-              "type": "object",
-              "additionalProperties": {
-                "$ref": "#/$defs/SchedulerJob"
-              },
-              "maxProperties": 1024
-            }
-          },
-          "required": [
-            "jobs"
-          ],
-          "additionalProperties": false
-        }
-      },
-      "scheduler.history_range": {
-        "params": {
-          "type": "object",
-          "properties": {
-            "since": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 64
-            },
-            "until": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 64
-            }
-          },
-          "required": [
-            "since",
-            "until"
-          ],
-          "additionalProperties": false
-        },
-        "result": {
-          "type": "object",
-          "properties": {
-            "jobs": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/SchedulerJob"
-              },
-              "maxItems": 1024
-            }
-          },
-          "required": [
-            "jobs"
-          ],
-          "additionalProperties": false
-        }
-      },
-      "scheduler.requeue": {
-        "params": {
-          "type": "object",
-          "properties": {
-            "job": {
-              "$ref": "#/$defs/SchedulerJob"
-            }
-          },
-          "required": [
-            "job"
-          ],
-          "additionalProperties": false
-        },
-        "result": {
-          "type": "object",
-          "properties": {},
-          "required": [],
-          "additionalProperties": false
-        }
-      },
-      "scheduler.connect": {
-        "params": {
-          "type": "object",
-          "properties": {
-            "job": {
-              "$ref": "#/$defs/SchedulerJob"
-            }
-          },
-          "required": [
-            "job"
-          ],
-          "additionalProperties": false
-        },
-        "result": {
-          "type": "object",
-          "properties": {
-            "connection": {
-              "$ref": "#/$defs/Connection"
-            }
-          },
-          "required": [
-            "connection"
-          ],
-          "additionalProperties": false
-        }
-      },
-      "scheduler.cancel": {
-        "params": {
-          "type": "object",
-          "properties": {
-            "job": {
-              "$ref": "#/$defs/SchedulerJob"
-            }
-          },
-          "required": [
-            "job"
-          ],
-          "additionalProperties": false
-        },
-        "result": {
-          "type": "object",
-          "properties": {
-            "result": {
-              "type": "object",
-              "properties": {
-                "outcome": {
-                  "enum": [
-                    "accepted",
-                    "already_terminal"
-                  ]
-                }
-              },
-              "required": [
-                "outcome"
-              ],
-              "additionalProperties": false
-            }
-          },
-          "required": [
-            "result"
-          ],
-          "additionalProperties": false
-        }
-      }
-    },
-    "error_kinds": [
-      "SUBMISSION_REJECTED",
-      "CANCEL_REJECTED",
-      "REQUEUE_REJECTED",
-      "RESOURCE_REQUEST_INVALID",
-      "EXECUTION_RESOURCE_CONFLICT",
-      "SCHEDULER_UNSUPPORTED",
-      "SCHEDULER_UNAVAILABLE",
-      "AUTH_REQUIRED",
-      "PERMISSION_DENIED",
-      "CONNECTION_TIMEOUT",
-      "TRANSPORT_UNAVAILABLE",
-      "INVALID_INPUT",
-      "JOB_IDENTITY_MISMATCH",
-      "JOB_IDENTITY_UNVERIFIABLE",
-      "OUTCOME_UNKNOWN"
-    ]
-  },
   "release": "0.9.0"
 }

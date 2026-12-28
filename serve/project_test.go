@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/MolCrafts/molq/scheduler"
+
 	"github.com/MolCrafts/molq/protocol"
 )
 
@@ -31,6 +33,16 @@ func register(t *testing.T, service *Service, definition map[string]any) string 
 		t.Fatal(err)
 	}
 	return registered.(map[string]any)["id"].(string)
+}
+
+// attach puts a test's Scheduler behind a Cluster.
+func attach(t *testing.T, service *Service, cluster string, item scheduler.Scheduler) {
+	t.Helper()
+	_, known, err := service.cluster(cluster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	known.Scheduler = item
 }
 
 // loopbackSSH puts an ssh on PATH that runs the remote command locally, the

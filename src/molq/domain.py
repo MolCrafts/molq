@@ -304,42 +304,32 @@ class Watchdog(Value):
 
 
 @dataclass(frozen=True)
-class ContainerMount(Value):
-    """A target path shown inside a Job-level container.
+class Mount(Value):
+    """A file or directory that is copied to the machine of one job.
 
     Args:
-        source (str): Absolute path on the target's shared storage.
-        target (str): Absolute path inside the container.
-        read_only (bool | None): Mount without write access.
-
-    A Scheduler that cannot place the mount exactly rejects the Job.
+        source (str): Absolute path where ``molq serve`` runs.
+        target (str): Absolute path on the machine. Changes there stay there.
     """
 
     source: str
     target: str
-    read_only: bool | None = None
 
 
 @dataclass(frozen=True)
 class Container(Value):
-    """The image that is the whole allocation's runtime environment.
+    """A machine of its own for one job, in an image the job names.
 
     Args:
-        image (str): Digest reference ``repo@sha256:<64 hex>``; tags are rejected
-            by the runtime schema.
-        env (dict[str, str] | None): Container environment variables.
-        workdir (str | None): Absolute working directory inside the container.
-        mounts (tuple[ContainerMount, ...] | None): Extra paths to show inside
-            the container, for example a read-only input directory.
+        image (str): Image name as the cluster's lifecycle program reads it.
+        mounts (tuple[Mount, ...] | None): Copied before the job runs.
 
-    Only Schedulers whose platform runs a job as a container accept this value;
-    others reject the Job instead of wrapping or dropping it.
+    Only a cluster with a ``lifecycle`` accepts it. What the job writes into its
+    run directory is copied back to the same path where ``molq serve`` runs.
     """
 
     image: str
-    env: dict[str, str] | None = None
-    workdir: str | None = None
-    mounts: tuple[ContainerMount, ...] | None = None
+    mounts: tuple[Mount, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -353,8 +343,7 @@ class Execution(Value):
         env (dict[str, str] | None): Execution-wide environment additions.
         cwd (str | None): Execution-wide target working directory.
         watchdog (Watchdog | None): Monitors that run beside the plan.
-        container (Container | None): Job-level container image, for Schedulers
-            that run the allocation inside an image.
+        container (Container | None): A machine of its own, in this image.
     """
 
     units: tuple[ExecutionUnit, ...]

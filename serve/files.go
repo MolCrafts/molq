@@ -109,8 +109,8 @@ func (s *Service) files(ctx context.Context, method string, params map[string]an
 	case "files.list":
 		return listFiles(ctx, runner, target, params)
 	case "files.read":
-		offset, _ := asInt(params["offset"])
-		limit, ok := asInt(params["limit"])
+		offset, _ := protocol.Int(params["offset"])
+		limit, ok := protocol.Int(params["limit"])
 		if !ok {
 			limit = 262144
 		}
@@ -125,14 +125,14 @@ func (s *Service) files(ctx context.Context, method string, params map[string]an
 		return s.writeFile(ctx, runner, target, params)
 	case "files.mkdir":
 		mode := "777"
-		if value, ok := asInt(params["mode"]); ok {
+		if value, ok := protocol.Int(params["mode"]); ok {
 			mode = strconv.FormatInt(int64(value), 8)
 		}
 		_, err = runFileScript(ctx, runner, true, target, mkdirScript, target, flag(params["parents"]), flag(params["exist_ok"]), mode)
 	case "files.remove":
 		_, err = runFileScript(ctx, runner, true, target, removeScript, target, flag(params["directory"]), flag(params["recursive"]))
 	case "files.chmod":
-		mode, _ := asInt(params["mode"])
+		mode, _ := protocol.Int(params["mode"])
 		_, err = runFileScript(ctx, runner, true, target, `chmod -- "$2" "$1"`, target, strconv.FormatInt(int64(mode), 8))
 	case "files.symlink":
 		linkTarget := stringField(params["target"])
@@ -166,7 +166,7 @@ func (s *Service) writeFile(ctx context.Context, runner transport.Transport, tar
 		return nil, protocol.Fail("INVALID_INPUT", "File data must be base64", nil)
 	}
 	var offset *int
-	if value, ok := asInt(params["offset"]); ok {
+	if value, ok := protocol.Int(params["offset"]); ok {
 		offset = &value
 	}
 	if err := runner.Write(ctx, target, data, offset); err != nil {
