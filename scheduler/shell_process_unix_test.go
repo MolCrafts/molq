@@ -44,7 +44,9 @@ func inEachShell(t *testing.T, test func(t *testing.T, bin string)) {
 
 func tool(t *testing.T, bin, name, body string) {
 	t.Helper()
-	if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+	file := filepath.Join(bin, name)
+	_ = os.Remove(file) // It can be a link to busybox itself.
+	if err := os.WriteFile(file, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -84,20 +86,34 @@ func TestShellJobIsKnownInEveryTimeZoneAndOnItsOwnMachineOnly(t *testing.T) {
 		if now := shellJob(t, shell, project); now.State != "running" || now.Incarnation != job.Incarnation {
 			t.Fatalf("in another time zone: %+v", now)
 		}
-		// Another login node: its own name, and no ID of a start in common.
+		// Another login node: its own name, no ID of a start in common, and another
+		// process, or none, under the number of the job.
+		launch := filepath.Join(project, ProjectJobs, processRun, "launch")
+		receipt, err := os.ReadFile(launch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(string(receipt), "\n")
+		lines[1] = "ticks-1"
+		if err := os.WriteFile(launch, []byte(strings.Join(lines, "\n")), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		tool(t, bin, "uname", "echo login2")
 		tool(t, bin, "sysctl", "exit 1")
 		now := shellJob(t, shell, project)
 		if now.State != "unknown" || now.RawState != OtherHost || now.NativeDiagnostic["host"] == "" {
 			t.Fatalf("from another machine: %+v", now)
 		}
-		_, err := shell.Cancel(t.Context(), job)
+		_, err = shell.Cancel(t.Context(), now)
 		failure, _ := err.(*protocol.Error)
 		if failure == nil || failure.Kind != "CANCEL_REJECTED" || !strings.Contains(failure.Message, stringField(now.NativeDiagnostic["host"])) {
 			t.Fatalf("cancel from another machine: %#v", err)
 		}
 		_ = os.Remove(filepath.Join(bin, "uname"))
 		_ = os.Remove(filepath.Join(bin, "sysctl"))
+		if err := os.WriteFile(launch, receipt, 0o600); err != nil {
+			t.Fatal(err)
+		}
 		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
 			t.Fatal(err)
 		}
@@ -115,10 +131,11 @@ func TestShellJobIsKnownInEveryTimeZoneAndOnItsOwnMachineOnly(t *testing.T) {
 
 // Jobs of the version before run on while molq is replaced.
 func TestShellReadsTheReceiptOfTheVersionBefore(t *testing.T) {
-	if exec.Command("ps", "-p", strconv.Itoa(os.Getpid()), "-o", "lstart=").Run() != nil {
-		t.Skip("this ps has no lstart")
-	}
-	inEachShell(t, func(t *testing.T, bin string) {
+	inEachShell(t, func(t *testing.T, _ string) {
+		// Under sh, so that the ps of this shell answers.
+		if exec.Command("sh", "-c", `ps -p "$1" -o lstart=`, "sh", strconv.Itoa(os.Getpid())).Run() != nil {
+			t.Skip("this ps has no lstart, which the version before needed")
+		}
 		shell, project, _, pid := startShellJob(t, "sleep 60")
 		launch := filepath.Join(project, ProjectJobs, processRun, "launch")
 		out, err := exec.Command("sh", "-c", `LC_ALL=C ps -p "$1" -o lstart=; uname -n`, "sh", strconv.Itoa(pid)).Output()
