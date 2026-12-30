@@ -5,6 +5,7 @@ UV_NO_SOURCES = "true"
 [tools]
 python = "3.12"
 node = "22"
+go = "go.mod"
 
 # Generated files in sync, and ty.
 [check.contract]
