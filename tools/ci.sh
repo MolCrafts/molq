@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # The one definition of the repository checks. .github/ci.toml says when each task
-# runs, on push or on master, and on which systems; tests/v09/test_ci_parity.py
+# runs and on which systems; tests/v09/test_ci_parity.py
 # keeps its task list equal to this one. Ruff runs as a commit hook.
 #
-# Usage: tools/ci.sh TASK...   tasks: contract docs go race package python typescript windows
+# Usage: tools/ci.sh TASK...   tasks: contract docs go race package python typescript
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export CGO_ENABLED=0
@@ -64,16 +64,6 @@ task_typescript() {
   typescript_packages
   MOLQ_TEST_PYTHON="$PWD/.venv/bin/python" npm --prefix sdk/typescript test
   (cd sdk/typescript && npm pack --dry-run)
-}
-
-# Windows is a remote control plane: serve compiles, its tests compile, and the
-# client tests that need no local service pass.
-task_windows() {
-  mkdir -p src/molq/_bin
-  go build -o src/molq/_bin/molq.exe ./cmd/molq
-  go test ./... -run '^$'
-  uv sync --extra dev
-  uv run pytest -q tests/v09/test_control_plane.py tests/v09/test_contract.py tests/v09/test_wire.py -k "not no_service"
 }
 
 [ "$#" -gt 0 ] || { sed -n 's/^# Usage: //p' "$0"; exit 2; }

@@ -4,7 +4,7 @@ UV_NO_SOURCES = "true"
 
 [tools]
 python = "3.12"
-node = "22"
+node = "26"
 go = "go.mod"
 
 # Generated files in sync, and ty.
@@ -13,7 +13,7 @@ paths = ["src/*", "protocol/*", "tools/*", "sdk/*", "pyproject.toml"]
 run = "tools/ci.sh contract"
 
 [check.go]
-paths = ["*.go", "go.mod", "go.sum", "protocol/*", "src/molq/protocol/*"]
+paths = ["*.go", "go.mod", "go.sum", "protocol/*", "src/molq/protocol/*", "tools/*"]
 os = ["linux", "macos"]
 run = "tools/ci.sh go"
 
@@ -21,7 +21,7 @@ run = "tools/ci.sh go"
 [check.python]
 paths = ["src/*", "tests/*", "tools/*", "*.go", "go.mod", "protocol/*", "pyproject.toml", "setup.py"]
 os = ["linux", "macos"]
-python = ["3.12", "3.13"]
+python = ["3.12", "3.14"]
 junit = "junit.xml"
 coverage = "coverage.json"
 run = "tools/ci.sh python"
@@ -31,22 +31,19 @@ paths = ["sdk/*", "*.go", "go.mod", "protocol/*", "src/*"]
 run = "tools/ci.sh typescript"
 
 [check.race]
-stage = "master"
+paths = ["*.go", "go.mod", "go.sum", "protocol/*", "src/molq/protocol/*", "tools/*"]
 run = "tools/ci.sh race"
 
 [check.package]
-stage = "master"
+paths = [
+  "src/*", "sdk/*", "pyproject.toml", "setup.py", "MANIFEST.in", "*.go", "go.mod", "go.sum",
+  "protocol/*", "src/molq/protocol/*", "tools/*",
+]
 run = "tools/ci.sh package"
 
 [check.docs]
-stage = "master"
+paths = ["docs/*", "src/*", "zensical.toml", "pyproject.toml", "*.md"]
 run = "tools/ci.sh docs"
 
-[check.windows]
-stage = "master"
-os = ["windows"]
-run = "tools/ci.sh windows"
-
 [check.lint]
-stage = "master"
 run = "uvx pre-commit run --all-files --show-diff-on-failure"

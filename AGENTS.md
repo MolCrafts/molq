@@ -135,8 +135,6 @@ Shell execution. Python tests in `tests/v09` cover the client.
 
 - **Use real SQLite and temporary files.**
 - **Do not claim fixture tests prove live HPC resources.**
-- **Platform split.** Windows checks cover the remote control plane;
-  POSIX/Bash local execution runs on Linux/macOS.
 
 ## Build and gates
 
@@ -150,10 +148,9 @@ tools/ci.sh contract docs go race package python typescript
 ```
 
 `tools/ci.sh` is the one definition of the checks, and `.github/ci.toml` says
-when each task runs. A commit runs Ruff on its own files; a push runs the push
-checks it affects (contract, go, python, typescript); `master` runs every check,
-then the Go and Python tests on macOS and the control plane on Windows. The scheme
-is described in
+when each task runs. A commit runs Ruff on its own files; a push runs every
+check it can break, to the end. GitHub repeats them for `master` on Linux, then
+the Go and Python tests on macOS. The scheme is described in
 [molcrafts-ci](https://github.com/MolCrafts/molcrafts-ci/blob/dev/docs/ci.md).
 `tests/v09/test_ci_parity.py` fails if a check bypasses the script or a task has
 no check. Set up once per machine, then once per clone:

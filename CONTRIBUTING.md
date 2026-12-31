@@ -6,6 +6,6 @@ Install with uv sync --extra dev. tools/ci.sh defines every check, and .github/c
 
 Schema changes start in tools/build_contract.py, those of answers and error kinds in tools/contract_results.py. Python façade changes start in objects.py, jobs.py and preferences.py of src/molq/client. Regenerate via tools/generate_clients.py, build/test sdk/typescript and run tools/check_generated.py. All affected client projections and documentation must agree.
 
-Native Scheduler tests use bounded transport fixtures for exact directives/state/accounting/error behavior. Real POSIX Shell integration verifies accepted jobs survive session exit, execution plan semantics and identity-checked cancellation. Windows CI covers the remote control plane. Fixtures cannot establish live HPC resource/configuration support.
+Native Scheduler tests use bounded transport fixtures for exact directives/state/accounting/error behavior. Real POSIX Shell integration verifies accepted jobs survive session exit, execution plan semantics and identity-checked cancellation. Windows is not tested. Fixtures cannot establish live HPC resource/configuration support.
 
 Use typed structured errors, explicit uncertain mutation outcomes, finite deadlines and bounded memory. No permanent coroutine/session/timer per Job. No SQLite transactions surrounding SSH or native scheduler operations.
