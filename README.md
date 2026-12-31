@@ -105,7 +105,7 @@ for the details.
 ## Building from source
 
 Building requires Go 1.26 or later (the version is fixed by `go.mod`),
-Python 3.12 or later with [uv](https://docs.astral.sh/uv/), and Node.js 22 for
+Python 3.12 or later with [uv](https://docs.astral.sh/uv/), and Node.js 26 for
 the TypeScript SDK. The service executable is compiled into the Python package
 tree before the package is installed.
 

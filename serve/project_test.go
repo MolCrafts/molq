@@ -6,10 +6,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
-
-	"github.com/MolCrafts/molq/scheduler"
+	"time"
 
 	"github.com/MolCrafts/molq/protocol"
+	"github.com/MolCrafts/molq/scheduler"
 )
 
 func projectService(t *testing.T) (*Service, string) {
@@ -17,13 +17,27 @@ func projectService(t *testing.T) (*Service, string) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX target fixture")
 	}
-	root := t.TempDir()
+	root := jobRoot(t)
 	service, err := Open(filepath.Join(root, "registry.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { service.Close() })
 	return service, root
+}
+
+// jobRoot is a directory for real jobs. A job outlives the test that submits it and
+// may still write there while the test cleans up, so removing it is repeated.
+func jobRoot(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	t.Cleanup(func() {
+		limit := time.Now().Add(10 * time.Second)
+		for os.RemoveAll(root) != nil && time.Now().Before(limit) {
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
+	return root
 }
 
 func register(t *testing.T, service *Service, definition map[string]any) string {
