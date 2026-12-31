@@ -36,4 +36,4 @@ def test_examples_stdout_is_json(name, tmp_path):
     assert all(isinstance(record, dict) for record in records)
     if name == "01_basic.py":
         assert records[0]["completion"]["successful"] is True
-        assert records[1]["text"] == "molq 0.9.0\n"
+        assert records[1]["text"] == "hello molq\n"

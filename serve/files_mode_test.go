@@ -49,3 +49,25 @@ func TestMkdirModeIsMaskedByTheUmask(t *testing.T) {
 		t.Errorf("created parent: mode = %o, want 750", mode)
 	}
 }
+
+func TestTouchModeIsMaskedByTheUmaskAndOnlyForNewFiles(t *testing.T) {
+	previous := syscall.Umask(0o027)
+	defer syscall.Umask(previous)
+	localAndRemote(t, func(f fileCall, root string) {
+		for name, c := range map[string]struct {
+			params map[string]any
+			want   int
+		}{
+			"default": {map[string]any{}, 0o640},
+			"program": {map[string]any{"mode": 0o777}, 0o750},
+			"private": {map[string]any{"mode": 0o600}, 0o600},
+		} {
+			c.params["path"] = filepath.Join(root, name)
+			f.ok("files.touch", c.params)
+			f.ok("files.touch", map[string]any{"path": c.params["path"], "exist_ok": true, "mode": 0o777})
+			if mode := f.ok("files.stat", map[string]any{"path": c.params["path"]})["mode"]; mode != c.want {
+				f.t.Errorf("%s: mode = %o, want %o", name, mode, c.want)
+			}
+		}
+	})
+}

@@ -32,7 +32,7 @@ def test_watchdog_files_are_read_through_logs(tmp_path, monkeypatch):
     project = tmp_path / "project"
     project.mkdir()
     gpu = GPUWatchdog(interval_seconds=1, grace_seconds=0, idle_seconds=1)
-    with Molq(registry=tmp_path / "registry.db", config=tmp_path / "c.json") as mq:
+    with Molq(registry=tmp_path / "registry.db") as mq:
         local = mq.clusters.register(name="local", scheduler="shell")
         spec = JobSpec.argv(["sleep", "2"], watchdog=Watchdog(gpu))
         normalized = local.preview(spec, project_root=project)["spec"]

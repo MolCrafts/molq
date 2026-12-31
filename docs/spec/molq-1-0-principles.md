@@ -2,7 +2,7 @@
 
 现行规范：以下 50 条取消了 capability 层，统一 Scheduler 术语，并把监视策略移出 Cluster。一个 registry 正常对应一个 active serve 进程。实现合同见 [runtime spec](molq-1-0-runtime-spec.md)。本文的 `Scheduler` 指 molq 实现抽象；“原生调度器 / native scheduler”指外部 Slurm、PBS、LSF。
 
-名称以现在的命令为准：业务进程是 `serve`，周期客户端是 `watch`。没有 Web UI，没有 1.0 之前的 API 版本，也没有 schema 迁移。配置是 JSON 或 YAML 文件，不使用 molcfg，不读取 `MOLQ_*`。下面条文里的 Runtime 指这个 serve 进程，Observer 指 `watch`。
+名称以现在的命令为准：业务进程是 `serve`，周期客户端是 `watch`。没有 Web UI，没有 1.0 之前的 API 版本。registry 只从上一版布局升级，其他布局一律拒绝。配置是 JSON 或 YAML 文件，不使用 molcfg，不读取 `MOLQ_*`。下面条文里的 Runtime 指这个 serve 进程，Observer 指 `watch`。
 
 ## 一、单一实现，所有客户端平权
 
@@ -74,10 +74,10 @@
 ## 四、原生调度器是 Job 真相，molq 不复制世界
 
 17. **原生调度器是任务运行状态的事实来源。**
-    queued、running、completed、failed、cancelled 等状态应直接来自原生调度器/live accounting；没有批调度器的 Shell 目标依赖原始 launch/process/exit 证据，不建立通用状态镜像。
+    queued、running、completed、failed、cancelled 等状态应直接来自原生调度器/live accounting；没有批调度器的 Shell 目标依赖原始 launch/process/exit 证据。
 
-18. **默认不持久化 Job 状态镜像。**
-    molq 不维护一份长期 `JobState` 数据库去复制原生调度器已经拥有的信息。
+18. **未结束的 Job 不存状态；已结束的 Job 只存一次结局。**
+    确认结束后，结局和输出存入 `jobs`、`job_output`，molq 自己在目标端写的文件随即删除；3 天后记录也删除。不保存状态变化历史。
 
 19. **Cache 必须可丢弃。**
     Runtime 可以缓存 queue、job snapshot、health、freshness 等信息，但 cache 丢失后必须能够重新查询原生调度器恢复。
@@ -87,12 +87,14 @@
     - Cluster registry；
     - molq settings；
     - presets/defaults；
-    - 必要的 Runtime-owned 用户偏好。
+    - 必要的 Runtime-owned 用户偏好；
+    - 经 molq 提交的作业：排队与占用的额度、防重依据、结局和输出（3 天）；
+    - 由 molq 打开的机器：状态与地址。
 
-    原生调度器已经拥有的状态不得为了方便查询而永久复制。
+    原生调度器已经拥有的状态不得永久复制。
 
 21. **Persistence 是实现细节，不是领域模型。**
-    唯一的 SQLite 保存 Cluster registry、registry 身份和提交防重证据。settings/presets 使用 JSON 或 YAML 配置文件，但不能再次演化成隐藏的 Job lifecycle database。
+    molq 在本机只写一个 SQLite，五张表：settings、clusters、machines、jobs、job_output。配置文件只保存启动前就要知道的监听地址和 client 连接。
 
 22. **Client 永远不能直接访问 Runtime 持久层。**
     Cluster/Runtime-owned config 的读取和修改必须经过公共 runtime API；client-local 连接、观察 cadence 与通知路由配置由各 client 自行加载，不属于 registry。
@@ -133,7 +135,7 @@
     不得因为 runtime 停止而关闭一个由用户或其他程序建立的 ControlMaster。
 
 32. **Transport 与 Scheduler 必须正交。**
-    SSH Transport 不理解 Slurm 语义；SlurmScheduler 不实现 SSH。Scheduler 只通过 Transport 执行操作。
+    SSH Transport 不理解 Slurm 语义；SlurmScheduler 不实现 SSH。Scheduler 只通过 Transport 执行操作。机器的开与关（Lifecycle）是第三个正交的概念：平台程序只实现怎么开、怎么关，何时开关由 molq 决定；做镜像（Image）是第四个。四者都可以换成站点自己的程序，写法都是 Cluster 定义里的 `{command, config}`；作业描述、队列、额度、脚本、输出与清理始终属于 molq。
 
 ---
 

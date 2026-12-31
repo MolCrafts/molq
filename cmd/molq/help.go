@@ -29,6 +29,7 @@ Clusters:
   molq cluster get CLUSTER
   molq cluster register --definition JSON
   molq cluster update CLUSTER --definition JSON --revision N
+  molq cluster close CLUSTER [--force]
   molq cluster remove CLUSTER --revision N
 
 Jobs:
@@ -61,7 +62,7 @@ Process:
 
 Where data lives:
   --registry PATH      Registry database. Default: ~/.molcrafts/molq/registry.db
-  --config PATH        JSON or YAML settings. Default file is optional
+  --config PATH        JSON or YAML file. Only the default file may be missing
   --endpoint URL       Use a running serve process instead of a local registry
   --token TEXT         Bearer token for --endpoint
   --json               Print the JSON object even when stdout is a terminal
@@ -72,6 +73,8 @@ watch prints one JSON-RPC notification or error per line. Exit codes are
 unchanged.
 
 JSON or @file values are the public request shapes from molq discover.
+An option a command does not have is an error, never ignored, and so is an
+empty value. --option=value works like --option value.
 --name and --comment apply only to argv submission. With --spec, put them in
 the spec. Give argv or --spec, not both. --ref is the JobRef, not the whole
 submit response. Cancellation acceptance is not proof the job has stopped.
@@ -88,28 +91,45 @@ var commandHelp = map[string]string{
   Exit 0 means registry, configuration when present, and hello all passed.`,
 	"doctor": `molq doctor
   Run the same checks as health and explain each one.
-  A failed check includes its path and the error kind and message.
+  A failed check includes its path and the whole error. A configuration that
+  cannot be read fails hello too, and the registry is not checked then.
   Exit 0 means every check passed. Nothing is submitted.`,
 	"discover": `molq discover
-  Print the public method catalog, request schemas, and result types.`,
+  Print the public method catalog, request and result schemas, and the error
+  kinds with their exit codes.`,
 	"cluster": `molq cluster list
   molq cluster get CLUSTER
   molq cluster register --definition JSON
   molq cluster update CLUSTER --definition JSON --revision N
+  molq cluster close CLUSTER [--force]
   molq cluster remove CLUSTER --revision N
 
   A cluster is a destination, not an SSH host. CLUSTER is a name or id.
   --definition is a cluster object, or @file. update and remove require the
   revision you last read. On a terminal, list prints a table; --json prints
-  the JSON object.`,
+  the JSON object.
+  With a lifecycle, molq opens the cluster's machine when a job is submitted,
+  runs every job on it and closes it when it has been idle. list and get show
+  its state. close closes it now; it refuses while jobs are unfinished.
+  --force closes it in any case, also when it does not answer: jobs running
+  there end as node_failure, and waiting jobs open a new machine. It closes the
+  machines of jobs with their own image too, which machine.jobs lists.`,
+	"image": `molq image plan CLUSTER --profile JSON [--lock JSON]
+  molq image build CLUSTER --profile JSON [--lock JSON]
+  molq image resolve CLUSTER REFERENCE
+
+  Make an image that jobs can name as execution.container.image. The program in
+  the cluster's "image" does it, on this computer; it defines what a profile is.
+  plan builds nothing. resolve gives the digest that a tag names now. The answer
+  has the reference and details; pass details as --lock to get the same image.`,
 	"job": `molq job submit CLUSTER --project-root PATH [--preset NAME]... -- ARGV
   molq job submit CLUSTER --project-root PATH [--preset NAME]... --spec JSON [--request-key KEY]
   molq job preview CLUSTER --project-root PATH [--preset NAME]... [--spec JSON | -- ARGV]
-  molq job list CLUSTER [--project-root PATH] [--state STATE] [--name NAME]
+  molq job list CLUSTER [--project-root PATH] [--state STATE] [--name NAME] [--limit N] [--after TOKEN]
   molq job status --ref JSON [--consistency live|bounded|cached]
   molq job history CLUSTER [--since TIME] [--until TIME] [--state STATE] [--name NAME] [--limit N]
   molq job history CLUSTER --refs JSON
-  molq job observe CLUSTER [--project-root PATH] [--cursor TOKEN]
+  molq job observe CLUSTER [--project-root PATH] [--cursor TOKEN] [--changes-only]
   molq job cancel --ref JSON [--request-key KEY]
   molq job requeue --ref JSON
   molq job logs --ref JSON [--stream stdout|stderr|gpu|watchdog] [--offset N] [--limit N]
@@ -118,9 +138,12 @@ var commandHelp = map[string]string{
 
   CLUSTER is a name or id. list shows jobs the scheduler currently knows.
   --state may be repeated. On a terminal, list prints a table; --json prints
-  the JSON object. In argv mode, optional scheduling flags are --name,
+  the JSON object. With --limit, list ends with next_after when there are more
+  jobs; give it to --after for the next page. observe --changes-only leaves out
+  the snapshots and prints only what changed since --cursor. In argv mode, optional scheduling flags are --name,
   --comment, --partition and --account. Resource flags are --nodes, --tasks,
-  --cpus-per-task, --memory-bytes and --time-limit-seconds. --gpu-watchdog
+  --cpus-per-task, --memory-bytes and --time-limit-seconds. --image REFERENCE
+  gives the job a machine of its own with that image. --gpu-watchdog
   JSON samples GPU utilization beside the command ({} takes the defaults;
   fields: interval_seconds, grace_seconds, idle_below_percent, idle_seconds,
   action record|terminate; terminate needs a gpu accelerator, Slurm needs
@@ -133,6 +156,7 @@ var commandHelp = map[string]string{
   range filters. wait polls until the job is confirmed finished or the timeout
   expires; the job keeps running if this command stops. cancel asks the
   scheduler to cancel. An accepted result is not proof the job has stopped.
+  When the machine of a job with an image does not answer, cancel closes it.
   --preset applies a saved preset; see molq preset --help. preview prints the
   merged spec and an applied object naming the project binding and presets.
   queue-wait groups your own jobs by native partition, account and QoS and
@@ -173,11 +197,13 @@ var commandHelp = map[string]string{
 	"rpc": `molq rpc METHOD [--params JSON]
   Call one public method. --params is a JSON object, @file, or @- for stdin.
   Method names and fields come from molq discover.`,
-	"serve": `molq serve [--host ADDR] [--port N]
-  molq serve --stdio
+	"serve": `molq serve [--host ADDR] [--port N] [--registry PATH] [--config PATH]
+  molq serve --stdio [--registry PATH] [--config PATH]
   Serve clients. Without --stdio, listen for HTTP and WebSocket.
   --host and --port override the configuration for this start.
-  --stdio speaks JSON-RPC on stdin and stdout.`,
+  --stdio speaks JSON-RPC on stdin and stdout, and ends with stdin.
+  SIGINT or SIGTERM lets running calls finish for up to 30 seconds; a second
+  signal ends the process at once.`,
 	"watch": `molq watch [--cluster NAME] [--project-root PATH] [--interval SECONDS] [--once]
   Periodically ask the serve process for changes.
   --cluster may be repeated. The interval and notification target otherwise

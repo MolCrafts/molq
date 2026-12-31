@@ -42,7 +42,7 @@ func sharedQueryService(t *testing.T, proceed <-chan struct{}) (*Service, *share
 	t.Helper()
 	service, _, ref := observationService(t)
 	item := &sharedScheduler{started: make(chan []string, 16), proceed: proceed, cancelled: make(chan struct{}, 16)}
-	service.schedulers[ref["cluster_id"].(string)] = item
+	attach(t, service, ref["cluster_id"].(string), item)
 	other := map[string]any{}
 	for key, value := range ref {
 		other[key] = value
@@ -210,3 +210,5 @@ func TestQueryFlightsHaveBoundedAdmission(t *testing.T) {
 		t.Fatalf("bounded admission = %#v, calls = %d", err, item.calls.Load())
 	}
 }
+
+func (*sharedScheduler) Receipts() bool { return true }

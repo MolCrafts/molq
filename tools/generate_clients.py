@@ -86,6 +86,7 @@ def type_of(schema, name, language):
         "integer": ("int", "number"),
         "number": ("float", "number"),
         "boolean": ("bool", "boolean"),
+        "null": ("None", "null"),
     }.get(kind, ("Any", "unknown"))[language == "ts"]
 
 
@@ -94,23 +95,34 @@ for name, schema in contract["$defs"].items():
     if p != name:
         py.append(f"{name} = {p}\n")
     ts.append(f"export type {name} = {type_of(schema, name, 'ts')};")
-for name, schema in contract["methods"].items():
-    type_name = "".join(x.title() for x in name.split(".")) + "Params"
-    p = type_of(schema, type_name, "py")
-    if p != type_name:
-        py.append(f"{type_name} = {p}\n")
-    ts.append(f"export type {type_name} = {type_of(schema, type_name, 'ts')};")
+for section, suffix in (("methods", "Params"), ("results", "Result")):
+    for name, schema in contract[section].items():
+        type_name = "".join(x.title() for x in name.split(".")) + suffix
+        p = type_of(schema, type_name, "py")
+        if p != type_name:
+            py.append(f"{type_name} = {p}\n")
+        ts.append(f"export type {type_name} = {type_of(schema, type_name, 'ts')};")
 ts.append(
     "export const methods = " + json.dumps(list(contract["methods"])) + " as const;"
 )
 ts.append(
     "export const mutations = " + json.dumps(contract["mutations"]) + " as const;"
 )
+# The name and the Scheduler of a destination have parameters of their own.
+fields = [
+    name
+    for name in contract["$defs"]["ClusterDefinition"]["properties"]
+    if name not in ("name", "scheduler")
+]
+ts.append("export const destinationFields = " + json.dumps(fields) + " as const;")
 (ROOT / "src/molq/protocol/types.py").write_text("\n".join(py) + "\n")
 (ROOT / "sdk/typescript/src/types.ts").write_text("\n".join(ts) + "\n")
 async_names = {
     "asubmit",
     "_target_project",
+    "_own",
+    "_spec",
+    "_same_registry",
     "invoke",
     "__aenter__",
     "__aexit__",
@@ -123,6 +135,7 @@ async_names = {
     "authenticate",
     "update",
     "remove",
+    "close_machine",
     "submit",
     "transfer",
     "validate",
@@ -131,6 +144,7 @@ async_names = {
     "status",
     "cancel",
     "requeue",
+    "connect",
     "wait",
     "logs",
     "get",
@@ -152,6 +166,9 @@ class MakeAsync(ast.NodeTransformer):
             "rpc",
             "definition",
             "_target_project",
+            "_own",
+            "_spec",
+            "_same_registry",
             "call",
             "connect",
             "close",

@@ -11,26 +11,25 @@ import (
 )
 
 func TestSubmissionCollectsRepeatedPresets(t *testing.T) {
-	flags, positionals := splitArgs([]string{"hpc", "--project-root", "/p", "--preset", "gpu", "--preset", "long", "--", "lmp"})
-	params, err := jobSubmission("preview", positionals, flags)
+	flags, positionals := parsed(t, "job", []string{"submit", "hpc", "--project-root", "/p", "--preset", "gpu", "--preset", "long", "--", "lmp"})
+	params, err := jobSubmission("preview", positionals[1:], flags)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(params["presets"], []any{"gpu", "long"}) {
 		t.Fatalf("presets = %v", params["presets"])
 	}
-	flags, positionals = splitArgs([]string{"hpc", "--project-root", "/p", "--preset", "gpu", "--spec", `{"execution":{"units":[]}}`})
-	if params, err = jobSubmission("submit", positionals, flags); err != nil || params["presets"] == nil {
+	flags, positionals = parsed(t, "job", []string{"submit", "hpc", "--project-root", "/p", "--preset", "gpu", "--spec", `{"execution":{"units":[]}}`})
+	if params, err = jobSubmission("submit", positionals[1:], flags); err != nil || params["presets"] == nil {
 		t.Fatalf("presets with --spec: params=%v err=%v", params, err)
 	}
-	flags, positionals = splitArgs([]string{"hpc", "--project-root", "/p", "--preset", "--", "lmp"})
-	if _, err := jobSubmission("submit", positionals, flags); err == nil {
+	if _, _, err := parseOptions("job", []string{"submit", "hpc", "--project-root", "/p", "--preset", "--", "lmp"}); err == nil {
 		t.Fatal("accepted empty --preset")
 	}
 }
 
 func TestProjectBindingShortcuts(t *testing.T) {
-	flags, _ := splitArgs([]string{"--defaults", `{"scheduling":{"account":"old","qos":"q"},"env":{"A":"1"}}`, "--account", "chem", "--note", "grant 42"})
+	flags, _ := parsed(t, "project", []string{"set", "hpc", "/p", "--defaults", `{"scheduling":{"account":"old","qos":"q"},"env":{"A":"1"}}`, "--account", "chem", "--note", "grant 42"})
 	params, err := projectBinding("hpc", "/home/u/p", flags)
 	if err != nil {
 		t.Fatal(err)
@@ -64,7 +63,7 @@ func TestPreferenceCommandsRoute(t *testing.T) {
 	}
 	molq := func(args ...string) any {
 		t.Helper()
-		base := []string{"--registry", filepath.Join(root, "registry.db"), "--config", filepath.Join(root, "config.json"), "--json"}
+		base := []string{"--registry", filepath.Join(root, "registry.db"), "--json"}
 		output, err := exec.Command(binary, append(base, args...)...).CombinedOutput()
 		if err != nil {
 			t.Fatalf("%v: %v\n%s", args, err, output)

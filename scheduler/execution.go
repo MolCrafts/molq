@@ -2,7 +2,10 @@ package scheduler
 
 import (
 	"sort"
+	"strconv"
 	"strings"
+
+	"github.com/MolCrafts/molq/protocol"
 )
 
 // RenderExecution turns a validated plan into the allocation-internal script.
@@ -24,7 +27,7 @@ func RenderExecution(spec map[string]any, launch func(map[string]any, string) (s
 	names := map[string]string{}
 	for index, item := range units {
 		unit := mapAny(item)
-		name := "molq_unit_" + itoa(index)
+		name := "molq_unit_" + strconv.Itoa(index)
 		id, _ := unit["id"].(string)
 		names[id] = name
 		command := mapAny(unit["command"])
@@ -55,8 +58,8 @@ func RenderExecution(spec map[string]any, launch func(map[string]any, string) (s
 		for _, key := range keys {
 			body = append(body, "export "+key+"="+quote(environment[key]))
 		}
-		if threads, ok := AsInt(mapAny(unit["launch"])["threads"]); ok {
-			body = append(body, "export OMP_NUM_THREADS="+itoa(threads))
+		if threads, ok := protocol.Int(mapAny(unit["launch"])["threads"]); ok {
+			body = append(body, "export OMP_NUM_THREADS="+strconv.Itoa(threads))
 		}
 		launched, err := launch(unit, payload)
 		if err != nil {
@@ -86,7 +89,7 @@ func RenderExecution(spec map[string]any, launch func(map[string]any, string) (s
 			}
 			names = append(names, name)
 		}
-		name := "molq_plan_" + itoa(counter)
+		name := "molq_plan_" + strconv.Itoa(counter)
 		counter++
 		lines = append(lines, name+"() (")
 		if plan["kind"] == "sequence" {
@@ -124,26 +127,4 @@ func environmentKeys(environment map[string]string) []string {
 	}
 	sort.Strings(keys)
 	return keys
-}
-
-func itoa(value int) string {
-	if value == 0 {
-		return "0"
-	}
-	var digits [20]byte
-	i := len(digits)
-	negative := value < 0
-	if negative {
-		value = -value
-	}
-	for value > 0 {
-		i--
-		digits[i] = byte('0' + value%10)
-		value /= 10
-	}
-	if negative {
-		i--
-		digits[i] = '-'
-	}
-	return string(digits[i:])
 }

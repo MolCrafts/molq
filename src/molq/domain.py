@@ -2,21 +2,77 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from collections.abc import Mapping
+from collections.abc import Sequence as Arguments
+from dataclasses import dataclass, fields, is_dataclass
+from pathlib import PurePath
 from typing import TYPE_CHECKING, Any
+
+from molq.errors import MolqError
 
 if TYPE_CHECKING:
     from molq.environment import Environment
 
 
-def _wire(value: Any) -> Any:
-    if hasattr(value, "__dataclass_fields__"):
-        value = asdict(value)
-    if isinstance(value, dict):
-        return {k: _wire(v) for k, v in value.items() if v is not None}
+def wire_value(value: Any, name: str = "value") -> Any:
+    """Convert a request value, with everything inside it, to JSON values.
+
+    Args:
+        value: JSON values, value constructors and paths, nested in any way.
+        name: How an error names this value.
+
+    Returns:
+        Any: The JSON value. A field of a value constructor that is None is left
+            out; None in a mapping stays, and the runtime decides about it.
+
+    Raises:
+        MolqError: Something inside is none of these; ``field`` says where.
+    """
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    if isinstance(value, PurePath):
+        return value.as_posix()
+    if is_dataclass(value) and not isinstance(value, type):
+        given = {field.name: getattr(value, field.name) for field in fields(value)}
+        return {
+            key: wire_value(item, f"{name}.{key}")
+            for key, item in given.items()
+            if item is not None
+        }
+    if isinstance(value, Mapping):
+        for key in value:
+            if not isinstance(key, str):
+                raise MolqError("INVALID_INPUT", "Names must be strings", field=name)
+        return {key: wire_value(item, f"{name}.{key}") for key, item in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_wire(v) for v in value]
-    return value
+        return [wire_value(item, f"{name}[{i}]") for i, item in enumerate(value)]
+    raise MolqError(
+        "INVALID_INPUT",
+        "This value has no JSON form",
+        field=name,
+        type=type(value).__name__,
+    )
+
+
+def _arguments(argv: Any) -> list[Any]:
+    # list("echo hi") would make every letter an argument.
+    if isinstance(argv, (str, bytes)):
+        raise MolqError(
+            "INVALID_INPUT",
+            "Expected a list of arguments; use ExecutionUnit.shell for a command line",
+        )
+    return list(argv)
+
+
+def _wrapped(environment: Environment, command: list[Any]) -> list[Any]:
+    # An environment sees strings. The paths go back in after that, because a
+    # path knows its cluster and submission checks that.
+    spelled = wire_value(command, "argv")
+    argv = list(environment.wrap(spelled))
+    for start in range(len(argv) - len(spelled), -1, -1):
+        if argv[start : start + len(spelled)] == spelled:
+            return [*argv[:start], *command, *argv[start + len(spelled) :]]
+    return argv
 
 
 class Value:
@@ -29,7 +85,7 @@ class Value:
             dict[str, Any]: JSON-shaped fields with None fields omitted and tuples
                 converted to arrays. Validation remains a runtime operation.
         """
-        return _wire(self)
+        return wire_value(self, type(self).__name__)
 
 
 @dataclass(frozen=True)
@@ -94,7 +150,10 @@ class Scheduling(Value):
         account (str | None): Native billing account.
         qos (str | None): Native quality-of-service selector.
         reservation (str | None): Native reservation selector.
-        priority (int | None): Nonnegative native priority request.
+        priority (int | None): Nonnegative; higher goes first, 0 when not given.
+            It orders the jobs that wait in molq for a budget or a machine and
+            those that wait for a Shell capacity, and is passed on as the native
+            priority of a batch scheduler, whose site limits its range.
         exclusive (bool | None): Whether to request exclusive allocation.
         dependencies (tuple[dict[str, Any], ...] | None): Each dependency supplies
             a registry-qualified ref and an explicit condition: after,
@@ -139,7 +198,7 @@ class ExecutionUnit(Value):
         id (str): Unique unit identifier referenced by the execution plan.
         command (dict[str, Any]): Canonical argv, shell or script command value.
         env (dict[str, str] | None): Unit environment additions or overrides.
-        cwd (str | None): Target working directory for this unit.
+        cwd (str | PurePath | None): Target working directory for this unit.
         stdout (str | None): Explicit target stdout path.
         stderr (str | None): Explicit target stderr path.
         launch (Launch | None): Direct or MPI process launch request.
@@ -150,7 +209,7 @@ class ExecutionUnit(Value):
     id: str
     command: dict[str, Any]
     env: dict[str, str] | None = None
-    cwd: str | None = None
+    cwd: str | PurePath | None = None
     stdout: str | None = None
     stderr: str | None = None
     launch: Launch | None = None
@@ -160,7 +219,7 @@ class ExecutionUnit(Value):
     def argv(
         cls,
         id: str,
-        argv: list[str],
+        argv: Arguments[str | PurePath],
         *,
         environment: Environment | None = None,
         **kwargs: Any,
@@ -169,7 +228,8 @@ class ExecutionUnit(Value):
 
         Args:
             id (str): Unique unit identifier.
-            argv (list[str]): Executable and its literal argument vector.
+            argv: Executable and its literal argument vector; a path is sent
+                as it is written on its host.
             environment: Optional prepared environment for this command.
             **kwargs (Any): Additional ExecutionUnit constructor fields.
 
@@ -177,11 +237,12 @@ class ExecutionUnit(Value):
             ExecutionUnit: An argv command holding a copy of the argument list.
 
         Raises:
+            MolqError: ``argv`` is one string and not a list of arguments.
             TypeError: Additional fields do not match the constructor signature.
         """
-        command = list(argv)
+        command = _arguments(argv)
         if environment is not None:
-            command = environment.wrap(command)
+            command = _wrapped(environment, command)
         return cls(id, {"kind": "argv", "argv": command}, **kwargs)
 
     @classmethod
@@ -304,6 +365,35 @@ class Watchdog(Value):
 
 
 @dataclass(frozen=True)
+class Mount(Value):
+    """A file or directory that is copied to the machine of one job.
+
+    Args:
+        source (str): Absolute path where ``molq serve`` runs.
+        target (str): Absolute path on the machine. Changes there stay there.
+    """
+
+    source: str | PurePath
+    target: str | PurePath
+
+
+@dataclass(frozen=True)
+class Container(Value):
+    """A machine of its own for one job, in an image the job names.
+
+    Args:
+        image (str): Image name as the cluster's lifecycle program reads it.
+        mounts (tuple[Mount, ...] | None): Copied before the job runs.
+
+    Only a cluster with a ``lifecycle`` accepts it. What the job writes into its
+    run directory is copied back to the same path where ``molq serve`` runs.
+    """
+
+    image: str
+    mounts: tuple[Mount, ...] | None = None
+
+
+@dataclass(frozen=True)
 class Execution(Value):
     """One or more units with an optional compositional plan.
 
@@ -312,15 +402,17 @@ class Execution(Value):
         plan (UnitRef | Sequence | Parallel | None): Plan referencing every unit
             exactly once; required when more than one unit is supplied.
         env (dict[str, str] | None): Execution-wide environment additions.
-        cwd (str | None): Execution-wide target working directory.
+        cwd (str | PurePath | None): Execution-wide target working directory.
         watchdog (Watchdog | None): Monitors that run beside the plan.
+        container (Container | None): A machine of its own, in this image.
     """
 
     units: tuple[ExecutionUnit, ...]
     plan: UnitRef | Sequence | Parallel | None = None
     env: dict[str, str] | None = None
-    cwd: str | None = None
+    cwd: str | PurePath | None = None
     watchdog: Watchdog | None = None
+    container: Container | None = None
 
 
 @dataclass(frozen=True)
@@ -344,7 +436,7 @@ class JobSpec(Value):
     @classmethod
     def argv(
         cls,
-        argv: list[str],
+        argv: Arguments[str | PurePath],
         *,
         resources: Resources | None = None,
         scheduling: Scheduling | None = None,
@@ -354,8 +446,8 @@ class JobSpec(Value):
         """Construct a specification for one literal argument-vector command.
 
         Args:
-            argv (list[str]): Executable and its literal arguments, copied into
-                the single execution unit.
+            argv: Executable and its literal arguments, copied into the single
+                execution unit; a path is sent as it is written on its host.
             resources (Resources | None): Optional allocation budget.
             scheduling (Scheduling | None): Optional queue placement intent.
             environment: Optional prepared environment for this command.
@@ -363,6 +455,9 @@ class JobSpec(Value):
 
         Returns:
             JobSpec: A single-unit request without validation or defaults merging.
+
+        Raises:
+            MolqError: ``argv`` is one string and not a list of arguments.
         """
         return cls(
             execution=Execution(

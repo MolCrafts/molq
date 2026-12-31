@@ -13,7 +13,8 @@ The schema is `protocol/contract.json`; `--version` reports the product version.
 - Explicit resources, scheduling, MPI launch, and composable execution plans.
 - Saved job references, batch observation, native history, and bounded log reads.
 - Shared status, completion, errors and time units (seconds) across clients.
-- JSON output for CLI commands, help, version and diagnostics; NDJSON for watch.
+- JSON output for CLI commands, version and diagnostics; NDJSON for watch. Help is
+  text, and the two lists are tables on a terminal.
 - An RPC watcher with optional notifications.
 
 See [scheduler mappings](schedulers.md#scheduler-mappings) for representation limits.
@@ -25,9 +26,13 @@ Use `submit(...)` to bind a destination, then decorate functions that yield
 `Submitor`, `JobStore`, the previous plugins, and old CLI commands are removed.
 The [quickstart](getting-started.md) covers their replacement.
 
-Use a fresh registry for 0.9.0. Older registry layouts are rejected and left
-unchanged; no job-database migration runs. Preserve old files and use the native
-scheduler to follow allocations already accepted before upgrading.
+The 0.8 job database is not read, changed or deleted. Use the native scheduler to
+follow allocations it has accepted.
 
-Settings and presets now live in `~/.molcrafts/molq/config.json`. Job state and
-history come from the native scheduler or Shell target receipts.
+Settings, presets and project defaults live in the registry. A running job's state
+comes from the native scheduler or its Shell receipts. How a job ended and its
+output stay in the registry for 3 days; older history is the scheduler's.
+
+A registry of the 0.9 development version before this one is
+[upgraded](configuration.md#what-is-kept-and-for-how-long) on the first start.
+Any other layout is refused and left unchanged.

@@ -1,17 +1,23 @@
-import test from 'node:test';
+import test, {after} from 'node:test';
+import {mkdtempSync, rmSync} from 'node:fs';
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
+import {readFileSync} from 'node:fs';
 import {StdioWire} from '../dist/node.js';
 import {Molq,methods,MolqError,HttpWire,submit as browserSubmit,JobSpec} from '../dist/index.js';
+const {version}=JSON.parse(readFileSync(new URL('../package.json',import.meta.url)));
+// The real home has the configuration and the service of this machine.
+process.env.HOME = mkdtempSync(join(tmpdir(), 'molq-home-'));
+after(() => rmSync(process.env.HOME, {recursive: true, force: true}));
 
 test('Native TS client uses the same Runtime and schema',async()=>{
   const temp=await mkdtemp(join(tmpdir(),'molq-ts-'));
   const python=process.env.MOLQ_TEST_PYTHON || resolve('../../.venv/bin/python');
   const mq=new Molq(new StdioWire([python,'-m','molq','serve','--stdio','--registry',join(temp,'registry.db')]));
   try{
-    const hello=await mq.connect();assert.equal(hello.release,'0.9.0');assert.deepEqual(hello.methods,methods);
+    const hello=await mq.connect();assert.equal(hello.release,version);assert.deepEqual(hello.methods,methods);
     const destination=await mq.clusters.register({name:'local',scheduler:'shell'});
     const job=await destination.submit(JobSpec.argv([python,'-c','print("typescript")']), {projectRoot: temp});
     const result=await job.wait(10,0.05);assert.equal(result.completion.successful,true);
@@ -63,7 +69,7 @@ test('HTTP peer shares Runtime semantics and structured authentication errors', 
     await assert.rejects(()=>denied.connect(),error=>error instanceof MolqError && error.kind==='AUTH_REQUIRED');
     await denied.close();
     mq=new Molq(new HttpWire(endpoint,token));
-    assert.equal((await mq.connect()).release,'0.9.0');
+    assert.equal((await mq.connect()).release,version);
     const destination=await mq.clusters.register({name:'local',scheduler:'shell'});
     const hpc=await browserSubmit('local',{endpoint,token,projectRoot:temp});
     let job;
@@ -87,7 +93,7 @@ test('Preference handles map onto their RPC params', async()=>{
   const {realpath} = await import('node:fs/promises');
   const temp=await mkdtemp(join(tmpdir(),'molq-ts-prefs-'));
   const python=process.env.MOLQ_TEST_PYTHON || resolve('../../.venv/bin/python');
-  const mq=new Molq(new StdioWire([python,'-m','molq','serve','--stdio','--registry',join(temp,'registry.db'),'--config',join(temp,'config.json')]));
+  const mq=new Molq(new StdioWire([python,'-m','molq','serve','--stdio','--registry',join(temp,'registry.db')]));
   try{
     const project=await realpath(temp);
     const hpc=await mq.clusters.register({name:'hpc',scheduler:'slurm'});

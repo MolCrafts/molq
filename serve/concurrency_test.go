@@ -55,7 +55,7 @@ func batchService(t *testing.T, count int, started chan<- string, proceed <-chan
 		item := &blockingScheduler{job: scheduler.Job{
 			NativeID: fmt.Sprintf("job-%d", i), Incarnation: "submitted-1", State: "running", Source: "queue",
 		}, started: started, proceed: proceed}
-		service.schedulers[cluster["id"].(string)] = item
+		attach(t, service, cluster["id"].(string), item)
 		ref, err := service.ref(cluster, item.job)
 		if err != nil {
 			t.Fatal(err)
@@ -171,3 +171,5 @@ func TestQueuedCancellationIsNotApplied(t *testing.T) {
 		t.Fatal("cancelled mutation remained blocked")
 	}
 }
+
+func (*blockingScheduler) Receipts() bool { return true }

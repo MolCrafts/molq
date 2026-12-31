@@ -98,3 +98,35 @@ def test_path_transfer_makes_destination_a_copy(tmp_path):
         assert not (remote / "build").exists()
         with pytest.raises(MolqError, match="Transport owns"):
             remote.transfer(mq.Path(tmp_path / "back"), "--rsync-path=sudo rsync")
+
+
+def test_local_pages_have_the_shape_of_cluster_pages(tmp_path):
+    for name in ("b", "a", ".hidden"):
+        (tmp_path / name).write_text(name)
+    (tmp_path / "dir").mkdir()
+    (tmp_path / "gone").symlink_to("nowhere")
+    page = mq.Path(tmp_path.as_posix()).list_page(limit=3)
+    assert [entry["name"] for entry in page["entries"]] == [".hidden", "a", "b"]
+    assert page["next_after"] == "b"
+    rest = mq.Path(tmp_path.as_posix()).list_page(after="b", with_stat=True)
+    assert [(e["name"], e["kind"]) for e in rest["entries"]] == [
+        ("dir", "directory"),
+        ("gone", "missing"),
+    ]
+    assert rest["entries"][1]["is_symlink"] and rest["next_after"] is None
+
+
+def test_local_files_are_read_in_a_batch(tmp_path):
+    (tmp_path / "a").write_bytes(b"abc")
+    (tmp_path / "big").write_bytes(b"x" * 10)
+    (tmp_path / "link").symlink_to("/etc")
+    root = mq.Path(tmp_path.as_posix(), root=tmp_path.as_posix())
+    names = [str(root / name) for name in ("a", "big", "none", "link")] + [str(root)]
+    items = root.read_many(names, max_bytes=5)["items"]
+    assert items[0] == {"path": names[0], "data": "YWJj"}
+    assert [item["error"]["context"]["reason"] for item in items[1:]] == [
+        "limit",
+        "not_found",
+        "outside_root",
+        "is_directory",
+    ]

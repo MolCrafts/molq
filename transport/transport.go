@@ -4,12 +4,9 @@ package transport
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os/exec"
-	posixpath "path"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -41,17 +38,61 @@ type Transport interface {
 // Local runs commands on this machine without a shell.
 type Local struct{}
 
-// SSH invokes system OpenSSH. Connection setup stays in OpenSSH.
-type SSH struct{ Alias string }
+// SSH invokes system OpenSSH. Connection setup stays in OpenSSH. Alias is a
+// name OpenSSH resolves itself; a machine that was just opened has none, so it
+// is reached at Address instead.
+type SSH struct {
+	Alias   string
+	Address Address
+}
+
+// Address is an SSH destination outside the user's OpenSSH configuration.
+type Address struct {
+	Host, User, ProxyJump, IdentityFile string
+	Port                                int
+	// Opening names one opening of the machine. A later machine at the same
+	// address has other host keys, so each opening gets a connection and a
+	// known-hosts file of its own.
+	Opening string
+}
+
+// None fails every call. It stands for a transport molq does not know, so that
+// nothing meant for another machine ever runs on this one.
+type None struct{}
 
 // Create selects the configured transport.
 func Create(definition map[string]any) Transport {
-	if definition["kind"] == "ssh" {
-		alias, _ := definition["alias"].(string)
-		return SSH{Alias: alias}
+	word := func(source map[string]any, key string) string { text, _ := source[key].(string); return text }
+	if argv, config := protocol.Program(definition); len(argv) > 0 {
+		return Program{argv: argv, config: config, connection: definition["connection"]}
 	}
-	return Local{}
+	switch definition["kind"] {
+	case "ssh":
+		if at, ok := definition["connection"].(map[string]any); ok {
+			port, _ := protocol.Int(at["port"])
+			return SSH{Address: Address{Host: word(at, "host"), User: word(at, "user"), Port: port,
+				ProxyJump: word(at, "proxy_jump"), IdentityFile: word(at, "identity_file"), Opening: word(definition, "opening")}}
+		}
+		return SSH{Alias: word(definition, "alias")}
+	case "local":
+		return Local{}
+	}
+	return None{} // Never this host by default.
 }
+
+func noTarget() error {
+	return protocol.Fail("TRANSPORT_UNAVAILABLE", "Unknown transport of this Cluster", map[string]any{
+		"dispatched": false,
+	})
+}
+
+func (None) Run(context.Context, []string, time.Duration, []byte, bool) (Result, error) {
+	return Result{}, noTarget()
+}
+
+func (None) Read(context.Context, string, int, int) ([]byte, error) { return nil, noTarget() }
+
+func (None) Write(context.Context, string, []byte, *int) error { return noTarget() }
 
 func (Local) Run(ctx context.Context, argv []string, timeout time.Duration, input []byte, hasInput bool) (Result, error) {
 	if len(argv) == 0 {
@@ -62,10 +103,9 @@ func (Local) Run(ctx context.Context, argv []string, timeout time.Duration, inpu
 	cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...)
 	configureCommand(cmd)
 	cmd.WaitDelay = 2 * time.Second
-	var stdout, stderr bytes.Buffer
 	var exceeded atomic.Bool
-	cmd.Stdout = limitWriter{buf: &stdout, exceeded: &exceeded, cancel: cancel}
-	cmd.Stderr = limitWriter{buf: &stderr, exceeded: &exceeded, cancel: cancel}
+	stdout, stderr := captures(ctx, &exceeded, cancel)
+	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if hasInput {
 		cmd.Stdin = bytes.NewReader(input)
 	}
@@ -75,11 +115,12 @@ func (Local) Run(ctx context.Context, argv []string, timeout time.Duration, inpu
 		// The command exited, but a helper still owns an inherited output pipe.
 		// Stop only this command's process group; detached allocations own theirs.
 		_ = cmd.Cancel()
+		err = nil // It succeeded, and what it wrote is here.
 	}
 	if exceeded.Load() {
 		return Result{}, protocol.Fail("PARTIAL_FAILURE", "Command output exceeds bounded frame size", map[string]any{"command": argv[0], "limit": outputLimit, "dispatched": dispatched})
 	}
-	if runCtx.Err() != nil {
+	if err != nil && runCtx.Err() != nil {
 		message := "Target command cancelled"
 		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 			message = "Target command deadline exceeded"
@@ -101,11 +142,11 @@ func (Local) Run(ctx context.Context, argv []string, timeout time.Duration, inpu
 
 func (s SSH) Run(ctx context.Context, argv []string, timeout time.Duration, input []byte, hasInput bool) (Result, error) {
 	remote := shellJoin(argv)
-	args, err := SSHCommand(s.Alias)
+	args, err := s.Command()
 	if err != nil {
 		return Result{}, err
 	}
-	args = append(args, "--", s.Alias, remote)
+	args = append(args, "--", s.Destination(), remote)
 	result, err := (Local{}).Run(ctx, args, timeout, input, hasInput)
 	if err == nil && result.ReturnCode == 255 {
 		failure := sshFailure(result.Stderr)
@@ -116,78 +157,43 @@ func (s SSH) Run(ctx context.Context, argv []string, timeout time.Duration, inpu
 }
 
 func (s SSH) Read(ctx context.Context, path string, offset, limit int) ([]byte, error) {
-	if offset < 0 || limit < 0 || limit > fileChunkLimit {
-		return nil, protocol.Fail("INVALID_INPUT", "Invalid target file range", nil)
-	}
-	if limit == 0 {
-		return []byte{}, nil
-	}
-	// Read an aligned window using only portable dd operands. Slice the
-	// leading/trailing blocks locally to retain exact byte offset semantics.
-	blockSize := min(fileBlockSize, limit)
-	prefix := offset % blockSize
-	blocks := (prefix + limit + blockSize - 1) / blockSize
-	result, err := s.Run(ctx, []string{"dd", "if=" + path, fmt.Sprintf("bs=%d", blockSize), fmt.Sprintf("skip=%d", offset/blockSize), fmt.Sprintf("count=%d", blocks)}, 30*time.Second, nil, false)
-	if err != nil {
-		return nil, err
-	}
-	if result.ReturnCode != 0 {
-		return nil, protocol.Fail("FILE_UNAVAILABLE", "Cannot read remote target file", map[string]any{"path": path})
-	}
-	start := min(prefix, len(result.Stdout))
-	end := min(start+limit, len(result.Stdout))
-	return result.Stdout[start:end], nil
+	return readRemote(ctx, s, path, offset, limit)
 }
 
 func (s SSH) Write(ctx context.Context, path string, data []byte, offset *int) error {
-	parent := posixpath.Dir(path)
-	var nonce [8]byte
-	_, _ = rand.Read(nonce[:])
-	temp := path + "." + hex.EncodeToString(nonce[:]) + ".tmp"
-	q := func(value string) string { return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'" }
-	script := fmt.Sprintf("umask 077; mkdir -p -- %s && cat > %s && mv -f -- %s %s", q(parent), q(temp), q(temp), q(path))
-	if offset != nil {
-		if *offset < 0 {
-			return protocol.Fail("INVALID_INPUT", "Invalid target file offset", nil)
-		}
-		blockSize := 1
-		if *offset%fileBlockSize == 0 {
-			blockSize = fileBlockSize
-		}
-		script = fmt.Sprintf("umask 077; mkdir -p -- %s && dd of=%s bs=%d seek=%d conv=notrunc", q(parent), q(path), blockSize, *offset/blockSize)
-	}
-	result, err := s.Run(ctx, []string{"sh", "-c", script}, 30*time.Second, data, true)
-	if err != nil {
-		if failure, ok := err.(*protocol.Error); ok && failure.Context["dispatched"] == true {
-			return protocol.FailOutcome("OUTCOME_UNKNOWN", "Target file write outcome is uncertain", "unknown", failure.Context)
-		}
-		return err
-	}
-	if result.ReturnCode != 0 {
-		return protocol.FailOutcome("FILE_UNAVAILABLE", "Cannot write remote target file", "unknown", map[string]any{"path": path})
-	}
-	return nil
+	return writeRemote(ctx, s, path, data, offset)
 }
 
+// Quote makes one word for a POSIX shell, and for rsync, which reads quotes but
+// no backslash in --rsh.
+func Quote(word string) string {
+	return "'" + strings.ReplaceAll(word, "'", `'"'"'`) + "'"
+}
+
+// shellJoin spells argv for the login shell of the target, whichever it is. csh
+// ends a quoted word at a newline and replaces "!" even inside quotes, and fish
+// reads backslashes there. A command line with any of these is sent encoded, to
+// be decoded and run by sh.
 func shellJoin(argv []string) string {
 	parts := make([]string, len(argv))
 	for i, arg := range argv {
-		parts[i] = "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
+		parts[i] = Quote(arg)
 	}
-	return strings.Join(parts, " ")
+	line := strings.Join(parts, " ")
+	if !strings.ContainsFunc(strings.Join(argv, ""), special) {
+		return line
+	}
+	var encoded strings.Builder
+	for _, char := range []byte(line) {
+		if special(rune(char)) {
+			fmt.Fprintf(&encoded, `\0%03o`, char)
+		} else {
+			encoded.WriteByte(char)
+		}
+	}
+	return `sh -c 'eval "$(printf %b "$1")"' sh '` + encoded.String() + "'"
 }
 
-type limitWriter struct {
-	buf      *bytes.Buffer
-	exceeded *atomic.Bool
-	cancel   context.CancelFunc
-}
-
-func (w limitWriter) Write(p []byte) (int, error) {
-	if w.buf.Len()+len(p) > outputLimit {
-		w.exceeded.Store(true)
-		w.cancel()
-		return 0, protocol.Fail("PARTIAL_FAILURE", "Command output exceeds bounded frame size", map[string]any{"limit": outputLimit})
-	}
-	return w.buf.Write(p)
+func special(char rune) bool {
+	return char < ' ' || char == '\'' || char == '\\' || char == '!' || char == 0x7f
 }

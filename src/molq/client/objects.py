@@ -8,33 +8,20 @@ import sys
 from collections.abc import Callable
 from functools import wraps
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from molq.client.codec import given
 from molq.client.jobs import Job, JobCollection
 from molq.client.path import Path as TargetPath
+from molq.client.path import clusters_of
 from molq.client.preferences import Presets, Projects
 from molq.client.wire import Wire
-from molq.domain import JobSpec, Value
+from molq.domain import JobSpec, wire_value
 from molq.errors import MolqError
 from molq.protocol import contract
 
-
-def wire_value(value: Any) -> Any:
-    """Convert a local value constructor without interpreting its schema.
-
-    Args:
-        value (Any): A request value or an already constructed wire value.
-
-    Returns:
-        Any: The value's wire dictionary, or the unchanged non-Value argument.
-    """
-    return value.to_wire() if isinstance(value, Value) else value
-
-
-def _job_spec(spec: JobSpec) -> dict[str, Any]:
-    if not isinstance(spec, JobSpec):
-        raise MolqError("INVALID_INPUT", "Expected a JobSpec request")
-    return spec.to_wire()
+if TYPE_CHECKING:
+    from molq.protocol import types as wire
 
 
 def submit(
@@ -63,8 +50,8 @@ def submit(
         token (str | None): HTTP bearer credential.
         timeout (float): Per-RPC response deadline in seconds.
         registry_id (str | None): Expected registry identity.
-        **definition (Any): Destination fields such as transport, defaults and
-            launcher. New local destinations default to local transport. Existing
+        **definition (Any): Destination fields such as transport, lifecycle,
+            capacity, defaults and launcher. New local destinations default to local transport. Existing
             bindings must match the supplied fields.
 
     Returns:
@@ -87,12 +74,12 @@ def submit(
         raise MolqError("INVALID_INPUT", "Destination fields require cluster_type")
     if {"name", "scheduler"} & definition.keys():
         raise MolqError("INVALID_INPUT", "Use cluster_name and cluster_type")
-    fields = contract()["$defs"]["ClusterDefinition"]["properties"]
-    if definition.keys() - fields.keys():
+    known = contract()["$defs"]
+    if definition.keys() - known["ClusterDefinition"]["properties"].keys():
         raise MolqError("INVALID_INPUT", "Unknown destination fields")
     if cluster_type is not None and cluster_type not in (
         "local",
-        *fields["scheduler"]["enum"],
+        *known["SchedulerName"]["enum"],
     ):
         raise MolqError("INVALID_INPUT", "Unknown destination scheduler")
     if "transport" in definition and not isinstance(definition["transport"], dict):
@@ -119,10 +106,10 @@ def submit(
             if error.kind != "CLUSTER_NOT_FOUND":
                 raise
             binding: dict[str, Any] = {"name": cluster_name, **expected}
-            registered = mq.rpc("clusters.register", **binding)
+            registered = mq.rpc("clusters.register", **given(**binding))
             return mq.cluster(registered["id"], project_root=project_root)
         for field, value in expected.items():
-            if existing.get(field) != wire_value(value):
+            if existing.get(field) != wire_value(value, field):
                 raise MolqError(
                     "INVALID_INPUT",
                     "Existing destination binding differs",
@@ -202,8 +189,9 @@ class Molq:
 
         Args:
             method (str): Public method name, such as "jobs.get_many".
-            **params (Any): Named parameters; None values are omitted and local
-                Value instances are converted to wire dictionaries.
+            **params (Any): Named parameters. Value instances, paths and tuples
+                are converted, also inside lists and dictionaries. None is sent
+                as null, which removes a setting with "config.set".
 
         Returns:
             Any: The runtime's method-specific result.
@@ -213,8 +201,19 @@ class Molq:
                 dispatched mutation failures may have outcome "unknown".
         """
         return self._wire.call(
-            method, {k: wire_value(v) for k, v in params.items() if v is not None}
+            method, {name: wire_value(value, name) for name, value in params.items()}
         )
+
+    def _same_registry(self, other: Molq) -> None:
+        """Refuse to name a destination of another registry in a request."""
+        if other is self:
+            return
+        mine = self.rpc("molq.hello")
+        theirs = other.rpc("molq.hello")
+        if mine["registry_id"] != theirs["registry_id"]:
+            raise MolqError(
+                "REGISTRY_MISMATCH", "The destinations belong to different registries"
+            )
 
     def cluster(
         self, name: str, *, project_root: TargetPath | Path | str | None = None
@@ -277,10 +276,10 @@ class ClusterRegistry:
             MolqError: The definition is invalid, conflicts with the registry, or
                 the RPC fails; a disconnected mutation may have applied.
         """
-        result = self.molq.rpc("clusters.register", **definition)
+        result = self.molq.rpc("clusters.register", **given(**definition))
         return Cluster(self.molq, result["id"])
 
-    def list(self) -> builtins.list[dict]:
+    def list(self) -> builtins.list[wire.ClusterRecord]:
         """List destination definitions without querying native job state.
 
         Returns:
@@ -319,17 +318,31 @@ class Cluster:
             return {}
         if not isinstance(project_root, TargetPath):
             return {"project_root": str(project_root)}
-        cluster = project_root.cluster
-        if cluster and cluster != self.name:
-            destination = self.definition()
-            if cluster not in (destination["id"], destination["name"]):
-                raise MolqError(
-                    "INVALID_INPUT", "Project path belongs to another cluster"
-                )
+        self._own({project_root.cluster} if project_root.cluster else set())
         params = {"project_root": project_root.as_posix()}
         if project_root._access_root is not None:
             params["project_scope"] = project_root._access_root
         return params
+
+    def _own(self, clusters: set[str]) -> None:
+        """Refuse paths that name another cluster than this one."""
+        others = clusters - {self.name}
+        if not others:
+            return
+        destination = self.definition()
+        others -= {destination["id"], destination["name"]}
+        if others:
+            raise MolqError(
+                "INVALID_INPUT",
+                "The path belongs to another cluster",
+                cluster=min(others),
+            )
+
+    def _spec(self, spec: JobSpec) -> dict[str, Any]:
+        if not isinstance(spec, JobSpec):
+            raise MolqError("INVALID_INPUT", "Expected a JobSpec request")
+        self._own(clusters_of(spec))
+        return spec.to_wire()
 
     def __call__(self, function: Callable) -> Callable:
         """Submit each yielded JobSpec and preserve the function's return.
@@ -393,11 +406,11 @@ class Cluster:
         """
         self.molq.close()
 
-    def authenticate(self, code: str) -> dict:
+    def authenticate(self, code: str) -> wire.ConnectionsAuthenticateResult:
         """Answer one SSH authentication prompt without storing the response."""
         return self.molq.rpc("connections.authenticate", cluster=self.name, code=code)
 
-    def definition(self) -> dict:
+    def definition(self) -> wire.ClusterRecord:
         """Read the runtime-owned definition and revision.
 
         Returns:
@@ -408,7 +421,7 @@ class Cluster:
         """
         return self.molq.rpc("clusters.get", cluster=self.name)
 
-    def update(self, definition: dict, *, expected_revision: int) -> dict:
+    def update(self, definition: dict, *, expected_revision: int) -> wire.ClusterRecord:
         """Replace destination configuration with a revision check.
 
         Args:
@@ -429,7 +442,28 @@ class Cluster:
             expected_revision=expected_revision,
         )
 
-    def remove(self, *, expected_revision: int) -> dict:
+    def close_machine(self, *, force: bool = False) -> wire.ClusterRecord:
+        """Close the machine of a destination with a ``lifecycle`` now.
+
+        molq closes an idle machine by itself, and opens it again for the next
+        job. (``close`` releases this client's connection instead.)
+
+        Args:
+            force (bool): Close it even with unfinished jobs, or when it does not
+                answer, and the machines of single jobs with it. Jobs running
+                there end as ``node_failure``; waiting jobs stay and open a new
+                machine.
+
+        Returns:
+            dict: The destination and the state of its machine.
+
+        Raises:
+            MolqError: The destination has no lifecycle, or unfinished jobs and
+                ``force`` is not set, or the RPC fails.
+        """
+        return self.molq.rpc("clusters.close", cluster=self.name, force=force)
+
+    def remove(self, *, expected_revision: int) -> wire.ClustersRemoveResult:
         """Remove a destination definition without cancelling native jobs.
 
         Args:
@@ -478,7 +512,7 @@ class Cluster:
                 JobSpec.argv(["python", "work.py"]), project_root="/absolute/project"
             )
         """
-        wire_spec = _job_spec(spec)
+        wire_spec = self._spec(spec)
         project = self._project_root if project_root is None else project_root
         if project is None:
             raise MolqError("INVALID_INPUT", "Submission requires project_root")
@@ -486,8 +520,7 @@ class Cluster:
             "jobs.submit",
             cluster=self.name,
             spec=wire_spec,
-            request_key=request_key,
-            presets=presets,
+            **given(request_key=request_key, presets=presets),
             **self._target_project(project),
         )
         if "refs" in result:
@@ -501,7 +534,7 @@ class Cluster:
         destination_path: str,
         *options: str,
         timeout: int = 90,
-    ) -> dict:
+    ) -> wire.FilesTransferResult:
         """Copy a path from this destination to another with one rsync run.
 
         Args:
@@ -517,8 +550,8 @@ class Cluster:
                 copy finishes; ``output`` is rsync's standard output.
 
         Raises:
-            MolqError: ``destination`` is not a Cluster, a path or option is
-                rejected, or the copy fails. An unknown mutation outcome may
+            MolqError: ``destination`` is not a Cluster or belongs to another
+                registry, a path or option is rejected, or the copy fails. An unknown mutation outcome may
                 mean the destination was already changed.
 
         Example:
@@ -526,6 +559,7 @@ class Cluster:
         """
         if not isinstance(destination, Cluster):
             raise MolqError("INVALID_INPUT", "Expected a Cluster destination")
+        self.molq._same_registry(destination.molq)
         return self.molq.rpc(
             "files.transfer",
             sources=[{"cluster": self.name, "path": source_path}],
@@ -536,7 +570,7 @@ class Cluster:
 
     def validate(
         self, spec: JobSpec, *, presets: builtins.list[str] | None = None
-    ) -> dict:
+    ) -> wire.JobsValidateResult:
         """Validate schema and exact native representation through the runtime.
 
         Args:
@@ -553,7 +587,10 @@ class Cluster:
                 RPC fails.
         """
         return self.molq.rpc(
-            "jobs.validate", cluster=self.name, spec=_job_spec(spec), presets=presets
+            "jobs.validate",
+            cluster=self.name,
+            spec=self._spec(spec),
+            **given(presets=presets),
         )
 
     def preview(
@@ -562,7 +599,7 @@ class Cluster:
         *,
         project_root: TargetPath | Path | str | None = None,
         presets: builtins.list[str] | None = None,
-    ) -> dict:
+    ) -> wire.JobsPreviewResult:
         """Preview an allocation using the scheduler's submission renderer.
 
         Args:
@@ -578,7 +615,7 @@ class Cluster:
             MolqError: The specification is invalid, cannot be represented, or the
                 RPC fails.
         """
-        wire_spec = _job_spec(spec)
+        wire_spec = self._spec(spec)
         project = self._project_root if project_root is None else project_root
         if project is None:
             raise MolqError("INVALID_INPUT", "Preview requires project_root")
@@ -586,7 +623,7 @@ class Cluster:
             "jobs.preview",
             cluster=self.name,
             spec=wire_spec,
-            presets=presets,
+            **given(presets=presets),
             **self._target_project(project),
         )
 
@@ -596,16 +633,23 @@ class Cluster:
         states: builtins.list[str] | None = None,
         name: str | None = None,
         project_root: TargetPath | Path | str | None = None,
-    ) -> dict:
+        limit: int | None = None,
+        after: str | None = None,
+    ) -> wire.ObservationResult:
         """Query the target account's native queue.
 
         Args:
             states (list[str] | None): Canonical states to select; None selects all.
             name (str | None): Exact native job name to select.
             project_root: Project to list for Shell destinations.
+            limit (int | None): The most snapshots of one answer, up to 1024.
+            after (str | None): ``next_after`` of the answer before this one.
 
         Returns:
             dict: Canonical snapshots with query coverage and freshness metadata.
+                With ``limit``, ``next_after`` is None after the last page.
+                Jobs on a machine that did not answer are missing from the
+                snapshots, and ``coverage.errors`` says so.
 
         Raises:
             MolqError: The filters are invalid, the native query fails, or the RPC
@@ -615,8 +659,7 @@ class Cluster:
         return self.molq.rpc(
             "jobs.list",
             cluster=self.name,
-            states=states,
-            name=name,
+            **given(states=states, name=name, limit=limit, after=after),
             **self._target_project(project),
         )
 
@@ -629,7 +672,7 @@ class Cluster:
         states: builtins.list[str] | None = None,
         name: str | None = None,
         limit: int | None = None,
-    ) -> dict:
+    ) -> wire.ObservationResult:
         """Query refs or account history by RFC3339 ended-at window.
 
         Args:
@@ -644,7 +687,10 @@ class Cluster:
             limit (int | None): Result bound; defaults to 100 and is at most 1024.
 
         Returns:
-            dict: Native history snapshots with coverage and freshness metadata.
+            dict: History snapshots with coverage and freshness metadata.
+                ``query.source`` is ``accounting``, or ``registry`` for a
+                destination with a lifecycle or a scheduler program: then it is
+                the jobs molq submitted, for the 3 days it keeps them.
 
         Raises:
             MolqError: Filters are invalid, history is unavailable or unsupported,
@@ -653,15 +699,19 @@ class Cluster:
         return self.molq.rpc(
             "jobs.history",
             cluster=self.name,
-            refs=refs,
-            since=since,
-            until=until,
-            states=states,
-            name=name,
-            limit=limit,
+            **given(
+                refs=refs,
+                since=since,
+                until=until,
+                states=states,
+                name=name,
+                limit=limit,
+            ),
         )
 
-    def queue_wait(self, *, since: str | None = None, until: str | None = None) -> dict:
+    def queue_wait(
+        self, *, since: str | None = None, until: str | None = None
+    ) -> wire.JobsQueue_WaitResult:
         """Summarize the target user's queue waits by partition, account and QoS.
 
         Args:
@@ -679,7 +729,7 @@ class Cluster:
                 unavailable, or the RPC fails.
         """
         return self.molq.rpc(
-            "jobs.queue_wait", cluster=self.name, since=since, until=until
+            "jobs.queue_wait", cluster=self.name, **given(since=since, until=until)
         )
 
     def observe(
@@ -687,13 +737,15 @@ class Cluster:
         *,
         cursor: str | None = None,
         project_root: TargetPath | Path | str | None = None,
-    ) -> dict:
+        changes_only: bool = False,
+    ) -> wire.ObservationResult:
         """Request one cluster sample and its runtime-owned diff.
 
         Args:
             cursor (str | None): Cursor from a previous observation of this scope;
                 None establishes a baseline.
             project_root: Project to observe for Shell destinations.
+            changes_only (bool): Leave the snapshots out of the answer.
 
         Returns:
             dict: Snapshots, changes, completion and the next cursor. A missing or
@@ -706,6 +758,7 @@ class Cluster:
         return self.molq.rpc(
             "jobs.observe",
             cluster=self.name,
-            cursor=cursor,
+            changes_only=changes_only,
+            **given(cursor=cursor),
             **self._target_project(project),
         )

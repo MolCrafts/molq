@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -21,13 +22,18 @@ import (
 
 const maxFrame = 1048576
 
+// margin is what a call with a time limit of its own gets on top of it, so that
+// serve ends the operation, and says how, before the client gives up on it.
+const margin = 15 * time.Second
+
 // Options selects an explicit endpoint or a temporary stdio serve process.
 type Options struct {
 	Endpoint, Token, Registry, Config, Executable string
 	Timeout                                       time.Duration
 }
 
-// Wire is one serialized RPC session. Failed sessions never reconnect implicitly.
+// Wire is one serialized RPC session. A stdio session whose process failed never
+// reconnects implicitly; over HTTP every call stands for itself.
 type Wire struct {
 	options  Options
 	gate     chan struct{}
@@ -57,17 +63,22 @@ func (c *Wire) Call(method string, params map[string]any) (any, error) {
 }
 
 // CallContext honors the caller's deadline, including stdio reads and writes.
+// A request with timeout_seconds may take that long, whatever the wire's own limit.
 func (c *Wire) CallContext(ctx context.Context, method string, params map[string]any) (any, error) {
-	ctx, cancel := context.WithTimeout(ctx, c.options.Timeout)
+	limit := c.options.Timeout
+	if seconds, ok := protocol.Int(params["timeout_seconds"]); ok {
+		limit = max(limit, time.Duration(seconds)*time.Second+margin)
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
-		return nil, connectionError(false)
+		return nil, connectionError(false, err)
 	}
 	select {
 	case c.gate <- struct{}{}:
 		defer func() { <-c.gate }()
 	case <-ctx.Done():
-		return nil, connectionError(false)
+		return nil, connectionError(false, ctx.Err())
 	}
 	if c.failed {
 		return nil, protocol.Fail("RUNTIME_UNAVAILABLE", "RPC session is closed", nil)
@@ -86,6 +97,13 @@ func (c *Wire) CallContext(ctx context.Context, method string, params map[string
 		err = c.verifyHello(result)
 	}
 	return result, err
+}
+
+// Closed reports whether the session is over: no call on it will be sent.
+func (c *Wire) Closed() bool {
+	c.gate <- struct{}{}
+	defer func() { <-c.gate }()
+	return c.failed
 }
 
 func (c *Wire) verifyHello(value any) error {
@@ -119,6 +137,9 @@ func (c *Wire) start() error {
 	}
 	cmd := exec.Command(executable, args...)
 	cmd.Stderr = os.Stderr
+	// Ctrl-C ends this client. The serve process ends when its input does, after
+	// the operation it is working on.
+	ownProcessGroup(cmd)
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -139,7 +160,7 @@ func (c *Wire) start() error {
 
 func (c *Wire) request(ctx context.Context, method string, params map[string]any) (any, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, connectionError(false)
+		return nil, connectionError(false, err)
 	}
 	c.sequence++
 	id := c.sequence
@@ -148,95 +169,122 @@ func (c *Wire) request(ctx context.Context, method string, params map[string]any
 		return nil, protocol.Fail("INVALID_INPUT", "Invalid or oversized RPC frame", nil)
 	}
 	mutation := protocol.Current().IsMutation(method)
-	var frame []byte
+	exchange := c.overStdio
 	if c.options.Endpoint != "" {
-		request, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.options.Endpoint, "/")+"/rpc", bytes.NewReader(payload))
-		if err != nil {
-			return nil, protocol.Fail("INVALID_INPUT", "Invalid RPC endpoint", nil)
+		exchange = c.overHTTP
+	}
+	frame, sent, err := exchange(ctx, payload)
+	var failure *protocol.Error
+	if errors.As(err, &failure) {
+		return nil, failure
+	}
+	if err != nil {
+		return nil, connectionError(sent && mutation, err)
+	}
+	result, err := answer(frame, id)
+	if err != nil && !errors.As(err, &failure) {
+		// What the peer says next on this stream could be anything.
+		c.abort()
+		return nil, connectionError(mutation, err)
+	}
+	return result, err
+}
+
+// overHTTP posts one frame. sent reports whether the peer may have received it.
+func (c *Wire) overHTTP(ctx context.Context, payload []byte) (frame []byte, sent bool, err error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.options.Endpoint, "/")+"/rpc", bytes.NewReader(payload))
+	if err != nil {
+		return nil, false, protocol.Fail("INVALID_INPUT", "Invalid RPC endpoint", nil)
+	}
+	request.Header.Set("Authorization", "Bearer "+c.options.Token)
+	request.Header.Set("Content-Type", "application/json")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return nil, true, err
+	}
+	defer response.Body.Close()
+	frame, err = io.ReadAll(io.LimitReader(response.Body, maxFrame+1))
+	switch {
+	case err != nil:
+		return nil, true, err
+	case len(frame) > maxFrame:
+		return nil, true, errors.New("oversized RPC response")
+	case !json.Valid(frame):
+		// A proxy in between, or another program on this port.
+		return nil, true, fmt.Errorf("the answer is not JSON: HTTP %s", response.Status)
+	}
+	return frame, true, nil
+}
+
+// overStdio writes one frame to the serve process and reads its answer.
+func (c *Wire) overStdio(ctx context.Context, payload []byte) (frame []byte, sent bool, err error) {
+	if err := c.start(); err != nil {
+		return nil, false, err
+	}
+	type reply struct {
+		frame []byte
+		err   error
+	}
+	ready := make(chan reply, 1)
+	go func() {
+		if _, err := c.in.Write(append(payload, '\n')); err != nil {
+			ready <- reply{err: err}
+			return
 		}
-		request.Header.Set("Authorization", "Bearer "+c.options.Token)
-		request.Header.Set("Content-Type", "application/json")
-		response, err := http.DefaultClient.Do(request)
-		if err != nil {
-			return nil, connectionError(mutation)
-		}
-		defer response.Body.Close()
-		frame, err = io.ReadAll(io.LimitReader(response.Body, maxFrame+1))
-		if err != nil {
-			return nil, connectionError(mutation)
-		}
-	} else {
-		if err := c.start(); err != nil {
-			return nil, connectionError(false)
-		}
-		type answer struct {
-			frame []byte
-			err   error
-		}
-		ready := make(chan answer, 1)
-		go func() {
-			if _, err := c.in.Write(append(payload, '\n')); err != nil {
-				ready <- answer{err: err}
-				return
+		for {
+			line, err := c.readFrame()
+			var envelope map[string]any
+			if err == nil && json.Unmarshal(line, &envelope) == nil && envelope["method"] == "events" && envelope["id"] == nil {
+				continue
 			}
-			for {
-				line, err := c.readFrame()
-				if err != nil {
-					ready <- answer{err: err}
-					return
-				}
-				var envelope map[string]any
-				if json.Unmarshal(line, &envelope) == nil && envelope["method"] == "events" && envelope["id"] == nil {
-					continue
-				}
-				ready <- answer{frame: line}
-				return
-			}
-		}()
-		select {
-		case result := <-ready:
-			if result.err != nil {
-				c.abort()
-				return nil, connectionError(mutation)
-			}
-			frame = result.frame
-		case <-ctx.Done():
+			ready <- reply{line, err}
+			return
+		}
+	}()
+	select {
+	case result := <-ready:
+		if result.err != nil {
 			c.abort()
-			<-ready
-			return nil, connectionError(mutation)
+			return nil, true, fmt.Errorf("the serve process ended or broke off: %w", result.err)
 		}
-	}
-	if len(frame) == 0 || len(frame) > maxFrame {
+		return result.frame, true, nil
+	case <-ctx.Done():
 		c.abort()
-		return nil, connectionError(mutation)
+		<-ready
+		return nil, true, ctx.Err()
 	}
+}
+
+// answer reads one response. A *protocol.Error is what serve answered; any other
+// error means that the frame is no answer to this request.
+func answer(frame []byte, id int) (any, error) {
 	var envelope map[string]any
-	if json.Unmarshal(frame, &envelope) != nil || envelope["jsonrpc"] != "2.0" {
-		c.abort()
-		return nil, connectionError(mutation)
+	if err := protocol.Unmarshal(frame, &envelope); err != nil {
+		return nil, fmt.Errorf("invalid RPC response: %w", err)
+	}
+	if envelope["jsonrpc"] != "2.0" {
+		return nil, errors.New("the answer is not JSON-RPC 2.0")
 	}
 	failure, hasError := envelope["error"].(map[string]any)
-	if envelope["id"] != float64(id) && !(hasError && envelope["id"] == nil) {
-		c.abort()
-		return nil, connectionError(mutation)
+	if number, ok := protocol.Int(envelope["id"]); (!ok || number != id) && !(hasError && envelope["id"] == nil) {
+		return nil, errors.New("the answer belongs to another request")
 	}
-	if hasError {
-		data, _ := failure["data"].(map[string]any)
-		kind, _ := data["kind"].(string)
-		message, _ := data["message"].(string)
-		outcome, _ := data["outcome"].(string)
-		context, _ := data["context"].(map[string]any)
-		if kind == "" {
-			return nil, connectionError(mutation)
+	if !hasError {
+		result, ok := envelope["result"]
+		if !ok {
+			return nil, errors.New("the answer has neither a result nor an error")
 		}
-		return nil, protocol.FailOutcome(kind, message, outcome, context)
+		return result, nil
 	}
-	result, ok := envelope["result"]
-	if !ok {
-		c.abort()
-		return nil, connectionError(mutation)
+	data, _ := failure["data"].(map[string]any)
+	kind, _ := data["kind"].(string)
+	message, _ := data["message"].(string)
+	outcome, _ := data["outcome"].(string)
+	details, _ := data["context"].(map[string]any)
+	if kind == "" {
+		return nil, errors.New("the error of the answer has no kind")
 	}
-	return result, nil
+	return nil, protocol.FailOutcome(kind, message, outcome, details)
 }
 
 func (c *Wire) readFrame() ([]byte, error) {
@@ -256,14 +304,23 @@ func (c *Wire) readFrame() ([]byte, error) {
 	}
 }
 
-func connectionError(mutation bool) error {
-	if mutation {
-		return protocol.FailOutcome("OUTCOME_UNKNOWN", "RPC connection failed", "unknown", nil)
+// connectionError says that no answer came, and why. uncertain is for a mutation
+// that the peer may have received.
+func connectionError(uncertain bool, cause error) error {
+	detail := []byte(cause.Error())
+	details := map[string]any{"detail": protocol.Text(detail[:min(len(detail), 512)])}
+	if uncertain {
+		return protocol.FailOutcome("OUTCOME_UNKNOWN", "RPC connection failed", "unknown", details)
 	}
-	return protocol.Fail("RUNTIME_UNAVAILABLE", "RPC connection failed", nil)
+	return protocol.Fail("RUNTIME_UNAVAILABLE", "RPC connection failed", details)
 }
 
+// abort ends a stdio session whose stream can no longer be trusted. An HTTP call
+// has no such stream: the next one is a new request.
 func (c *Wire) abort() {
+	if c.options.Endpoint != "" {
+		return
+	}
 	c.failed = true
 	if c.process != nil && c.process.Process != nil {
 		_ = c.process.Process.Kill()
@@ -292,7 +349,7 @@ func (c *Wire) Close() error {
 	case c.gate <- struct{}{}:
 		defer func() { <-c.gate }()
 	case <-ctx.Done():
-		return connectionError(false)
+		return connectionError(false, ctx.Err())
 	}
 	c.failed = true
 	if c.process == nil {

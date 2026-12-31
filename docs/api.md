@@ -81,7 +81,8 @@ Cancelling the decorated call leaves accepted allocations running.
 
 `job.status()`, `job.wait()`, `job.logs()` and `job.cancel()` operate on the
 submitted allocation. Save `job.ref` to return later. Results are dictionaries;
-request values are frozen dataclasses. All durations are seconds. SDK calls are silent; serialize returned values with
+request values are frozen dataclasses. Methods are annotated with the types of
+their results, such as `ObservationResult`, so a type checker knows the keys. All durations are seconds. SDK calls are silent; serialize returned values with
 `json.dumps(...)` for machine-readable stdout.
 
 A destination also exposes `submit(spec, project_root=..., presets=...)`, `validate(spec, presets=...)`, and `preview(spec, project_root=..., presets=...)`;
@@ -89,6 +90,15 @@ all three require a `JobSpec`. `transfer(source_path, destination,
 destination_path, *options)` copies a path to another destination handle with
 one rsync run. Close the destination when finished. For file I/O on a cluster,
 use [`mq.Path`](remote-files.md#cluster-paths).
+
+A `Path` works in every field of a request that takes a path: `cwd`, output files,
+container mounts and argv. It is sent as the path on its cluster, and a `Path` of
+another cluster is refused. `JobSpec.argv` takes a list; a string is refused.
+
+One call waits as long as `Molq(timeout=...)` allows, 130 seconds by default. A call
+with a time limit of its own, such as a transfer, may take 15 seconds longer than
+that limit. Both destinations of a transfer must belong to one registry;
+`REGISTRY_MISMATCH` says that they do not.
 
 ## Client operations
 
@@ -119,7 +129,7 @@ import json
 
 from molq import JobSpec, Molq, Scheduling
 
-with Molq(config="./config.json") as mq:
+with Molq() as mq:
     hpc = mq.cluster("hpc")
     mq.presets.set(
         "lammps-gpu",
@@ -138,7 +148,8 @@ with Molq(config="./config.json") as mq:
 ```
 
 Pass `endpoint`, `token`, `registry`, or `config` to `submit`, `asubmit`, or the
-client constructor. Submit and transfer go through destination methods.
+client constructor. `mq.rpc(method, params)` calls any method and sends `None` as
+`null`; the other methods leave it out. Submit and transfer go through destination methods.
 Failures raise [MolqError](reference/utilities.md#errors).
 
 | Reference | Contents |

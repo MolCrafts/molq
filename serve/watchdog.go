@@ -21,12 +21,12 @@ func normalizeWatchdog(execution, resources map[string]any) error {
 		gpu[key] = value
 	}
 	execution["watchdog"] = map[string]any{"gpu": gpu}
-	if nodes, ok := asInt(resources["nodes"]); ok && nodes > 1 {
+	if nodes, ok := protocol.Int(resources["nodes"]); ok && nodes > 1 {
 		// The sampler runs beside the batch script, on the first node only.
 		return protocol.Fail("INVALID_INPUT", "GPU watchdog samples one node; request nodes 1", map[string]any{"nodes": nodes})
 	}
-	interval, _ := asInt(gpu["interval_seconds"])
-	if idle, _ := asInt(gpu["idle_seconds"]); idle < interval {
+	interval, _ := protocol.Int(gpu["interval_seconds"])
+	if idle, _ := protocol.Int(gpu["idle_seconds"]); idle < interval {
 		return protocol.Fail("INVALID_INPUT", "GPU watchdog idle_seconds must be at least interval_seconds", nil)
 	}
 	if gpu["action"] != "terminate" {

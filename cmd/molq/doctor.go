@@ -4,11 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/MolCrafts/molq/client"
 	"github.com/MolCrafts/molq/config"
 	"github.com/MolCrafts/molq/protocol"
-	"path/filepath"
 )
 
 // runPing asks the selected serve process for molq.hello and reports only whether it answered.
@@ -18,9 +18,8 @@ func runPing(args []string) error {
 		return err
 	}
 	defer probe.close()
-	_, err = probe.hello()
-	if err != nil {
-		return err
+	if probe.helloErr != nil {
+		return probe.helloErr
 	}
 	return printJSON(map[string]any{"ok": true})
 }
@@ -42,7 +41,7 @@ func runChecks(args []string, command string, diagnose bool) error {
 	}
 	defer probe.close()
 	checks := []map[string]any{}
-	if probe.endpoint == "" {
+	if probe.registryPath != "" {
 		registryCheck := map[string]any{"name": "registry", "ok": probe.registryErr == nil}
 		if diagnose {
 			registryCheck["path"] = probe.registryPath
@@ -58,10 +57,9 @@ func runChecks(args []string, command string, diagnose bool) error {
 		}
 		checks = append(checks, configCheck)
 	}
-	_, helloErr := probe.hello()
-	helloCheck := map[string]any{"name": "hello", "ok": helloErr == nil}
+	helloCheck := map[string]any{"name": "hello", "ok": probe.helloErr == nil}
 	if diagnose {
-		attachError(helloCheck, helloErr)
+		attachError(helloCheck, probe.helloErr)
 	}
 	checks = append(checks, helloCheck)
 	ok := true
@@ -82,10 +80,8 @@ func runChecks(args []string, command string, diagnose bool) error {
 
 type probe struct {
 	wire          *client.Wire
-	helloResult   any
 	helloErr      error
 	endpoint      string
-	token         string
 	registryPath  string
 	configPath    string
 	configChecked bool
@@ -94,60 +90,34 @@ type probe struct {
 }
 
 func newProbe(args []string, command string) (*probe, error) {
-	flags, positionals := splitArgs(args)
+	flags, positionals, err := parseOptions(command, args)
+	if err != nil {
+		return nil, err
+	}
 	if len(positionals) > 0 {
 		return nil, protocol.Fail("INVALID_INPUT", "usage: molq "+command, nil)
 	}
-	item := &probe{
-		endpoint:   first(flags["--endpoint"]),
-		token:      first(flags["--token"]),
-		configPath: first(flags["--config"]),
-	}
-	file, resolved, err := resolveConfig(item.configPath)
-	if resolved != "" {
-		item.configPath = resolved
+	explicit := first(flags["--config"])
+	item := &probe{configPath: orString(explicit, config.DefaultPath())}
+	options, _, err := connect(flags)
+	if _, missing := os.Stat(item.configPath); missing == nil || explicit != "" || err != nil {
 		item.configChecked = true
 	}
-	item.configErr = err
-	if err != nil {
-		file = config.File{}
+	if err != nil { // No command works before this is mended, so nothing else is asked.
+		item.configErr, item.helloErr = err, err
+		return item, nil
 	}
+	item.endpoint = options.Endpoint
 	if item.endpoint == "" {
-		item.endpoint = file.Client.Endpoint
+		item.registryPath = orString(options.Registry, filepath.Join(filepath.Dir(config.DefaultPath()), "registry.db"))
 	}
-	if item.token == "" {
-		item.token = file.Client.Token
-	}
-	executable := file.Client.Executable
-	if executable == "" {
-		executable, err = clientExecutable()
-		if err != nil {
-			return nil, err
-		}
-	}
-	item.registryPath = orString(first(flags["--registry"]), file.Client.Registry)
-	if item.registryPath == "" {
-		item.registryPath = filepath.Join(filepath.Dir(config.DefaultPath()), "registry.db")
-	}
-	validatedConfig := item.configPath
-	if item.configErr != nil {
-		validatedConfig = ""
-	}
-	item.wire = client.New(client.Options{
-		Endpoint: item.endpoint, Token: item.token, Registry: item.registryPath,
-		Config: validatedConfig, Executable: executable,
-	})
-	item.helloResult, item.helloErr = item.wire.Call("molq.hello", map[string]any{})
+	item.wire = client.New(options)
+	_, item.helloErr = item.wire.Call("molq.hello", map[string]any{})
 	if item.endpoint == "" {
 		item.registryErr = item.helloErr
-		if failure, ok := item.helloErr.(*protocol.Error); ok && failure.Kind == "INVALID_INPUT" && item.configChecked {
-			item.configErr, item.registryErr = item.helloErr, nil
-		}
 	}
 	return item, nil
 }
-
-func (p *probe) hello() (any, error) { return p.helloResult, p.helloErr }
 
 func (p *probe) close() {
 	if p.wire != nil {
@@ -162,10 +132,9 @@ func attachError(check map[string]any, err error) {
 	}
 	item, ok := err.(*protocol.Error)
 	if !ok {
-		check["error"] = map[string]any{"kind": "INTERNAL_ERROR", "message": err.Error()}
-		return
+		item = protocol.Fail("INTERNAL_ERROR", err.Error(), nil)
 	}
-	check["error"] = map[string]any{"kind": item.Kind, "message": item.Message}
+	check["error"] = item.Data()
 }
 
 func printJSON(value any) error {

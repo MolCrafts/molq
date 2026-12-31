@@ -1,6 +1,6 @@
 /** Equal OOP projections of molq's public RPC contract. */
-import { HttpWire, Wire, MolqError } from "./wire.js";
-import type { JobSpec as RequestSpec, JobRef, ClusterDefinition, ObservationResult, JobsListParams, JobsHistoryParams, Preset, Defaults } from "./types.js";
+import { HttpWire, Wire, MolqError, invalidInput } from "./wire.js";
+import type { JobSpec as RequestSpec, JobRef, ClusterDefinition, SchedulerName, ObservationResult, JobsListParams, JobsHistoryParams, Preset, Defaults, ClusterRecord, ClustersCloseResult, ClustersListResult, ClustersRemoveResult, FilesTransferResult, JobsCancelResult, JobsCancel_ManyResult, JobsPreviewResult, JobsQueue_WaitResult, JobsRequeueResult, JobsValidateResult, LogsReadResult, MolqHelloResult, ProjectsListResult, ProjectsRemoveResult, ProjectsSetResult } from "./types.js";
 export * from "./types.js";
 export { HttpWire, MolqError };
 export type { Wire };
@@ -12,33 +12,35 @@ import { bindDestination, type SubmitOptions, type Destination } from "./decorat
 export type JobSpec = RequestSpec;
 export const JobSpec = {
     argv(argv: readonly string[], fields: Pick<RequestSpec, "resources" | "scheduling"> = {}): RequestSpec {
+        if (!Array.isArray(argv)) // Spreading a string would make every letter an argument.
+            throw invalidInput("Expected a list of arguments; use a shell command unit for a command line");
         return { ...fields, execution: { units: [{ id: "main", command: { kind: "argv", argv: [...argv] } }] } };
     },
 };
 /** Browser/shared-service destination binding. Node's entry also supports stdio. */
-export async function submit(name: string, kindOrOptions?: ClusterDefinition["scheduler"] | "local" | SubmitOptions, options: SubmitOptions = {}): Promise<Destination> {
+export async function submit(name: string, kindOrOptions?: SchedulerName | "local" | SubmitOptions, options: SubmitOptions = {}): Promise<Destination> {
     const kind = typeof kindOrOptions === "string" ? kindOrOptions : undefined;
     if (typeof kindOrOptions === "object")
         options = kindOrOptions;
     if (!options || typeof options !== "object" || Array.isArray(options))
-        throw new MolqError({ kind: "INVALID_INPUT", message: "Submission options must be an object", outcome: "not_applied", context: {} });
+        throw invalidInput("Submission options must be an object");
     if (!options.endpoint)
-        throw new MolqError({ kind: "INVALID_INPUT", message: "Browser submission requires endpoint", outcome: "not_applied", context: {} });
+        throw invalidInput("Browser submission requires endpoint");
     return bindDestination(new Molq(new HttpWire(options.endpoint, options.token, options.timeout), options.registryId), name, kind, options);
 }
 export class Molq {
     readonly clusters = new ClusterRegistry(this);
     readonly presets = new Presets(this);
-    private hello?: any;
-    private connecting?: Promise<any>;
+    private hello?: MolqHelloResult;
+    private connecting?: Promise<void>;
     constructor(public wire: Wire, public registryId?: string) {
-        if (registryId !== undefined && (typeof registryId !== "string" || !registryId)) throw new MolqError({kind:"INVALID_INPUT",message:"Registry identity must be a nonempty string",outcome:"not_applied",context:{}});
+        if (registryId !== undefined && (typeof registryId !== "string" || !registryId)) throw invalidInput("Registry identity must be a nonempty string");
     }
     /** Verify optional registry identity before business RPC. */
-    async connect(): Promise<any> {
+    async connect(): Promise<MolqHelloResult> {
         if (!this.hello) {
             this.connecting ??= (async () => {
-                const hello: any = await this.wire.call("molq.hello");
+                const hello = await this.wire.call<MolqHelloResult>("molq.hello");
                 if (!hello || typeof hello !== "object" || typeof hello.registry_id !== "string")
                     throw new MolqError({kind: "RUNTIME_UNAVAILABLE", message: "Invalid RPC handshake", outcome: "not_applied", context: {}});
                 if (this.registryId && this.registryId !== hello.registry_id)
@@ -52,7 +54,7 @@ export class Molq {
                 this.connecting = undefined;
             }
         }
-        return this.hello;
+        return this.hello!;
     }
     async rpc<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> { await this.connect(); return this.wire.call<T>(method, params); }
     /** Select a registered destination without querying it. */
@@ -77,7 +79,7 @@ export class ClusterRegistry {
         id: string;
     }>("clusters.register", definition); return this.molq.cluster(value.id); }
     /** List results through the public RPC contract. */
-    list(): Promise<unknown[]> { return this.molq.rpc("clusters.list"); }
+    list(): Promise<ClustersListResult> { return this.molq.rpc("clusters.list"); }
 }
 /** Named request fragments that submissions apply explicitly with `presets`. */
 export class Presets {
@@ -95,11 +97,11 @@ export class Presets {
 export class Projects {
     constructor(private molq: Molq, private cluster: string) { }
     /** List this destination's bindings in path order. */
-    list(): Promise<unknown[]> { return this.molq.rpc("projects.list", { cluster: this.cluster }); }
+    list(): Promise<ProjectsListResult> { return this.molq.rpc("projects.list", { cluster: this.cluster }); }
     /** Bind defaults, usually the account, to an absolute target project path. */
-    set(path: string, defaults: Defaults, note?: string): Promise<unknown> { return this.molq.rpc("projects.set", { cluster: this.cluster, path, defaults, ...(note ? { note } : {}) }); }
+    set(path: string, defaults: Defaults, note?: string): Promise<ProjectsSetResult> { return this.molq.rpc("projects.set", { cluster: this.cluster, path, defaults, ...(note === undefined ? {} : { note }) }); }
     /** Delete one binding. */
-    remove(path: string): Promise<{ removed: boolean }> { return this.molq.rpc("projects.remove", { cluster: this.cluster, path }); }
+    remove(path: string): Promise<ProjectsRemoveResult> { return this.molq.rpc("projects.remove", { cluster: this.cluster, path }); }
 }
 type SubmitFlags = { projectRoot?: string; requestKey?: string; presets?: string[] };
 export class Cluster {
@@ -110,19 +112,36 @@ export class Cluster {
     /** Answer one bounded SSH authentication prompt; the response is never persisted. */
     authenticate(code: string): Promise<{ authenticated: boolean }> { return this.molq.rpc("connections.authenticate", { cluster: this.name, code }); }
     /** Read the destination definition and revision through RPC. */
-    definition(): Promise<unknown> { return this.molq.rpc("clusters.get", { cluster: this.name }); }
+    definition(): Promise<ClusterRecord> { return this.molq.rpc("clusters.get", { cluster: this.name }); }
     /** Replace a destination definition using its expected revision. */
-    update(definition: ClusterDefinition, expectedRevision: number): Promise<unknown> { return this.molq.rpc("clusters.update", { cluster: this.name, definition, expected_revision: expectedRevision }); }
+    update(definition: ClusterDefinition, expectedRevision: number): Promise<ClusterRecord> { return this.molq.rpc("clusters.update", { cluster: this.name, definition, expected_revision: expectedRevision }); }
+    /**
+     * Close the machine of a destination with a `lifecycle` now; the next job opens it again.
+     * `force` closes it even with unfinished jobs or when it does not answer: jobs running
+     * there end as `node_failure`, and waiting jobs open a new machine. It closes the
+     * machines of single jobs too, which `machine.jobs` lists.
+     */
+    closeMachine(options: { force?: boolean } = {}): Promise<ClustersCloseResult> { return this.molq.rpc("clusters.close", { cluster: this.name, ...(options.force ? { force: true } : {}) }); }
     /** Remove a destination definition without cancelling native jobs. */
-    remove(expectedRevision: number): Promise<unknown> { return this.molq.rpc("clusters.remove", { cluster: this.name, expected_revision: expectedRevision }); }
-    /** Copy a path from this destination to another with one rsync run; options pass to rsync unchanged. */
-    async transfer(sourcePath: string, destination: Cluster, destinationPath: string, ...options: string[]): Promise<{ outcome: string; output: string }> {
+    remove(expectedRevision: number): Promise<ClustersRemoveResult> { return this.molq.rpc("clusters.remove", { cluster: this.name, expected_revision: expectedRevision }); }
+    /**
+     * Copy a path from this destination to another with one rsync run; string options pass to
+     * rsync unchanged. `{timeoutSeconds}` before them limits the copy: 1 to 3600, 90 when not given.
+     * A deadline of the connection that is shorter does not end it. Both destinations must
+     * belong to one registry.
+     */
+    async transfer(sourcePath: string, destination: Cluster, destinationPath: string, ...options: string[] | [limits: { timeoutSeconds?: number }, ...options: string[]]): Promise<FilesTransferResult> {
         if (!(destination instanceof Cluster))
-            throw new MolqError({ kind: "INVALID_INPUT", message: "Expected a Cluster destination", outcome: "not_applied", context: {} });
+            throw invalidInput("Expected a Cluster destination");
+        if (destination.molq !== this.molq && (await destination.molq.connect()).registry_id !== (await this.molq.connect()).registry_id)
+            throw new MolqError({ kind: "REGISTRY_MISMATCH", message: "The destinations belong to different registries", outcome: "not_applied", context: {} });
+        const [first, ...rest] = options;
+        const limits = typeof first === "object" ? first : {};
         return this.molq.rpc("files.transfer", {
             sources: [{ cluster: this.name, path: sourcePath }],
             destination: { cluster: destination.name, path: destinationPath },
-            options,
+            options: typeof first === "object" ? rest : options,
+            ...(limits.timeoutSeconds === undefined ? {} : { timeout_seconds: limits.timeoutSeconds }),
         });
     }
     /** Submit one allocation or a native array. A supplied key survives restart. */
@@ -133,49 +152,53 @@ export class Cluster {
         checkSpec(spec);
         const projectRoot = options?.projectRoot ?? this.projectRoot;
         if (!projectRoot)
-            throw new MolqError({ kind: "INVALID_INPUT", message: "Submission requires project_root", outcome: "not_applied", context: {} });
+            throw invalidInput("Submission requires project_root");
         const requestKey = options?.requestKey;
         const value = await this.molq.rpc<{ref: JobRef} | {refs: JobRef[]}>(
-            "jobs.submit", { cluster: this.name, spec, project_root: projectRoot, ...(requestKey ? { request_key: requestKey } : {}), ...presetParams(options?.presets) });
+            "jobs.submit", { cluster: this.name, spec, project_root: projectRoot, ...(requestKey === undefined ? {} : { request_key: requestKey }), ...presetParams(options?.presets) });
         return "refs" in value ? this.molq.jobs(value.refs) : this.molq.job(value.ref);
     }
     /** Validate schema and native representation without probing resources. */
-    async validate(spec: RequestSpec, presets?: string[]): Promise<unknown> { checkSpec(spec); return this.molq.rpc("jobs.validate", { cluster: this.name, spec, ...presetParams(presets) }); }
+    async validate(spec: RequestSpec, presets?: string[]): Promise<JobsValidateResult> { checkSpec(spec); return this.molq.rpc("jobs.validate", { cluster: this.name, spec, ...presetParams(presets) }); }
     /** Render one JobSpec without submitting; `applied` names the preferences used. */
-    async preview(spec: RequestSpec, projectRoot = this.projectRoot, presets?: string[]): Promise<unknown> {
+    async preview(spec: RequestSpec, projectRoot = this.projectRoot, presets?: string[]): Promise<JobsPreviewResult> {
         checkSpec(spec);
         if (!projectRoot)
-            throw new MolqError({ kind: "INVALID_INPUT", message: "Preview requires project_root", outcome: "not_applied", context: {} });
+            throw invalidInput("Preview requires project_root");
         return this.molq.rpc("jobs.preview", { cluster: this.name, spec, project_root: projectRoot, ...presetParams(presets) });
     }
     /** Summarize the target user's queue waits by native partition, account and QoS. */
-    queueWait(window: { since?: string; until?: string } = {}): Promise<unknown> { return this.molq.rpc("jobs.queue_wait", { cluster: this.name, ...window }); }
-    /** List results through the public RPC contract. */
+    queueWait(window: { since?: string; until?: string } = {}): Promise<JobsQueue_WaitResult> { return this.molq.rpc("jobs.queue_wait", { cluster: this.name, ...window }); }
+    /** List known jobs. `coverage.errors` says which machines did not answer; their jobs are missing. With `limit`, pass `next_after` as `after` for the next page. */
     list(filters: Omit<JobsListParams, "cluster"> = {}): Promise<Observation> { return this.molq.rpc("jobs.list", { cluster: this.name, ...(this.projectRoot ? { project_root: this.projectRoot } : {}), ...filters }); }
-    /** Query native accounting history; coverage is returned with observations. */
+    /**
+     * Query history. `query.source` is `accounting`, or `registry` for a destination with a
+     * lifecycle or a scheduler program: the jobs molq submitted, for the 3 days it keeps them.
+     */
     history(filters: Omit<Extract<JobsHistoryParams, {
         refs: unknown;
     }>, "cluster"> | Omit<Extract<JobsHistoryParams, {
         since?: unknown;
     }>, "cluster"> = {}): Promise<Observation> { return this.molq.rpc("jobs.history", { cluster: this.name, ...filters }); }
-    /** Read a scoped observation and cursor from the service. */
-    observe(cursor?: string, projectRoot = this.projectRoot): Promise<Observation> { return this.molq.rpc("jobs.observe", { cluster: this.name, ...(projectRoot ? { project_root: projectRoot } : {}), ...(cursor ? { cursor } : {}) }); }
+    /** Read a scoped observation and cursor from the service; `changesOnly` leaves the snapshots out. */
+    observe(cursor?: string, projectRoot = this.projectRoot, options: { changesOnly?: boolean } = {}): Promise<Observation> { return this.molq.rpc("jobs.observe", { cluster: this.name, ...(projectRoot ? { project_root: projectRoot } : {}), ...observeParams(cursor, options) }); }
 }
 export class Job {
     readonly ref: JobRef;
     constructor(private molq: Molq, ref: JobRef) { this.ref = { ...ref }; }
     /** Read canonical snapshots with explicit consistency and freshness. */
     status(consistency: "live" | "bounded" | "cached" = "live", maxAge = 5): Promise<Observation> { return this.molq.rpc("jobs.get", { ref: this.ref, consistency, max_age: maxAge }); }
-    /** Request native cancellation; acceptance does not confirm completion. */
-    requeue(): Promise<unknown> { return this.molq.rpc("jobs.requeue", { ref: this.ref }); }
-    cancel(requestKey?: string): Promise<unknown> { return this.molq.rpc("jobs.cancel", { ref: this.ref, ...(requestKey ? { request_key: requestKey } : {}) }); }
+    /** Ask Slurm to restart this incomplete job or array element. */
+    requeue(): Promise<JobsRequeueResult> { return this.molq.rpc("jobs.requeue", { ref: this.ref }); }
+    /**
+     * Request cancellation; acceptance does not confirm completion. A job with a machine of its
+     * own that does not answer is ended, and its machine closed.
+     */
+    cancel(requestKey?: string): Promise<JobsCancelResult> { return this.molq.rpc("jobs.cancel", { ref: this.ref, ...(requestKey === undefined ? {} : { request_key: requestKey }) }); }
     /** Observe until terminal completion; timeout and interval are seconds. */
     wait(timeout = 3600, interval = 1): Promise<Observation> { return this.molq.jobs([this.ref]).wait(timeout, interval); }
     /** Read bounded logs as structured text and offset fields. */
-    logs(stream: "stdout" | "stderr" | "gpu" | "watchdog" = "stdout", offset = 0, limit = 262144): Promise<{
-        text: string;
-        next_offset: number;
-    }> { return this.molq.rpc("logs.read", { ref: this.ref, stream, offset, limit }); }
+    logs(stream: "stdout" | "stderr" | "gpu" | "watchdog" = "stdout", offset = 0, limit = 262144): Promise<LogsReadResult> { return this.molq.rpc("logs.read", { ref: this.ref, stream, offset, limit }); }
 }
 export class JobCollection {
     readonly refs: JobRef[];
@@ -183,13 +206,13 @@ export class JobCollection {
     /** Read canonical snapshots with explicit consistency and freshness. */
     status(consistency: "live" | "bounded" | "cached" = "live", maxAge = 5): Promise<Observation> { return this.molq.rpc("jobs.get_many", { refs: this.refs, consistency, max_age: maxAge }); }
     /** Request native cancellation; acceptance does not confirm completion. */
-    cancel(): Promise<unknown> { return this.molq.rpc("jobs.cancel_many", { refs: this.refs }); }
-    /** Read a scoped observation and cursor from the service. */
-    observe(cursor?: string): Promise<Observation> { return this.molq.rpc("jobs.observe", { refs: this.refs, ...(cursor ? { cursor } : {}) }); }
+    cancel(): Promise<JobsCancel_ManyResult> { return this.molq.rpc("jobs.cancel_many", { refs: this.refs }); }
+    /** Read a scoped observation and cursor from the service; `changesOnly` leaves the snapshots out. */
+    observe(cursor?: string, options: { changesOnly?: boolean } = {}): Promise<Observation> { return this.molq.rpc("jobs.observe", { refs: this.refs, ...observeParams(cursor, options) }); }
     /** Observe until terminal completion; timeout and interval are seconds. */
     async wait(timeout = 3600, interval = 1): Promise<Observation> {
         if (!Number.isFinite(timeout) || !Number.isFinite(interval) || timeout <= 0 || interval <= 0)
-            throw new MolqError({ kind: "INVALID_INPUT", message: "wait timeout/interval must be finite and positive", outcome: "not_applied", context: {} });
+            throw invalidInput("wait timeout/interval must be finite and positive");
         const deadline = performance.now() + timeout * 1000;
         let cursor: string | undefined;
         while (true) {
@@ -204,11 +227,14 @@ export class JobCollection {
         }
     }
 }
+function observeParams(cursor: string | undefined, options: { changesOnly?: boolean }): { cursor?: string; changes_only?: boolean } {
+    return { ...(cursor === undefined ? {} : { cursor }), ...(options.changesOnly ? { changes_only: true } : {}) };
+}
 function presetParams(presets?: string[]): { presets?: string[] } {
     return presets && presets.length > 0 ? { presets: [...presets] } : {};
 }
 function checkSpec(spec: RequestSpec): void {
     if (!spec || typeof spec !== "object" || Array.isArray(spec) || !("execution" in spec)) {
-        throw new MolqError({ kind: "INVALID_INPUT", message: "Expected a JobSpec request", outcome: "not_applied", context: {} });
+        throw invalidInput("Expected a JobSpec request");
     }
 }

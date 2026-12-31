@@ -3,7 +3,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/MolCrafts/molq/protocol"
@@ -17,12 +19,7 @@ func present(view string, result any) error {
 			return nil
 		}
 	}
-	encoded, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "result": result})
-	if err != nil {
-		return err
-	}
-	fmt.Fprintln(os.Stdout, string(encoded))
-	return nil
+	return printJSON(result)
 }
 
 func humanView(view string, result any) (string, bool) {
@@ -50,8 +47,8 @@ func renderClusters(items []any) string {
 		cluster, _ := item.(map[string]any)
 		rows = append(rows, []string{
 			cell(cluster["name"]),
-			cell(cluster["scheduler"]),
-			transportCell(cluster["transport"]),
+			programCell(cluster["scheduler"]),
+			transportCell(cluster),
 			cell(cluster["revision"]),
 		})
 	}
@@ -71,13 +68,56 @@ func renderJobs(body map[string]any) string {
 			cell(snap["submitted_at"]),
 		})
 	}
-	return table([]string{"NATIVE_ID", "NAME", "STATE", "SUBMITTED"}, rows)
+	return table([]string{"NATIVE_ID", "NAME", "STATE", "SUBMITTED"}, rows) + renderMore(body) + renderMissing(body)
 }
 
-func transportCell(value any) string {
-	item, ok := value.(map[string]any)
+// renderMore says that --limit has cut the list, and how to go on.
+func renderMore(body map[string]any) string {
+	if after, _ := body["next_after"].(string); after != "" {
+		return "\nMore jobs: --after " + after + "\n"
+	}
+	return ""
+}
+
+// renderMissing says which part of a query got no answer, so that a short table
+// is not taken for a complete one.
+func renderMissing(body map[string]any) string {
+	failures, _ := mapValue(body["coverage"])["errors"].([]any)
+	if len(failures) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\nIncomplete, because of:\n")
+	for _, item := range failures {
+		failure := mapValue(item)
+		b.WriteString(formatError(protocol.Fail(cell(failure["kind"]), cell(failure["message"]), mapValue(failure["context"]))))
+	}
+	return b.String()
+}
+
+// programCell names a program of the site without its command or its config,
+// which may hold what is nobody else's business.
+func programCell(value any) string {
+	if argv, _ := protocol.Program(value); len(argv) > 0 {
+		return "program"
+	}
+	return cell(value)
+}
+
+func transportCell(cluster map[string]any) string {
+	if machine, ok := cluster["machine"].(map[string]any); ok {
+		text := "machine " + cell(machine["state"])
+		if jobs, _ := machine["jobs"].([]any); len(jobs) > 0 {
+			text += fmt.Sprintf(", %d of single jobs", len(jobs))
+		}
+		return text
+	}
+	item, ok := cluster["transport"].(map[string]any)
 	if !ok {
 		return "local"
+	}
+	if argv, _ := protocol.Program(item); len(argv) > 0 {
+		return "program"
 	}
 	kind, _ := item["kind"].(string)
 	alias, _ := item["alias"].(string)
@@ -99,11 +139,6 @@ func cell(value any) string {
 			return "-"
 		}
 		return item
-	case float64:
-		if item == float64(int64(item)) {
-			return fmt.Sprintf("%d", int64(item))
-		}
-		return fmt.Sprint(item)
 	default:
 		text := fmt.Sprint(item)
 		if text == "" || text == "<nil>" {
@@ -152,23 +187,44 @@ func table(headers []string, rows [][]string) string {
 	return b.String()
 }
 
+// formatError prints everything the JSON form has: first what explains most
+// errors, then the rest of the context by name.
 func formatError(err *protocol.Error) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s\n%s\n", err.Kind, err.Message)
-	for _, key := range []string{"command", "returncode", "cause", "detail", "alias", "diagnostic"} {
-		value, ok := err.Context[key]
-		if !ok || value == nil {
-			continue
+	if err.Outcome != "" && err.Outcome != "not_applied" {
+		fmt.Fprintf(&b, "outcome: %s\n", err.Outcome)
+	}
+	keys := []string{"command", "returncode", "cause", "reason", "detail", "path", "alias", "cluster", "machine", "option", "word"}
+	last := []string{"diagnostic", "stderr"}
+	for _, key := range slices.Sorted(maps.Keys(err.Context)) {
+		if !slices.Contains(keys, key) && !slices.Contains(last, key) {
+			keys = append(keys, key)
 		}
-		text := fmt.Sprint(value)
-		if text == "" {
-			continue
+	}
+	for _, key := range append(keys, last...) {
+		text := contextText(err.Context[key])
+		switch {
+		case text == "":
+		case strings.Contains(text, "\n"):
+			fmt.Fprintf(&b, "%s:\n%s\n", key, text)
+		default:
+			fmt.Fprintf(&b, "%s: %s\n", key, text)
 		}
-		if key == "diagnostic" && strings.Contains(text, "\n") {
-			fmt.Fprintf(&b, "diagnostic:\n%s\n", text)
-			continue
-		}
-		fmt.Fprintf(&b, "%s: %s\n", key, text)
 	}
 	return b.String()
+}
+
+func contextText(value any) string {
+	switch item := value.(type) {
+	case nil:
+		return ""
+	case string:
+		return strings.TrimRight(item, "\n")
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return fmt.Sprint(value)
+	}
+	return string(encoded)
 }

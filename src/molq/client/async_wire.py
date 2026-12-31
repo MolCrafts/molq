@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
 from pathlib import Path
 from typing import Any
 
-from aiohttp import ClientError
+from aiohttp import ClientError, ClientSession, ClientTimeout
 
+from molq.client.binary import own_process_group, serve_command
 from molq.client.codec import (
+    GRACE,
+    MAX_FRAME,
+    call_limit,
+    connection_error,
     decode_frame,
     encode_request,
     is_event,
     positive_timeout,
+    proxy_for,
     response_result,
     validate_connection,
     validate_hello,
@@ -35,7 +40,7 @@ class AsyncWire:
         timeout: float = 130,
         registry_id: str | None = None,
     ):
-        validate_connection(endpoint, token, registry_id)
+        validate_connection(endpoint, token, registry_id, config, registry)
         self.config = config
         self.endpoint = endpoint
         self.registry, self.token, self.timeout, self.registry_id = (
@@ -45,11 +50,11 @@ class AsyncWire:
             registry_id,
         )
         self.process: asyncio.subprocess.Process | None = None
-        self.events = deque(maxlen=128)
+        self.leaving = False  # The session is over; serve may still work.
         self.sequence = 0
         self.hello: dict | None = None
         self.lock = asyncio.Lock()
-        self.session = None
+        self.session: ClientSession | None = None
 
     async def connect(self) -> dict:
         """Verify registry identity before sending a business operation."""
@@ -76,75 +81,23 @@ class AsyncWire:
         self.sequence += 1
         data = encode_request(method, params, self.sequence)
         mutation = method in mutations()
+        sent = False
         try:
-            async with asyncio.timeout(self.timeout):
+            async with asyncio.timeout(call_limit(self.timeout, params)):
                 if self.endpoint:
-                    from aiohttp import ClientSession, ClientTimeout
-
-                    if self.session is None:
-                        self.session = ClientSession(
-                            timeout=ClientTimeout(total=self.timeout)
-                        )
-                    async with self.session.post(
-                        self.endpoint.rstrip("/") + "/rpc",
-                        data=data,
-                        headers={
-                            "Content-Type": "application/json",
-                            **(
-                                {"Authorization": "Bearer " + self.token}
-                                if self.token
-                                else {}
-                            ),
-                        },
-                    ) as response:
-                        chunks = bytearray()
-                        async for chunk in response.content.iter_chunked(65536):
-                            chunks.extend(chunk)
-                            if len(chunks) > 1048576:
-                                raise OSError("RPC response exceeds 1 MiB")
-                        frame = bytes(chunks)
+                    frame = await self._post(self.endpoint, data)
                 else:
-                    if self.process is None:
-                        from molq.client.binary import executable
-
-                        argv = [executable(self.config), "serve", "--stdio"]
-                        if self.config is not None:
-                            argv.extend(["--config", str(self.config)])
-                        if self.registry is not None:
-                            argv.extend(["--registry", str(self.registry)])
-                        self.process = await asyncio.create_subprocess_exec(
-                            *argv,
-                            stdin=asyncio.subprocess.PIPE,
-                            stdout=asyncio.subprocess.PIPE,
-                            limit=1048577,
-                        )
-                    if self.process.returncode is not None:
-                        raise MolqError(
-                            "RUNTIME_UNAVAILABLE",
-                            "RPC session is closed; close before reconnecting",
-                        )
-                    assert self.process.stdin and self.process.stdout
-                    self.process.stdin.write(data + b"\n")
-                    await self.process.stdin.drain()
-                    while True:
-                        frame = await self.process.stdout.readline()
-                        frame = frame.removesuffix(b"\n")
-                        if len(frame) > 1048576 or not frame:
-                            raise OSError("Invalid frame length")
-                        decoded = decode_frame(frame)
-                        if is_event(decoded):
-                            self.events.append(decoded["params"])
-                            continue
-                        break
-                if not frame or len(frame) > 1048576:
-                    raise OSError("Invalid frame length")
+                    process = await self._start()
+                    assert process.stdin and process.stdout
+                    process.stdin.write(data + b"\n")
+                    await process.stdin.drain()
+                    sent = True
+                    frame = await self._read(process.stdout)
                 return response_result(decode_frame(frame), self.sequence)
         except asyncio.CancelledError:
             # An unread response cannot be reused by the next request. Keep the
             # dead session until explicit close: never restart an uncertain call.
-            if self.process and self.process.returncode is None:
-                self.process.kill()
-                await asyncio.shield(self.process.wait())
+            await self._leave(finish=mutation and sent)
             raise
         except (
             ClientError,
@@ -153,29 +106,90 @@ class AsyncWire:
             KeyError,
             TypeError,
             RecursionError,
-            TimeoutError,
         ) as exc:
-            if self.process and self.process.returncode is None:
-                self.process.kill()
-                await self.process.wait()
+            await self._leave(finish=False)
+            raise connection_error(exc, uncertain=mutation) from exc
+
+    async def _post(self, endpoint: str, data: bytes) -> bytes:
+        if self.session is None:
+            # The caller has the deadline. trust_env would also replace the token
+            # with what .netrc has for this host.
+            self.session = ClientSession(timeout=ClientTimeout(total=None))
+        headers = {"Content-Type": "application/json"}
+        if self.token:
+            headers["Authorization"] = "Bearer " + self.token
+        async with self.session.post(
+            endpoint.rstrip("/") + "/rpc",
+            data=data,
+            headers=headers,
+            proxy=proxy_for(endpoint),
+        ) as response:
+            frame = bytearray()
+            async for chunk in response.content.iter_chunked(65536):
+                frame.extend(chunk)
+                if len(frame) > MAX_FRAME:
+                    raise OSError("RPC response exceeds 1 MiB")
+            return bytes(frame)
+
+    async def _start(self) -> asyncio.subprocess.Process:
+        if self.process is None:
+            self.process = await asyncio.create_subprocess_exec(
+                *serve_command(self.config, self.registry),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                limit=MAX_FRAME + 1,
+                **own_process_group(),
+            )
+        if self.leaving or self.process.returncode is not None:
             raise MolqError(
-                "OUTCOME_UNKNOWN" if mutation else "RUNTIME_UNAVAILABLE",
-                "RPC connection failed",
-                outcome="unknown" if mutation else "not_applied",
-            ) from exc
+                "RUNTIME_UNAVAILABLE",
+                "RPC session is closed; close before reconnecting",
+            )
+        return self.process
+
+    async def _read(self, stdout: asyncio.StreamReader) -> bytes:
+        while True:
+            frame = (await stdout.readline()).removesuffix(b"\n")
+            if not frame:
+                raise OSError("The serve process ended")
+            if not is_event(decode_frame(frame)):
+                return frame
+
+    async def _leave(self, *, finish: bool) -> None:
+        """End a session whose answer nobody reads any more.
+
+        With finish, serve may end the mutation it has received. The event loop
+        kills its children when it closes, so this waits a moment for that.
+        """
+        process = self.process
+        if process is None or process.returncode is not None:
+            return
+        self.leaving = True
+        if finish and process.stdin:
+            process.stdin.close()
+            try:
+                await asyncio.wait_for(process.wait(), GRACE)
+            except TimeoutError:
+                pass
+            return
+        process.kill()
+        await asyncio.shield(process.wait())
 
     async def close(self) -> None:
         """Close this client session without touching accepted allocations."""
         if self.session is not None:
             await self.session.close()
             self.session = None
-        if self.process:
-            if self.process.stdin:
-                self.process.stdin.close()
-            try:
-                await asyncio.wait_for(self.process.wait(), self.timeout)
-            except TimeoutError:
-                self.process.kill()
-                await self.process.wait()
-            self.process = None
-        self.hello = None
+        process, self.process, self.hello = self.process, None, None
+        leaving, self.leaving = self.leaving, False
+        if process is None or process.returncode is not None:
+            return
+        if process.stdin:
+            process.stdin.close()
+        try:
+            await asyncio.wait_for(process.wait(), GRACE if leaving else self.timeout)
+        except TimeoutError:
+            if leaving:
+                return  # It finishes the mutation and ends by itself.
+            process.kill()
+            await process.wait()

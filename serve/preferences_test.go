@@ -12,20 +12,10 @@ import (
 )
 
 // preferenceService registers Slurm Cluster "hpc" (default partition cpu,
-// account default) and creates <root>/proj/sub. config is the initial
-// configuration file body, or "" for none.
-func preferenceService(t *testing.T, config string) (*Service, string, string) {
+// account default) and creates <root>/proj/sub.
+func preferenceService(t *testing.T) (*Service, string, string) {
 	t.Helper()
 	service, root := projectService(t)
-	path := filepath.Join(root, "config.json")
-	if config != "" {
-		if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := service.UseConfig(path); err != nil {
-		t.Fatal(err)
-	}
 	id := register(t, service, map[string]any{
 		"name": "hpc", "scheduler": "slurm",
 		"defaults": map[string]any{"scheduling": map[string]any{"partition": "cpu", "account": "default"}},
@@ -71,7 +61,7 @@ func scheduling(result map[string]any) map[string]any {
 }
 
 func TestPreferenceLayeringOrder(t *testing.T) {
-	service, _, project := preferenceService(t, "")
+	service, _, project := preferenceService(t)
 	call(t, service, "presets.set", map[string]any{"key": "gpu", "value": map[string]any{
 		"scheduling": map[string]any{"partition": "gpu", "qos": "gpu"}, "note": "faster", "cluster": "hpc",
 	}})
@@ -95,11 +85,15 @@ func TestPreferenceLayeringOrder(t *testing.T) {
 }
 
 func TestPresetResolution(t *testing.T) {
-	// A hand-edited file may scope a preset by Cluster name instead of ID.
-	service, _, _ := preferenceService(t, `{"presets":{
-		"long":     {"scheduling": {"qos": "long"}},
-		"by-name":  {"cluster": "hpc", "scheduling": {"qos": "named"}},
-		"elsewhere": {"cluster": "other", "scheduling": {"qos": "x"}}}}`)
+	service, _, _ := preferenceService(t)
+	register(t, service, map[string]any{"name": "other", "scheduler": "slurm"})
+	for name, value := range map[string]map[string]any{
+		"long":      {"scheduling": map[string]any{"qos": "long"}},
+		"by-name":   {"cluster": "hpc", "scheduling": map[string]any{"qos": "named"}},
+		"elsewhere": {"cluster": "other", "scheduling": map[string]any{"qos": "x"}},
+	} {
+		call(t, service, "presets.set", map[string]any{"key": name, "value": value})
+	}
 	for _, test := range []struct{ preset, qos string }{{"long", "long"}, {"by-name", "named"}} {
 		result := call(t, service, "jobs.validate", map[string]any{"cluster": "hpc", "spec": argvSpec(), "presets": []any{test.preset}})
 		if scheduling(result)["qos"] != test.qos || mapValue(result["applied"])["project"] != nil {
@@ -116,7 +110,7 @@ func TestPresetResolution(t *testing.T) {
 }
 
 func TestProjectBindingsUseClusterID(t *testing.T) {
-	service, id, project := preferenceService(t, "")
+	service, id, project := preferenceService(t)
 	call(t, service, "projects.set", map[string]any{"cluster": "hpc", "path": project,
 		"defaults": map[string]any{"scheduling": map[string]any{"account": "chem"}}})
 	items := call(t, service, "projects.list", map[string]any{"cluster": id})["items"].([]map[string]any)
@@ -129,7 +123,7 @@ func TestProjectBindingsUseClusterID(t *testing.T) {
 }
 
 func TestProjectBindingMatchesSymlinkedRoot(t *testing.T) {
-	service, _, project := preferenceService(t, "")
+	service, _, project := preferenceService(t)
 	link := filepath.Join(t.TempDir(), "link")
 	if err := os.Symlink(project, link); err != nil {
 		t.Fatal(err)
@@ -144,7 +138,7 @@ func TestProjectBindingMatchesSymlinkedRoot(t *testing.T) {
 }
 
 func TestMalformedSubmissionFailsBeforeTargetIO(t *testing.T) {
-	service, _, _ := preferenceService(t, "")
+	service, _, _ := preferenceService(t)
 	emptyArgv := map[string]any{"execution": map[string]any{"units": []any{
 		map[string]any{"id": "main", "command": map[string]any{"kind": "argv", "argv": []any{""}}},
 	}}}
@@ -184,7 +178,7 @@ func TestWaitGroups(t *testing.T) {
 }
 
 func TestQueueWaitPrefersLiveQueueRows(t *testing.T) {
-	service, _, _ := preferenceService(t, "")
+	service, _, _ := preferenceService(t)
 	// squeue and sacct both report job 42; only the queue row has the forecast.
 	bin := t.TempDir()
 	for name, body := range map[string]string{

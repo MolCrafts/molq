@@ -9,6 +9,7 @@ from stat import S_ISDIR, S_ISREG
 from types import MappingProxyType
 
 from molq.client.path import Path
+from molq.protocol.types import FilesTransferResult
 
 __all__ = [
     "ArtifactManifest",
@@ -98,7 +99,7 @@ class ManifestDelivery:
 
     location: Path
     paths: tuple[str, ...]
-    transfer_results: tuple[dict, ...]
+    transfer_results: tuple[FilesTransferResult, ...]
 
 
 @dataclass(frozen=True)
@@ -132,6 +133,9 @@ class ResolvedArtifacts:
             )
 
         # Use the source connection for all destination operations as well.
+        source_client, other = self.source._molq, destination._molq
+        if destination.cluster and source_client and other:
+            source_client._same_registry(other)
         destination = Path(destination, molq=self.source._molq or destination._molq)
         if not destination.is_absolute() or ".." in destination.parts:
             raise ValueError("Expected an absolute artifact destination root")

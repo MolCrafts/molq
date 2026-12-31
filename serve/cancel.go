@@ -3,6 +3,8 @@ package serve
 import (
 	"context"
 	"sort"
+
+	"github.com/MolCrafts/molq/protocol"
 )
 
 func (s *Service) cancel(ctx context.Context, method string, params map[string]any) (any, error) {
@@ -54,6 +56,12 @@ func (s *Service) cancel(ctx context.Context, method string, params map[string]a
 	return map[string]any{"results": results, "partial_failure": partial}, nil
 }
 
+// outOfReach reports that the target did not answer. A busy registry is no such sign.
+func outOfReach(err error) bool {
+	failure, ok := err.(*protocol.Error)
+	return ok && later(err) && failure.Kind != "STATE_BUSY"
+}
+
 func (s *Service) mutateJob(ctx context.Context, ref map[string]any, requeue bool) (map[string]any, error) {
 	if err := s.checkRef(ref); err != nil {
 		return nil, err
@@ -70,6 +78,9 @@ func (s *Service) mutateJob(ctx context.Context, ref map[string]any, requeue boo
 	defer release()
 	job, err := s.identity(ctx, item, ref)
 	if err != nil {
+		if !requeue && outOfReach(err) && item.abandon(ctx, ref) {
+			return map[string]any{"outcome": "accepted"}, nil
+		}
 		return nil, err
 	}
 	if requeue {

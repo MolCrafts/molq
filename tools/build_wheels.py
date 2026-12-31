@@ -5,6 +5,9 @@ targets. Each wheel is tagged py3-none-<platform>; a static Linux binary runs
 on both glibc and musl, so Linux wheels carry a compressed manylinux/musllinux
 tag. Go 1.26 needs macOS 12 and Windows 10.
 
+The wheels are built from the unpacked sdist, so a file that MANIFEST.in misses
+fails here and not for the person who installs from source.
+
 Usage: python tools/build_wheels.py [--out DIST] [--sdist]
 """
 
@@ -16,6 +19,8 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
+import tempfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -82,16 +87,10 @@ def verify(wheel: Path, target: Target) -> None:
         raise SystemExit(f"{wheel.name}: {name} is not executable")
 
 
-def clean() -> None:
-    shutil.rmtree(ROOT / "build", ignore_errors=True)
-    for name in ("molq", "molq.exe"):
-        (ROOT / "src" / "molq" / "_bin" / name).unlink(missing_ok=True)
-
-
-def build(target: Target, out: Path) -> Path:
-    clean()
+def build(target: Target, source: Path, out: Path) -> Path:
     env = {**os.environ, "GOOS": target.goos, "GOARCH": target.goarch}
     before = set(out.glob("*.whl"))
+    shutil.rmtree(source / "build", ignore_errors=True)
     subprocess.check_call(
         [
             sys.executable,
@@ -102,7 +101,7 @@ def build(target: Target, out: Path) -> Path:
             str(out),
             f"--config-setting=--build-option=--plat-name={target.platform}",
         ],
-        cwd=ROOT,
+        cwd=source,
         env=env,
     )
     (wheel,) = set(out.glob("*.whl")) - before
@@ -113,23 +112,26 @@ def build(target: Target, out: Path) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", type=Path, default=ROOT / "dist")
-    parser.add_argument("--sdist", action="store_true", help="also build the sdist")
+    parser.add_argument("--sdist", action="store_true", help="also keep the sdist")
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     for stale in out.glob("molcrafts_molq-*"):
         stale.unlink()
-    try:
-        if args.sdist:
-            clean()
-            subprocess.check_call(
-                [sys.executable, "-m", "build", "--sdist", "--outdir", str(out)],
-                cwd=ROOT,
-            )
+    with tempfile.TemporaryDirectory() as directory:
+        work = Path(directory)
+        subprocess.check_call(
+            [sys.executable, "-m", "build", "--sdist", "--outdir", str(work)],
+            cwd=ROOT,
+        )
+        (sdist,) = work.glob("*.tar.gz")
+        with tarfile.open(sdist) as archive:
+            archive.extractall(work, filter="data")
+        source = work / sdist.name.removesuffix(".tar.gz")
         for target in TARGETS:
-            print(f"built {build(target, out).name}")
-    finally:
-        clean()
+            print(f"built {build(target, source, out).name}")
+        if args.sdist:
+            shutil.copy2(sdist, out)
 
 
 if __name__ == "__main__":

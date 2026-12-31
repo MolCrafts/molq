@@ -38,6 +38,49 @@ func TestSubmitEcho(t *testing.T) {
 	}
 }
 
+// Only status and wait are questions about how one job ended.
+func TestOnlyStatusAndWaitExitWithTheFailureOfAJob(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("local POSIX target execution")
+	}
+	binary, err := clientExecutable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	molq := func(args ...string) (map[string]any, int) {
+		t.Helper()
+		command := exec.Command(binary, append([]string{"--registry", filepath.Join(root, "registry.db")}, args...)...)
+		output, _ := command.Output()
+		var envelope map[string]any
+		if err := json.Unmarshal(output, &envelope); err != nil {
+			t.Fatalf("%v: %s", args, output)
+		}
+		return envelope, command.ProcessState.ExitCode()
+	}
+	molq("cluster", "register", "--definition", `{"name":"local","scheduler":"shell"}`)
+	submitted, code := molq("job", "submit", "local", "--project-root", root, "--", "false")
+	if code != 0 {
+		t.Fatalf("%d: %v", code, submitted)
+	}
+	ref, _ := json.Marshal(submitted["result"].(map[string]any)["ref"])
+	for _, check := range []struct {
+		code int
+		args []string
+	}{
+		{9, []string{"job", "wait", "--ref", string(ref), "--timeout", "20", "--interval", "0.1"}},
+		{9, []string{"job", "status", "--ref", string(ref)}},
+		{0, []string{"job", "history", "local", "--refs", "[" + string(ref) + "]"}},
+	} {
+		if answer, code := molq(check.args...); code != check.code {
+			t.Errorf("%v exits with %d: %v", check.args[:2], code, answer)
+		}
+	}
+}
+
 func TestSlurmSubmitFromWorkspaceLeavesOnlyManagedLogs(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("local POSIX target execution")
@@ -59,18 +102,19 @@ func TestSlurmSubmitFromWorkspaceLeavesOnlyManagedLogs(t *testing.T) {
 	for name, body := range map[string]string{
 		"sbatch": `#!/bin/sh
 set -eu
-stdout=$SBATCH_OUTPUT
+stdout=${SBATCH_OUTPUT-unset}
 for arg do
   case "$arg" in
     --parsable|--job-name=*|--no-requeue) ;;
     --chdir=*) directory=${arg#*=} ;;
     --output=*) stdout=${arg#*=} ;;
     --error=*) stderr=${arg#*=} ;;
+    /*) script=$arg ;;
     *) exit 2 ;;
   esac
 done
 cd "$directory"
-bash -s > "$stdout" 2> "$stderr"
+bash "$script" > "$stdout" 2> "$stderr"
 printf '123\n'
 `,
 		"squeue": `#!/bin/sh

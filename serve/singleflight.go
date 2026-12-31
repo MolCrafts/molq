@@ -86,12 +86,16 @@ func (s *Service) sharedQuery(ctx context.Context, cluster map[string]any, item 
 
 func (s *Service) executeQuery(ctx context.Context, key, id string, item scheduler.Scheduler, ids []string, project string, flight *queryFlight) {
 	defer flight.cancel()
-	release, err := s.acquire(ctx, id)
-	if err == nil {
-		flight.jobs, err = item.QueryMany(ctx, ids, project)
-		release()
-	}
-	flight.err = err
+	func() {
+		defer recovered("a shared query", func(failure error) { flight.err = failure })
+		release, err := s.acquire(ctx, id)
+		if err != nil {
+			flight.err = err
+			return
+		}
+		defer release()
+		flight.jobs, flight.err = item.QueryMany(ctx, ids, project)
+	}()
 	s.mu.Lock()
 	if s.queryFlights[key] == flight {
 		delete(s.queryFlights, key)

@@ -28,6 +28,12 @@ const resolvePathScript = `canonical() {
  parent=$(cd -P -- "$parent" && pwd -P) || return 1
  printf '%s/%s%s\n' "${parent%/}" "$tail" "$leaf"
 }
+# The path of the entry itself: links on the way to it are followed, its own is not.
+entry() {
+ case "$1" in '~'|/|.|..|*/.|*/..) canonical "$1"; return;; esac
+ leaf=$(basename -- "$1"); parent=$(canonical "$(dirname -- "$1")") || return $?
+ printf '%s/%s\n' "${parent%/}" "$leaf"
+}
 resolve() {
  if [ -n "$2" ]; then case "/$1/" in */../*) return 13;; esac; fi
  value=$(canonical "$1") || return $?
@@ -38,6 +44,11 @@ resolve() {
  printf '%s\n' "$value"
 }
 `
+
+// homePath reports a path that starts in the home directory of the target.
+func homePath(requested string) bool {
+	return requested == "~" || strings.HasPrefix(requested, "~/")
+}
 
 func resolveFilePath(ctx context.Context, runner transport.Transport, requested, root string) (string, error) {
 	output, err := runFileScript(ctx, runner, false, requested,
@@ -53,22 +64,36 @@ func (s *Service) fileBinding(name string) (map[string]any, transport.Transport,
 	if err != nil {
 		return nil, nil, err
 	}
-	return definition, transport.Create(clusterTransport(definition)), nil
+	return definition, s.runner(definition), nil
 }
 
-func scopedPath(ctx context.Context, runner transport.Transport, value map[string]any, key string) (string, error) {
-	requested := stringField(value[key])
+// scopedPath returns the path to act on. With a root it is the path that was
+// checked against it: the file behind a final symlink, or with itself the link.
+func scopedPath(ctx context.Context, runner transport.Transport, requested, root string, itself bool) (string, error) {
 	if strings.ContainsAny(requested, "\n\r\x00") {
 		return "", protocol.Fail("INVALID_INPUT", "File paths must be single-line", nil)
 	}
-	root := stringField(value["root"])
-	if root != "" {
-		if _, err := resolveFilePath(ctx, runner, requested, root); err != nil {
-			return "", err
-		}
+	if root == "" {
+		return expandHome(ctx, runner, requested)
+	}
+	if !itself {
+		return resolveFilePath(ctx, runner, requested, root)
+	}
+	output, err := runFileScript(ctx, runner, false, requested,
+		resolvePathScript+`resolve "$1" "$2" >/dev/null && entry "$1"`, requested, root)
+	return strings.TrimSuffix(string(output), "\n"), err
+}
+
+// expandHome spells out a leading "~", which only a shell of the target would do.
+func expandHome(ctx context.Context, runner transport.Transport, requested string) (string, error) {
+	if !homePath(requested) {
 		return requested, nil
 	}
-	return requested, nil
+	home, err := runFileScript(ctx, runner, false, requested, `[ -n "$HOME" ] || exit 2; printf '%s' "$HOME"`)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(string(home), "/") + strings.TrimPrefix(requested, "~"), nil
 }
 
 // A scoped directory transfer must validate links below the operand as well:

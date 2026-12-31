@@ -2,12 +2,13 @@
 package serve
 
 import (
+	"fmt"
+	"os"
+	"runtime/debug"
 	"sync"
 
-	"github.com/MolCrafts/molq/config"
 	"github.com/MolCrafts/molq/protocol"
 	"github.com/MolCrafts/molq/registry"
-	"github.com/MolCrafts/molq/scheduler"
 )
 
 // Service answers public RPC methods for one registry.
@@ -17,29 +18,16 @@ type Service struct {
 	mu           sync.Mutex
 	init         sync.Once
 	obs          *Observation
-	schedulers   map[string]scheduler.Scheduler
+	schedulers   map[string]*tracked
 	locks        map[string]chan struct{}
 	nativeSlots  chan struct{}
+	copySlots    chan struct{}
 	listeners    map[chan struct{}]struct{}
-	config       *config.Store
+	settings     map[string]any // the last known runtime settings
 	operations   map[string]*remembered
 	queryFlights map[string]*queryFlight
 	queryActive  int
-}
-
-// UseConfig loads the serve-owned settings file. An empty path leaves settings unset.
-func (s *Service) UseConfig(path string) error {
-	if path == "" {
-		return nil
-	}
-	store, err := config.Open(path)
-	if err != nil {
-		return err
-	}
-	s.config = store
-	s.ensure()
-	s.obs.SetMaxEntries(store.Entries(4096))
-	return nil
+	queue        *jobQueue
 }
 
 // Open prepares a serve process for a registry path.
@@ -53,7 +41,11 @@ func Open(registryPath string) (*Service, error) {
 		_ = reg.Close()
 		return nil, err
 	}
-	return &Service{Registry: reg, ID: id}, nil
+	service := &Service{Registry: reg, ID: id}
+	service.ensure()
+	service.applySettings()
+	service.queue = startQueue(service)
+	return service, nil
 }
 
 // Notify wakes every event subscriber.
@@ -97,6 +89,7 @@ func (s *Service) Since(cursor string) map[string]any {
 
 // Close releases resources owned by this process.
 func (s *Service) Close() error {
+	s.queue.stop()
 	s.mu.Lock()
 	for _, flight := range s.queryFlights {
 		flight.cancel()
@@ -114,7 +107,8 @@ func (s *Service) Call(method string, params map[string]any) (any, error) {
 	return s.callDeduped(method, params)
 }
 
-func (s *Service) invoke(method string, params map[string]any) (any, error) {
+func (s *Service) invoke(method string, params map[string]any) (result any, err error) {
+	defer recovered("call "+method, func(failure error) { result, err = nil, failure })
 	contract := protocol.Current()
 	if method == "molq.hello" {
 		return hello{
@@ -139,4 +133,17 @@ type hello struct {
 	InstanceID string   `json:"runtime_instance_id"`
 	Methods    []string `json:"methods"`
 	Limits     limits   `json:"limits"`
+}
+
+// recovered keeps a programming error in one call or one background turn from
+// ending serve, which every Cluster depends on. Use it with defer.
+func recovered(where string, report func(error)) {
+	cause := recover()
+	if cause == nil {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "molq serve: panic in %s: %v\n%s", where, cause, debug.Stack())
+	if report != nil {
+		report(unexpected())
+	}
 }

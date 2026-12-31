@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"strings"
 	"sync"
 
 	"github.com/MolCrafts/molq/protocol"
@@ -15,24 +16,25 @@ import (
 
 const maxFrame = 1048576
 
+// maxID keeps the errors of a full batch, each with its ID, below the frame.
+const maxID = 1024
+
 // Dispatch validates one envelope or a batch and executes it.
 func Dispatch(service *serve.Service, payload any, streaming bool) any {
-	batch, ok := payload.([]any)
-	if ok {
-		if len(batch) == 0 || len(batch) > 128 {
+	if items, ok := payload.([]any); ok {
+		if len(items) == 0 || len(items) > 128 {
 			return errorResponse(nil, protocol.Fail("INVALID_INPUT", "Batch size must be 1..128", nil), -32600)
 		}
-		responses := make([]any, 0, len(batch))
-		for _, item := range batch {
-			if response := Dispatch(service, item, streaming); response != nil {
-				responses = append(responses, response)
-			}
-		}
-		if len(responses) == 0 {
-			return nil
-		}
-		return bounded(responses)
+		return batch(service, items, streaming)
 	}
+	if response := single(service, payload, streaming); response != nil {
+		return response
+	}
+	return nil // Not a nil map in an interface.
+}
+
+// single answers one request, or returns nil for a notification.
+func single(service *serve.Service, payload any, streaming bool) map[string]any {
 	request, ok := payload.(map[string]any)
 	if !ok || request["jsonrpc"] != "2.0" || !isString(request["method"]) || !validID(request) {
 		return errorResponse(nil, protocol.Fail("INVALID_INPUT", "Invalid JSON-RPC envelope", nil), -32600)
@@ -64,12 +66,13 @@ func Dispatch(service *serve.Service, payload any, streaming bool) any {
 		if !hasID {
 			return nil
 		}
-		return errorResponse(request["id"], asError(err), codeFor(err))
+		failure := serve.Failure(err)
+		return bounded(method, errorResponse(request["id"], failure, codeFor(failure)))
 	}
 	if !hasID {
 		return nil
 	}
-	return bounded(map[string]any{"jsonrpc": "2.0", "id": request["id"], "result": result})
+	return bounded(method, map[string]any{"jsonrpc": "2.0", "id": request["id"], "result": result})
 }
 
 // Stdio serves newline-delimited frames until EOF.
@@ -105,7 +108,7 @@ func Stdio(service *serve.Service, in io.Reader, out io.Writer) error {
 		payload, decodeErr := decode(frame)
 		var response any
 		if decodeErr != nil {
-			response = errorResponse(nil, asError(decodeErr), -32700)
+			response = errorResponse(nil, serve.Failure(decodeErr), -32700)
 		} else {
 			response = Dispatch(service, payload, true)
 		}
@@ -169,6 +172,9 @@ func normalize(value any) any {
 		if integer, err := item.Int64(); err == nil {
 			return integer
 		}
+		if !strings.ContainsAny(item.String(), ".eE") {
+			return item // A float would be another number.
+		}
 		float, err := item.Float64()
 		if err != nil {
 			return item.String()
@@ -197,22 +203,8 @@ func errorResponse(id any, err *protocol.Error, code int) map[string]any {
 	}
 }
 
-func asError(err error) *protocol.Error {
-	if item, ok := err.(*protocol.Error); ok {
-		return item
-	}
-	return &protocol.Error{
-		Kind: "INTERNAL_ERROR", Message: "Serve operation failed; consult serve diagnostics",
-		Outcome: "unknown", Context: map[string]any{},
-	}
-}
-
-func codeFor(err error) int {
-	item, ok := err.(*protocol.Error)
-	if !ok {
-		return -32000
-	}
-	switch item.Kind {
+func codeFor(failure *protocol.Error) int {
+	switch failure.Kind {
 	case "METHOD_NOT_FOUND":
 		return -32601
 	case "INVALID_INPUT":
@@ -222,16 +214,66 @@ func codeFor(err error) int {
 	}
 }
 
-func bounded(value any) any {
-	encoded, err := marshal(value)
-	if err != nil || len(encoded) > maxFrame {
-		id := any(nil)
-		if item, ok := value.(map[string]any); ok {
-			id = item["id"]
-		}
-		return errorResponse(id, protocol.Fail("PARTIAL_FAILURE", "RPC response exceeds 1 MiB; narrow the query", map[string]any{"outcome": "unknown"}), -32000)
+// bounded replaces an answer that exceeds the frame. The work of a mutation is
+// done by then, and its result is lost with the answer.
+func bounded(method string, response map[string]any) map[string]any {
+	if encoded, err := marshal(response); err == nil && len(encoded) <= maxFrame {
+		return response
 	}
-	return value
+	return oversized(method, response["id"])
+}
+
+func oversized(method string, id any) map[string]any {
+	outcome, message := "not_applied", "RPC response exceeds 1 MiB; narrow the query"
+	if protocol.Current().IsMutation(method) {
+		outcome, message = "unknown", "The answer to this mutation exceeds 1 MiB; ask for the state it left"
+	}
+	return errorResponse(id, protocol.FailOutcome("PARTIAL_FAILURE", message, outcome, map[string]any{"method": method}), -32000)
+}
+
+// batch answers every item under its own ID. When the answers together exceed
+// the frame, the longest ones give way, and the others arrive.
+func batch(service *serve.Service, items []any, streaming bool) any {
+	type answer struct {
+		method string
+		size   int
+	}
+	responses, answers, total := []any{}, []answer{}, 2
+	for _, item := range items {
+		var response map[string]any
+		request, _ := item.(map[string]any)
+		method, _ := request["method"].(string)
+		switch _, hasID := request["id"]; {
+		case request == nil:
+			response = errorResponse(nil, protocol.Fail("INVALID_INPUT", "A batch holds requests only", nil), -32600)
+		case method != "events.subscribe":
+			response = single(service, item, streaming)
+		case hasID:
+			response = errorResponse(request["id"], protocol.Fail("RPC_CHANNEL_UNSUPPORTED", "A subscription cannot be part of a batch", nil), -32000)
+		}
+		if response == nil {
+			continue
+		}
+		encoded, _ := marshal(response)
+		responses, answers = append(responses, response), append(answers, answer{method, len(encoded) + 1})
+		total += len(encoded) + 1
+	}
+	for total > maxFrame {
+		longest := 0
+		for i := range answers {
+			if answers[i].size > answers[longest].size {
+				longest = i
+			}
+		}
+		replaced := oversized(answers[longest].method, responses[longest].(map[string]any)["id"])
+		encoded, _ := marshal(replaced)
+		total += len(encoded) + 1 - answers[longest].size
+		responses[longest], answers[longest].size = replaced, len(encoded)+1
+	}
+	if len(responses) == 0 {
+		return nil
+	}
+	return responses
 }
 
 func marshal(value any) ([]byte, error) {
@@ -254,8 +296,10 @@ func validID(request map[string]any) bool {
 	if !ok {
 		return true
 	}
-	switch id.(type) {
-	case string, int, int64, nil:
+	switch item := id.(type) {
+	case string:
+		return len(item) <= maxID
+	case int, int64, nil:
 		return true
 	default:
 		return false

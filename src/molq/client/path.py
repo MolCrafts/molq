@@ -20,17 +20,21 @@ import secrets
 import stat as stat_module
 import threading
 from base64 import b64decode, b64encode
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from dataclasses import fields, is_dataclass
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any
 
+from molq.client.codec import given
 from molq.errors import MolqError
 
 if TYPE_CHECKING:
     from molq.client.objects import Molq
+    from molq.protocol import types as wire
 
 _REMOTE = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]{0,127}):(.*)\Z", re.DOTALL)
 _CHUNK = 262144
+_BATCH = 524288  # The most that files.read_many reads in all.
 _REASONS: dict[str, tuple[type[OSError], int]] = {
     "not_found": (FileNotFoundError, errno.ENOENT),
     "exists": (FileExistsError, errno.EEXIST),
@@ -39,6 +43,7 @@ _REASONS: dict[str, tuple[type[OSError], int]] = {
     "not_empty": (OSError, errno.ENOTEMPTY),
     "outside_root": (PermissionError, errno.EACCES),
 }
+_OUTSIDE = "Path is outside the access root"
 _KINDS = {"directory": stat_module.S_IFDIR, "file": stat_module.S_IFREG}
 
 _default_lock = threading.Lock()
@@ -165,9 +170,7 @@ class Path(PurePosixPath):
             if ".." in path.parts or not path.expanduser().resolve().is_relative_to(
                 root
             ):
-                raise PermissionError(
-                    errno.EACCES, "Path is outside the access root", str(self)
-                )
+                raise PermissionError(errno.EACCES, _OUTSIDE, str(self))
         return path
 
     def _rpc(self, method: str, **params: Any) -> Any:
@@ -177,8 +180,7 @@ class Path(PurePosixPath):
                 method,
                 cluster=self._cluster,
                 path=self.as_posix(),
-                root=self._access_root,
-                **params,
+                **given(root=self._access_root, **params),
             )
         except MolqError as error:
             mapped = _REASONS.get(error.context.get("reason", ""))
@@ -273,9 +275,43 @@ class Path(PurePosixPath):
 
     def list_page(
         self, *, with_stat: bool = False, limit: int = 256, after: str | None = None
-    ) -> dict:
-        """Read one bounded directory page, optionally including metadata."""
+    ) -> wire.FilesListResult:
+        """Read one bounded directory page, optionally including metadata.
+
+        The names are in byte order. Give ``next_after`` as ``after`` to read the
+        next page; it is None after the last one.
+        """
+        if self._cluster is None:
+            return self._local_page(with_stat, limit, after)
         return self._rpc("files.list", with_stat=with_stat, limit=limit, after=after)
+
+    def _local_page(
+        self, with_stat: bool, limit: int, after: str | None
+    ) -> wire.FilesListResult:
+        if not 1 <= limit <= 512:
+            raise MolqError("INVALID_INPUT", "limit must be from 1 to 512")
+        names = sorted((item.name for item in self._local().iterdir()), key=os.fsencode)
+        if after is not None:
+            names = [name for name in names if os.fsencode(name) > os.fsencode(after)]
+        entries: list[Any] = []
+        for name in names[:limit]:
+            child = pathlib.Path(self.as_posix()) / name
+            entry: dict[str, Any] = {"name": name, "kind": "missing"}
+            entry["is_symlink"] = child.is_symlink()
+            status = None
+            try:
+                status = (self / name)._local().stat()
+            except OSError:
+                pass  # A link to nowhere, or out of the root.
+            if status is not None:
+                kinds = {kind: name for name, kind in _KINDS.items()}
+                entry["kind"] = kinds.get(stat_module.S_IFMT(status.st_mode), "other")
+            if with_stat:
+                entry["size"] = status.st_size if status else 0
+                entry["mtime"] = int(status.st_mtime) if status else 0
+            entries.append(entry)
+        more = names[limit - 1] if len(names) > limit else None
+        return {"entries": entries, "next_after": more}
 
     def read_range(self, offset: int, length: int) -> bytes:
         """Read a bounded byte window without materializing the entire file."""
@@ -297,16 +333,56 @@ class Path(PurePosixPath):
                 break
         return b"".join(chunks)
 
-    def read_many(self, paths: list[str], *, max_bytes: int = _CHUNK) -> dict:
-        """Read explicit paths in one target operation, returning per-item results."""
+    def read_many(
+        self, paths: list[str], *, max_bytes: int = _CHUNK
+    ) -> wire.FilesRead_ManyResult:
+        """Read explicit paths in one target operation, returning per-item results.
+
+        An item has base64 ``data`` or an ``error``. All data together is at most
+        512 KiB. Relative paths start at the login home of a cluster, and at the
+        working directory on this machine.
+        """
+        if self._cluster is None:
+            return self._local_many(paths, max_bytes)
         client = self._molq or _default_molq()
         return client.rpc(
             "files.read_many",
             cluster=self._cluster,
-            root=self._access_root,
             paths=paths,
             max_bytes=max_bytes,
+            **given(root=self._access_root),
         )
+
+    def _local_many(self, paths: list[str], cap: int) -> wire.FilesRead_ManyResult:
+        items: list[Any] = []
+        remaining = _BATCH
+        for name in paths:
+            reason, data = "", b""
+            try:
+                file = type(self)(name, root=self._access_root)._local()
+                if not file.exists():
+                    reason = "not_found"
+                elif not file.is_file():
+                    reason = "is_directory"
+                else:
+                    with file.open("rb") as stream:
+                        data = stream.read(min(cap, remaining) + 1)
+                    if len(data) > min(cap, remaining):
+                        reason = "limit"
+            except PermissionError as error:
+                inside = error.strerror != _OUTSIDE
+                reason = "unavailable" if inside else "outside_root"
+            except OSError:
+                reason = "unavailable"
+            if reason:
+                error = MolqError(
+                    "FILE_UNAVAILABLE", "Batch item could not be read", reason=reason
+                )
+                items.append({"path": str(name), "error": error.to_wire()})
+            else:
+                remaining -= len(data)
+                items.append({"path": str(name), "data": b64encode(data).decode()})
+        return {"items": items}
 
     def resolve(self) -> Path:
         """Resolve the physical destination path under the optional root constraint."""
@@ -458,11 +534,14 @@ class Path(PurePosixPath):
         self._rpc("files.mkdir", mode=mode, parents=parents, exist_ok=exist_ok)
 
     def touch(self, mode: int = 0o666, exist_ok: bool = True) -> None:
-        """Create the file, or update its modification time."""
+        """Create the file, or update its modification time.
+
+        A new file gets ``mode`` less the umask of its host.
+        """
         if self._cluster is None:
             self._local().touch(mode=mode, exist_ok=exist_ok)
             return
-        self._rpc("files.touch", exist_ok=exist_ok)
+        self._rpc("files.touch", exist_ok=exist_ok, mode=mode)
 
     def unlink(self, missing_ok: bool = False) -> None:
         """Remove a file or symlink."""
@@ -505,7 +584,7 @@ class Path(PurePosixPath):
         *options: str,
         timeout: int = 90,
         directory: bool | None = None,
-    ) -> dict:
+    ) -> wire.FilesTransferResult:
         """Make ``destination`` a copy of this path with one rsync run.
 
         A directory is copied as its contents (``SRC/ DEST/`` in rsync terms),
@@ -522,13 +601,18 @@ class Path(PurePosixPath):
             dict: Runtime transfer result with ``outcome`` and rsync ``output``.
 
         Raises:
-            MolqError: An option is owned by the transport, a path is rejected,
-                or rsync fails. An unknown outcome may mean files were copied.
+            MolqError: The paths belong to clients of different registries, an
+                option is owned by the transport, a path is rejected, or rsync
+                fails. An unknown outcome may mean files were copied.
         """
         target = destination if isinstance(destination, Path) else Path(destination)
         is_directory = self.is_dir() if directory is None else directory
         slash = "/" if is_directory else ""
-        client = self._molq or target._molq or _default_molq()
+        # A cluster means something only to the client its path is bound to.
+        bound = [p._molq for p in (self, target) if p._cluster and p._molq]
+        client = (bound or [self._molq or target._molq or _default_molq()])[0]
+        for other in bound[1:]:
+            client._same_registry(other)
         return client.rpc(
             "files.transfer",
             sources=[self._location(slash)],
@@ -548,6 +632,20 @@ class Path(PurePosixPath):
             "path": self.as_posix() + suffix,
             **({"root": self._access_root} if self._access_root else {}),
         }
+
+
+def clusters_of(value: Any) -> set[str]:
+    """Return the clusters that the paths anywhere inside a request value name."""
+    if isinstance(value, Path):
+        return {value.cluster} if value.cluster else set()
+    items: list[Any] = []
+    if is_dataclass(value) and not isinstance(value, type):
+        items = [getattr(value, field.name) for field in fields(value)]
+    elif isinstance(value, Mapping):
+        items = list(value.values())
+    elif isinstance(value, (list, tuple)):
+        items = list(value)
+    return set().union(*(clusters_of(item) for item in items))
 
 
 def _restore(

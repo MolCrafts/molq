@@ -7,14 +7,14 @@ import os
 import subprocess
 import sys
 
-from molq.client.binary import executable
+from molq.client.binary import bundled
 from molq.errors import MolqError
 
 
 def main() -> None:
     """Replace this process with the serve binary."""
     try:
-        binary = executable()
+        binary = bundled()  # It reads the configuration itself, and explains it.
         if os.name == "nt":
             raise SystemExit(subprocess.call([binary, *sys.argv[1:]]))
         os.execv(binary, [binary, *sys.argv[1:]])
