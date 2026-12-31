@@ -1,6 +1,8 @@
 package registry
 
 import (
+	"compress/gzip"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -52,7 +54,8 @@ func TestOthersCannotReadTheRegistry(t *testing.T) {
 	}
 }
 
-// Compressing a lot of output must not keep everybody else out.
+// Compressing a lot of output must not keep everybody else out. Writing the result
+// may, for a moment: on a busy disk that takes longer than a connection waits.
 func TestStoringOutputHoldsNobodyUp(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "registry.db")
 	item, other := open(t, path), open(t, path)
@@ -61,29 +64,61 @@ func TestStoringOutputHoldsNobodyUp(t *testing.T) {
 	}
 	files := map[string][]byte{}
 	for index := range 48 {
-		files[strings.Repeat("x", index+1)] = []byte(strings.Repeat("some text that takes a while \x00\x01", 24<<10))
+		files[strings.Repeat("x", index+1)] = []byte(strings.Repeat("some text that takes a while \x00\x01", 128<<10))
+	}
+	compressing := timeToCompress(t, files)
+	// patiently repeats a write that finds the registry busy, for less time than
+	// the compression takes.
+	patiently := func(write func() error) {
+		t.Helper()
+		limit := time.Now().Add(compressing / 2)
+		err := write()
+		for Busy(err) && time.Now().Before(limit) {
+			err = write()
+		}
+		if err != nil {
+			t.Fatalf("%v; compressing takes %v", err, compressing)
+		}
 	}
 	done := make(chan error, 1)
 	go func() { done <- item.StoreOutput(t.Context(), "a", files) }()
 	for {
 		select {
 		case err := <-done:
-			if err != nil {
+			if err != nil && !Busy(err) {
 				t.Fatal(err)
+			}
+			if err != nil {
+				go func() { done <- item.StoreOutput(t.Context(), "a", files) }()
+				continue
 			}
 			if has, err := item.HasOutput(t.Context(), "a"); !has || err != nil {
 				t.Fatal(has, err)
 			}
 			return
 		default:
-			if _, err := other.AddJob(t.Context(), Job{ID: "b", ClusterID: "c", Machine: "c", State: Waiting, Record: []byte("{}")}); err != nil {
-				t.Fatal(err)
-			}
-			if err := other.DropJobs(t.Context(), "b"); err != nil {
-				t.Fatal(err)
-			}
+			patiently(func() error {
+				_, err := other.AddJob(t.Context(), Job{ID: "b", ClusterID: "c", Machine: "c", State: Waiting, Record: []byte("{}")})
+				return err
+			})
+			patiently(func() error { return other.DropJobs(t.Context(), "b") })
 		}
 	}
+}
+
+func timeToCompress(t *testing.T, files map[string][]byte) time.Duration {
+	t.Helper()
+	start := time.Now()
+	for _, data := range files {
+		writer := gzip.NewWriter(io.Discard)
+		if _, err := writer.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return time.Since(start)
 }
 
 func TestEffortCountsOnlyAttempts(t *testing.T) {
