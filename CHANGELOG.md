@@ -63,6 +63,9 @@ Lavas input packs and the separate CPU ledger. Remove such clusters before you
 upgrade. A refused API key fails at once instead of being tried again. The check
 that base images are pinned covers indented `FROM` lines and `COPY --from`. While
 an image is built, a refusal is reported instead of being taken for a slow answer.
+An empty list, which Lavas answers without the list but with other fields, is read as
+empty: clusters without a devbox could be neither opened nor closed, and no image
+could be built.
 
 Jobs that wait, restart or end. A waiting job also stays queued when the login to
 its cluster has expired, and jobs of an unreachable cluster no longer hold back

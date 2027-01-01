@@ -22,23 +22,29 @@ func Unmarshal(data []byte, target any) error {
 	return nil
 }
 
+// ReadMessage checks one JSON document that a program of the site printed against a
+// definition of the contract and reads it into target.
+func ReadMessage(message []byte, definition string, target any) error {
+	var document any
+	if err := json.Unmarshal(message, &document); err != nil {
+		return err
+	}
+	if err := Current().ValidateDocument(document, "#/$defs/"+definition); err != nil {
+		return err
+	}
+	return json.Unmarshal(message, target)
+}
+
 // ReadReply reads all that a program of the site printed as its one answer,
 // {"result": ...} or {"error": ...}, and checks it against a definition of the
 // contract. The result goes into target. failure is the error the program
 // reports, with its own outcome; err says why there is no valid answer.
 func ReadReply(output []byte, definition string, target any) (failure *Error, err error) {
-	var document any
-	if err := json.Unmarshal(output, &document); err != nil {
-		return nil, err
-	}
-	if err := Current().ValidateDocument(document, "#/$defs/"+definition); err != nil {
-		return nil, err
-	}
 	var reply struct {
 		Result json.RawMessage
 		Error  *Error
 	}
-	if err := json.Unmarshal(output, &reply); err != nil {
+	if err := ReadMessage(output, definition, &reply); err != nil {
 		return nil, err
 	}
 	if reply.Error != nil {

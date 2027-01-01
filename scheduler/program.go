@@ -2,7 +2,6 @@ package scheduler
 
 import (
 	"context"
-	"encoding/json"
 	"path"
 	"time"
 
@@ -49,16 +48,6 @@ func (p *Program) call(ctx context.Context, verb string, mutation bool, request 
 	jobs := map[string]Job{}
 	refused, ran := false, false
 	started, err := transport.Converse(ctx, append(append([]string{}, p.argv...), verb), programLimit, request, func(message []byte) (any, error) {
-		var document any
-		err := json.Unmarshal(message, &document)
-		if err == nil {
-			err = protocol.Current().ValidateDocument(document, "#/$defs/SchedulerMessage")
-		}
-		if err != nil {
-			return nil, protocol.Fail("SCHEDULER_UNAVAILABLE", "The scheduler program gave no valid answer", map[string]any{
-				"command": p.argv[0], "call": verb, "detail": err.Error(), "answer": string(message[:min(len(message), 512)]),
-			})
-		}
 		var said struct {
 			Run *struct {
 				Argv  []string `json:"argv"`
@@ -69,9 +58,9 @@ func (p *Program) call(ctx context.Context, verb string, mutation bool, request 
 			} `json:"result"`
 			Error *protocol.Error `json:"error"`
 		}
-		if err := json.Unmarshal(message, &said); err != nil {
+		if err := protocol.ReadMessage(message, "SchedulerMessage", &said); err != nil {
 			return nil, protocol.Fail("SCHEDULER_UNAVAILABLE", "The scheduler program gave no valid answer", map[string]any{
-				"command": p.argv[0], "call": verb, "detail": err.Error(),
+				"command": p.argv[0], "call": verb, "detail": err.Error(), "answer": string(message[:min(len(message), 512)]),
 			})
 		}
 		switch {

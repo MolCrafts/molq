@@ -10,24 +10,38 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fake_lavas import OWNER
 
 from molq.errors import MolqError
 from molq.image import ImageRequest
-from molq.lavas.files import locked
-from molq.lavas.http import LavasHTTP, NotSent
+from molq.lavas.api import Lavas
+from molq.lavas.build_api import log_outcome
+from molq.lavas.failures import RequestFailure
+from molq.lavas.harbor import Harbor
 from molq.lavas.image import LavasImageBuilder
-from molq.lavas.image_build import log_outcome
 from molq.lavas.image_context import context_digest
-from molq.lavas.image_plan import Planner
+from molq.lavas.waiting import locked
 
 BASE_REPO = "harbor.will/willmat/base/python"
 BASE_DIGEST = "sha256:" + "b" * 64
 BASE = f"{BASE_REPO}@{BASE_DIGEST}"
 BASE_TAG = "mirror-" + "9" * 64
 PREFIX = "personal-tester/molq"
+
+
+@pytest.fixture(autouse=True)
+def clock(lavas, monkeypatch):
+    """Waiting takes no time: it only moves this clock."""
+    lavas.clock = [0.0]
+
+    def sleep(seconds):
+        lavas.clock[0] += seconds
+
+    fake = SimpleNamespace(sleep=sleep, monotonic=lambda: lavas.clock[0])
+    monkeypatch.setattr("molq.lavas.waiting.time", fake)
 
 
 @pytest.fixture
@@ -50,17 +64,16 @@ def build(lavas, tmp_path):
     lavas.config = config
     lavas.context = context
     lavas.receipts = tmp_path / "receipts"
-    lavas.clock = [0.0]
     return lavas
 
 
 def preparer(lavas):
-    clock = lavas.clock
+    return LavasImageBuilder(lavas.config)
 
-    def sleep(seconds):
-        clock[0] += seconds
 
-    return LavasImageBuilder(lavas.config, sleep=sleep, clock=lambda: clock[0])
+def unsent():
+    kind = "IMAGE_BACKEND_UNAVAILABLE"
+    return RequestFailure("Lavas", "a call", kind, "refused", verdict="unsent")
 
 
 def request(lavas, **changes):
@@ -218,9 +231,7 @@ def test_a_cancelled_build_that_still_runs_is_not_built_twice(build, monkeypatch
     build.build_result = "RUNNING"
     with pytest.raises(MolqError):
         preparer(build).build(request(build))
-    monkeypatch.setattr(
-        "molq.lavas.image_build.ImageBuilds.settle", lambda *a, **k: None
-    )
+    monkeypatch.setattr("molq.lavas.build_api.ImageBuilds.settle", lambda *a, **k: None)
     (item,) = build.builds.values()
     item["State"] = "IMAGE_BUILD_STATE_RUNNING"
     with pytest.raises(MolqError, match="not ended") as caught:
@@ -265,15 +276,8 @@ def test_base_tag_change_is_refused_before_building(build, monkeypatch):
         preparer(build).plan(request(build))
     assert caught.value.kind == "INVALID_INPUT"  # nothing names the pin now
     # Harbor still lists the pinned digest with the tag, but the tag moved.
-    real = Planner._ask
-
-    def moved(self, call, what):
-        if what == "base check":
-            return "sha256:" + "c" * 64
-        return real(self, call, what)
-
     build.tag(BASE_REPO, BASE_TAG, BASE_DIGEST)
-    monkeypatch.setattr(Planner, "_ask", moved)
+    monkeypatch.setattr(Harbor, "digest", lambda *a: "sha256:" + "c" * 64)
     with pytest.raises(MolqError) as caught:
         preparer(build).build(request(build))
     assert caught.value.kind == "IMAGE_BASE_CHANGED"
@@ -376,8 +380,7 @@ def test_what_is_checked_is_what_is_rendered(build):
         f"COPY --from={BASE} /etc/hostname /x\n"
     )
     (build.context / "Dockerfile").write_bytes(dockerfile.encode())
-    lavas = preparer(build)
-    plan = Planner(lavas._configured(), lavas.harbor).plan(request(build))
+    plan = preparer(build).planner.plan(request(build))
     tagged = f"{BASE_REPO}:{BASE_TAG}"
     kept = f"echo --from={BASE}"  # an argument of a command, not an image
     expected = dockerfile.replace(kept, "@").replace(BASE, tagged).replace("@", kept)
@@ -493,37 +496,37 @@ def test_unknown_create_outcome_is_reconciled_by_name(build):
 
 def test_a_creation_that_was_not_sent_is_simply_repeated(build, monkeypatch):
     """Not even the list that proves it answers while Lavas is down."""
-    real, down = LavasHTTP.post, []
+    real, down = Lavas.post, []
 
     def post(self, body):
         if body["Action"] == "CreateImageBuild":
             down.append(True)
         if down:
-            raise NotSent("ConnectionRefusedError")
+            raise unsent()
         return real(self, body)
 
-    monkeypatch.setattr(LavasHTTP, "post", post)
+    monkeypatch.setattr(Lavas, "post", post)
     with pytest.raises(MolqError) as caught:
         preparer(build).build(request(build))
     assert caught.value.kind == "IMAGE_BACKEND_UNAVAILABLE"
-    monkeypatch.setattr(LavasHTTP, "post", real)
+    monkeypatch.setattr(Lavas, "post", real)
     assert preparer(build).build(request(build)).reference
     assert len(builds_created(build)) == 1
 
 
 def test_a_refusal_is_repeated_once_lavas_lists_no_such_build(build, monkeypatch):
     build.build_mode = "reject"
-    real = LavasHTTP.post
+    real = Lavas.post
 
     def post(self, body):
         if body["Action"] == "ListImageBuilds" and builds_created(build):
-            raise NotSent("ConnectionRefusedError")
+            raise unsent()
         return real(self, body)
 
-    monkeypatch.setattr(LavasHTTP, "post", post)
+    monkeypatch.setattr(Lavas, "post", post)
     with pytest.raises(MolqError):
         preparer(build).build(request(build))
-    monkeypatch.setattr(LavasHTTP, "post", real)
+    monkeypatch.setattr(Lavas, "post", real)
     build.build_mode = None
     assert preparer(build).build(request(build)).reference
 

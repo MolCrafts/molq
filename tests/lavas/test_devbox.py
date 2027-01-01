@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import http.client
 import json
 import socket
 import subprocess
@@ -17,10 +16,14 @@ import pytest
 from fake_lavas import SECRET
 
 from molq.errors import MolqError
+from molq.lavas import ssh
+from molq.lavas.api import Lavas
 from molq.lavas.config import LavasConfig
-from molq.lavas.devbox import Devbox
+from molq.lavas.devbox import UNAVAILABLE, Devbox
+from molq.lavas.failures import RequestFailure
 from molq.lavas.harbor import Harbor, parse
-from molq.lavas.http import NotSent, Uncertain, every, exchange
+from molq.lavas.http import Service
+from molq.lavas.waiting import locked
 from molq.protocol.types import Capacity
 
 ID = "0123456789abcdef0123456789abcdef"
@@ -121,7 +124,7 @@ def test_a_slow_login_does_not_install_the_key_again(running):
     (box.tools / "slow").unlink()
     # Even when a login asks for it again, the key is there once.
     connection = machine.status(ID)["connection"]
-    machine._install_key(next(iter(box.devboxes.values())), connection)
+    ssh.install(connection, SECRET)
     assert authorized.read_text() == key
 
 
@@ -162,13 +165,21 @@ def _pages(items, total, size=100):
     return ask
 
 
-def test_a_list_is_whole_or_an_error():
+def test_a_list_is_whole_or_an_error(lavas):
+    every = Lavas(LavasConfig.parse(lavas.config), UNAVAILABLE).every
     items = [{"Id": str(number)} for number in range(250)]
-    assert every(_pages(items, {"Total": 250}), "X") == items
-    assert every(_pages(items, {}), "X") == items
-    assert every(_pages(items, {"Total": 250}, size=50), "X") == items  # A lower cap.
-    for nothing in ({}, {"Total": 0}, {"X": None, "Total": 0}):
-        assert every(lambda page, answer=nothing: answer, "X") == []
+    assert every("X", _pages(items, {"Total": 250})) == items
+    assert every("X", _pages(items, {})) == items
+    assert every("X", _pages(items, {"Total": 250}, size=50)) == items  # A lower cap.
+    for nothing in (
+        {},
+        {"Total": 0},
+        {"X": None, "Total": 0},
+        # What Lavas says of no devbox and of no ImageBuild (2027-01-01).
+        {"States": ["ACCEPTED", "RUNNING"]},
+        {"Message": "Success"},
+    ):
+        assert every("X", lambda page, answer=nothing: answer) == []
     for partial in (
         _pages(items[:120], {"Total": 121}),
         lambda page: {"X": items[:100], "Total": 101},  # It ignores the page.
@@ -178,8 +189,9 @@ def test_a_list_is_whole_or_an_error():
         lambda page: None,
         lambda page: {"X": [{"State": "RUNNING"}]},
     ):
-        with pytest.raises(Uncertain):
-            every(partial, "X")
+        with pytest.raises(RequestFailure) as caught:
+            every("X", partial)
+        assert caught.value.verdict == "uncertain"
 
 
 @pytest.mark.parametrize(
@@ -221,7 +233,7 @@ def test_a_missing_key_file_opens_nothing(box, tmp_path):
 
 
 @pytest.mark.parametrize("whole", [True, False])
-def test_a_slow_answer_ends_at_the_deadline(whole):
+def test_a_slow_answer_ends_at_the_deadline(lavas, whole):
     """Each byte comes in time, and the answer does not."""
     server = socket.create_server(("127.0.0.1", 0))
 
@@ -241,10 +253,12 @@ def test_a_slow_answer_ends_at_the_deadline(whole):
     thread = threading.Thread(target=drip, daemon=True)
     thread.start()
     port = server.getsockname()[1]
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=0.5)
+    config = LavasConfig.parse({**lavas.config, "timeout_seconds": 0.5})
+    service = Service("Slow", f"http://127.0.0.1:{port}", None, config, UNAVAILABLE)
     begun = time.monotonic()
-    with pytest.raises(Uncertain, match="within 0.5 seconds"):
-        exchange(connection, "GET", "/", None, {})
+    with pytest.raises(RequestFailure) as caught:
+        service.request("a call", "GET", "/")
+    assert "within 0.5 seconds" in caught.value.context["detail"]
     assert time.monotonic() - begun < 3
     server.close()
 
@@ -265,15 +279,12 @@ def test_close_tries_every_devbox_and_then_reports_the_failure(box):
     assert box.states() == ["DELETED"] * 3
 
 
-def test_two_programs_make_one_key(box):
-    from molq.lavas.devbox import LOCK
-    from molq.lavas.files import locked
-
+def test_two_programs_make_one_key():
     key = Path.home() / ".ssh" / "molq-lavas"
     key.parent.mkdir()
     with ThreadPoolExecutor() as pool:
-        with locked(key.parent / LOCK):
-            waiting = pool.submit(Devbox(box.config)._key)
+        with locked(key.parent / ssh.LOCK):
+            waiting = pool.submit(ssh.private_key, None)
             time.sleep(0.3)
             assert not waiting.done()
             key.with_suffix(".pub").write_text("theirs")
@@ -459,17 +470,21 @@ def test_harbor_has_a_pin_of_its_own(lavas):
     def ask(pin):
         harbor = {**config["harbor"], "pin_sha256": pin}
         parsed = LavasConfig.parse({**config, "api": "http://x", "harbor": harbor})
-        return Harbor(parsed).digest(parse("harbor.will/me/none:1"))
+        return Harbor(parsed, UNAVAILABLE).digest(parse("harbor.will/me/none:1"))
 
     assert ask(lavas.pin) is None  # An answer: there is no such image.
-    with pytest.raises(NotSent, match="pin mismatch"):
+    with pytest.raises(RequestFailure) as caught:
         ask("a" * 64)
+    assert caught.value.verdict == "unsent"
+    assert "pin mismatch" in caught.value.context["detail"]
 
 
 def test_harbor_answers_are_bounded(lavas, monkeypatch):
     monkeypatch.setattr("molq.lavas.http.MAX_RESPONSE", 10)
-    with pytest.raises(Uncertain, match="exceeds 10 bytes"):
-        Harbor(LavasConfig.parse(lavas.config)).digest(parse("harbor.will/me/none:1"))
+    harbor = Harbor(LavasConfig.parse(lavas.config), UNAVAILABLE)
+    with pytest.raises(RequestFailure) as caught:
+        harbor.digest(parse("harbor.will/me/none:1"))
+    assert "exceeds 10 bytes" in caught.value.context["detail"]
 
 
 def test_settings_for_tls_need_a_server_with_tls(lavas):

@@ -1,345 +1,409 @@
-"""Lavas ImageBuild over raw HTTP, build-log evidence and the resolve probe.
+"""The one ImageBuild of a plan: found again, created, awaited and approved.
 
-The calls follow willmat-pipeline ``images/lavas_api.py`` and molq-lavas
-outcome rules. The log helpers follow wisehub ``backends/lavas.py``, whose
-behaviour was observed on live Lavas with a private Harbor project:
+A receipt per build key, under a file lock that is held until the build ends,
+makes a repeated or concurrent call reuse the same ImageBuild. One with the same
+name and target is adopted; an existing target without such evidence is refused
+rather than overwritten. A build is cancelled when its wait expires, and then
+built anew by the next call. Before an image is approved its bases are checked
+again (willmat ``check_build_bases``).
 
-- ``GetImageBuild`` can stay ``ACCEPTED`` long after BuildKit pushed the
-  target, so the build log is the earliest outcome evidence: the target's
-  ``pushing manifest for <target>@sha256:... done`` line followed by Lavas'
-  ``Scanning supported plugins`` is success; ``failed to solve`` or ``did not
-  complete successfully: exit code`` is failure. What the steps themselves
-  print (``#7 1.234 ...``) is no evidence of either.
-- The pushed digest is not necessarily the digest the tag ends up naming:
-  Lavas re-tags a relabelled image after its scan. The tag's digest is read by
-  a *resolve probe*: a build ``FROM <tag>`` whose next step fails, whose log
-  says ``resolve <tag>@sha256:... done``; it is cancelled at once and pushes
-  nothing. Its name is derived from the tag, so that the next call finds and
-  cancels one that a killed program left running.
+A **private target project** (anonymous Harbor reads answer 401/403) is
+supported with ``image_build.digest_from_build_log``, following wisehub's
+convention on this deployment: whether the target exists is decided by
+ImageBuild records and receipts instead of Harbor, the build log may show the
+outcome before Lavas does, the pushed digest is parsed strictly from the log,
+and the digest the tag finally names is confirmed by a resolve probe.
 """
 
 from __future__ import annotations
 
-import hashlib
-import re
-from collections.abc import Callable
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from molq.errors import MolqError
-from molq.lavas import request as wire
-from molq.lavas.config import LavasConfig
-from molq.lavas.failures import UNAVAILABLE, detail, unavailable, why
-from molq.lavas.files import locked, patience
-from molq.lavas.http import (
-    HTTPFailure,
-    LavasHTTP,
-    MissingCredential,
-    RequestFailure,
-    ReturnFailure,
-    every,
+from molq.image import PreparedImage
+from molq.lavas.build_api import ENDED, ImageBuilds, log_outcome, pushed_digest
+from molq.lavas.failures import UNAVAILABLE, refused, why
+from molq.lavas.harbor import parse
+from molq.lavas.image_context import snapshot
+from molq.lavas.image_plan import BuildPlan, Planner
+from molq.lavas.image_receipt import Receipt
+from molq.lavas.waiting import Limit, locked
+
+Record = dict[str, Any]  # receipt.json
+
+_DETAILS = (
+    "image",
+    "target",
+    "tag",
+    "context_sha256",
+    "rendered_dockerfile_sha256",
+    "base_images",
+    "family",
+    "name",
+    "build_key",
+    "state",
+    "reused_build",
+    "digest_source",
+    "pushed_digest",
+    "resolve_probe",
+    "target_check",
 )
 
-# willmat images/build.py: backend validation failures that answer before any
-# build exists (the exact name and target are then checked to be absent).
-_VALIDATION = ("invalid docker image in FROM instruction", "insufficient target image")
-_DIGEST = r"(sha256:[0-9a-f]{64})"
-_PUSHED = re.compile(r"pushing manifest for (\S+)@" + _DIGEST + r"(?: [0-9.]+s)? done")
-_SCANNED = re.compile(r"Scanning supported plugins")
-_FAILED = re.compile(r"did not complete successfully: exit code|failed to solve")
-_STEP_OUTPUT = re.compile(r"#\d+ \d+\.\d+ ")
 
+class Build:
+    """The image of one plan."""
 
-def _builder_said(logs: str) -> str:
-    """The log without the lines that commands of the Dockerfile printed."""
-    return "\n".join(line for line in logs.split("\n") if not _STEP_OUTPUT.search(line))
+    def __init__(self, planner: Planner, builds: ImageBuilds, plan: BuildPlan) -> None:
+        self.planner = planner
+        self.builds = builds
+        self.plan = plan
+        self.settings = planner.build
+        self.receipt = Receipt(Path(plan.receipt_dir))
 
+    def run(self) -> PreparedImage:
+        """Build the image, or return the one that a build already made."""
+        self.receipt.directory.mkdir(parents=True, exist_ok=True)
+        seconds = self.settings.timeout_seconds
+        with locked(self.receipt.lock, "builds this image", seconds):
+            self.receipt.save("plan.json", self.plan.public())
+            self.builds.lavas.check_owner()
+            record = self._resume() or self._start()
+            if record.get("state") == "SUCCEEDED" and record.get("image"):
+                self._unmoved(record["image"], "built")
+                return self._prepared(record)
+            return self._approve(self._wait(record))
 
-def pushed_digest(logs: str, target: str) -> str | None:
-    """The one digest the log shows pushed for exactly ``target``, else ``None``."""
-    found = {d for name, d in _PUSHED.findall(_builder_said(logs)) if name == target}
-    return found.pop() if len(found) == 1 else None
-
-
-def log_outcome(logs: str, target: str) -> str | None:
-    """``SUCCEEDED``/``FAILED`` as the build log shows it, or ``None``."""
-    logs = _builder_said(logs)
-    pushes = [m for m in _PUSHED.finditer(logs) if m.group(1) == target]
-    if pushes and _SCANNED.search(logs, pushes[-1].end()):
-        return "SUCCEEDED"
-    if _FAILED.search(logs):
-        return "FAILED"
-    return None
-
-
-def resolved_digests(logs: str, reference: str) -> set[str]:
-    """Digests the builder reports resolving ``reference`` (``FROM``) to."""
-    pattern = re.compile(
-        r"resolve " + re.escape(reference) + "@" + _DIGEST + r"(?: [0-9.]+s)? done"
-    )
-    return set(pattern.findall(_builder_said(logs)))
-
-
-def _not_created(error: RequestFailure) -> MolqError:
-    """What a failed ``CreateImageBuild`` means for the caller."""
-    context: dict[str, Any] = {"detail": detail(error)}
-    known = False
-    if isinstance(error, MissingCredential):
-        return MolqError(
-            "AUTH_REQUIRED", "Lavas API key variable is not set", **context
-        )
-    if isinstance(error, ReturnFailure):
-        context = {"ret_code": error.code, "msg": error.message}
-        known = any(message in error.message for message in _VALIDATION)
-    elif isinstance(error, HTTPFailure):
-        context = {"status": error.status, "body": error.body}
-    if known or error.verdict in {"denied", "refused"}:
-        return MolqError(
-            "IMAGE_BUILD_REJECTED", "Lavas rejected the image build", **context
-        )
-    if error.verdict == "unavailable":
-        return unavailable("Lavas API unreachable", **context)
-    return MolqError(
-        "OUTCOME_UNKNOWN",
-        "Lavas image build creation outcome unknown",
-        outcome="unknown",
-        **context,
-    )
-
-
-class ImageBuilds:
-    """ImageBuild calls with molq-lavas outcome rules."""
-
-    def __init__(self, config: LavasConfig) -> None:
-        self.config = config
-        self.http = LavasHTTP(config)
-
-    def _read(self, call: Callable[[], Any], what: str) -> Any:
-        try:
-            return call()
-        except RequestFailure as error:
-            message = f"Lavas {what} failed"
-            if error.verdict == "denied":
-                raise MolqError(
-                    "AUTH_REQUIRED", message, detail=detail(error)
-                ) from None
-            if error.verdict == "refused":
-                raise MolqError(
-                    "INVALID_INPUT", message, detail=detail(error)
-                ) from None
-            raise unavailable(message, detail=detail(error)) from None
-
-    def require_owner(self) -> None:
-        """willmat ``require_lavas_owner``: act only as the configured account."""
-        self._read(self.http.check_owner, "key check")
-
-    def matching(self, name: str, target: str, quiet: bool = False) -> list[dict]:
-        """ImageBuilds with exactly this name whose image names include target.
-
-        With ``quiet``, a failed listing answers one placeholder row, so a
-        caller that needs proof of absence never gets it from a failure.
-        """
-        try:
-            items = self._read(
-                lambda: every(
-                    lambda page: self.http.post(wire.list_image_builds(name, page)),
-                    "ImageBuilds",
-                ),
-                "build list",
+    def from_lock(self, lock: Mapping[str, Any]) -> PreparedImage | None:
+        """The image of an earlier build, if it still is what the target names."""
+        if not self._is_mine(lock):
+            raise refused(
+                "ImageRequest.lock was prepared from another context or target",
+                target=self.plan.target,
+                locked=lock.get("target"),
             )
-        except MolqError:
-            if quiet:
-                return [{"unknown": True}]
-            raise
-        rows = map(wire.build_row, items)
-        return [r for r in rows if r["name"] == name and target in r["image_names"]]
+        image = lock.get("image")
+        if not isinstance(image, str) or "@sha256:" not in image:
+            return None
+        details = {**lock, "reused_lock": True}
+        if not self._unmoved(image, "locked"):
+            # Private target: the build receipt is the only evidence.
+            if (self.receipt.read() or {}).get("image") != image:
+                return None
+            details["target_check"] = "receipt"
+        return PreparedImage(self._named(image), details)
 
-    def create(self, body: dict[str, Any]) -> dict[str, Any]:
-        """``CreateImageBuild``; failures carry the mutation outcome.
+    def _is_mine(self, record: Mapping[str, Any]) -> bool:
+        return (
+            record.get("target") == self.plan.target
+            and record.get("context_sha256") == self.plan.context_sha256
+        )
 
-        ``UNAVAILABLE`` and ``AUTH_REQUIRED`` mean that nothing was even sent.
+    def _unmoved(self, image: str, what: str) -> bool:
+        """Whether Harbor confirms that the target tag still names ``image``.
+
+        ``False`` means that it does not show the target; a moved tag raises.
         """
-        try:
-            result = self.http.post(body)
-        except RequestFailure as error:
-            raise _not_created(error) from None
-        try:
-            return wire.build_row((result or {}).get("ImageBuild"))
-        except ValueError:
+        readable, current = self.planner.tag_digest(self.plan.target)
+        if readable and current != image.rsplit("@", 1)[1]:
             raise MolqError(
-                "OUTCOME_UNKNOWN",
-                "Lavas CreateImageBuild returned no build ID",
-                outcome="unknown",
-            ) from None
+                "IMAGE_TARGET_CHANGED",
+                f"Harbor no longer maps the {what} target tag to the {what} digest",
+                target=self.plan.target,
+                actual=current,
+                expected=image,
+            )
+        return readable
 
-    def get(self, build_id: str) -> dict[str, Any]:
-        """The build. A read that may work later fails with ``UNAVAILABLE``."""
-        result = self._read(
-            lambda: self.http.get(wire.get_image_build(build_id)), "build read"
-        )
+    def _named(self, image: str) -> str:
+        """``repo:tag@digest``: Lavas pulls by tag, and molq checks the digest."""
+        return self.plan.target + "@" + image.rsplit("@", 1)[1]
+
+    def _prepared(self, record: Record) -> PreparedImage:
+        details = {key: record[key] for key in _DETAILS if key in record}
+        details["build_id"] = record.get("id")
+        details["receipt"] = str(self.receipt.path)
+        return PreparedImage(self._named(record["image"]), details)
+
+    @contextmanager
+    def _of(self, record: Record) -> Iterator[None]:
+        """Errors name the build that exists by now."""
         try:
-            return wire.build_row((result or {}).get("ImageBuild"))
-        except ValueError as error:
-            raise unavailable("Lavas build read failed", detail=detail(error)) from None
-
-    def cancel(self, build_id: str) -> bool:
-        """``CancelImageBuild``; ``True`` when Lavas accepted it."""
-        try:
-            self.http.post(wire.cancel_image_build(build_id))
-        except RequestFailure:
-            return False
-        return True
-
-    def logs(self, build_id: str, namespace: str) -> tuple[str, Any]:
-        """Build log text and the raw answer."""
-        raw = self._read(
-            lambda: self.http.get(wire.image_build_logs(build_id, namespace)),
-            "build log read",
-        )
-        lines = (raw or {}).get("Logs") if isinstance(raw, dict) else None
-        return "\n".join(str(line) for line in lines or []), raw
-
-    def resolve(
-        self,
-        reference: str,
-        *,
-        timeout: float,
-        poll: float,
-        sleep: Callable[[float], None],
-        clock: Callable[[], float],
-    ) -> dict[str, Any]:
-        """Run a resolve probe for ``reference`` (``repo:tag``); see the module.
-
-        Returns ``{"digest", "build_id", "name", "cancel_settled", "log_error"}``;
-        ``digest`` is ``None`` when the log named none or several, or could not
-        be read (``log_error``). The probe build is always cancelled until it
-        stays terminal (:meth:`settle`). Probes of one tag take turns, so any
-        other one that still runs was left behind.
-        """
-        build = self.config.image_build
-        assert build is not None
-        name = "molq-resolve-" + hashlib.sha256(reference.encode()).hexdigest()[:12]
-        locks = Path(build.receipts) / ".probes"
-        locks.mkdir(parents=True, exist_ok=True)
-        turn = patience(f"resolves {reference}", timeout, sleep, clock)
-        with locked(locks / f"{name}.lock", turn):
-            return self._probe(reference, name, timeout, poll, sleep, clock)
-
-    def _probe(
-        self,
-        reference: str,
-        name: str,
-        timeout: float,
-        poll: float,
-        sleep: Callable[[float], None],
-        clock: Callable[[], float],
-    ) -> dict[str, Any]:
-        build = self.config.image_build
-        assert build is not None
-        target = f"{reference.rsplit(':', 1)[0]}:{name}"
-        earlier = self.matching(name, target)
-        for left in earlier:
-            if left["state"] not in wire.BUILD_TERMINAL:
-                self.settle(left["id"], poll=poll, sleep=sleep)
-        body = wire.create_image_build(
-            name=name,
-            target=target,
-            dockerfile=f"FROM {reference}\nRUN exit 1\n",
-            cpu=build.cpu,
-            memory_gib=build.memory_gib,
-            resource_groups=list(build.resource_groups),
-            labels={
-                "owner": self.config.owner,
-                "managed-by": "molq",
-                "purpose": "molq-resolve-tag",
-            },
-            comment=f"molq: resolve the digest of {reference}; fails on purpose, "
-            "nothing pushed",
-        )
-        row = self._create_probe(body, name, target, {r["id"] for r in earlier})
-        log_error: str | None = None
-        found: set[str] = set()
-        start = clock()
-        try:
-            while clock() - start < timeout:
-                try:
-                    row = self.get(row["id"])
-                except MolqError as error:
-                    if error.kind != UNAVAILABLE:
-                        raise
-                try:
-                    text, _ = self.logs(row["id"], row["namespace"])
-                    log_error = None
-                except MolqError as error:
-                    text, log_error = "", why(error)
-                found = resolved_digests(text, reference)
-                if found or _FAILED.search(_builder_said(text)):
-                    break
-                sleep(poll)
-        finally:
-            settled = self.settle(row["id"], poll=poll, sleep=sleep)
-        digest = found.pop() if len(found) == 1 else None
-        return {
-            "digest": digest,
-            "build_id": row["id"],
-            "name": name,
-            "cancel_settled": settled,
-            "log_error": log_error,
-        }
-
-    def _create_probe(
-        self, body: dict[str, Any], name: str, target: str, earlier: set[str]
-    ) -> dict[str, Any]:
-        """Create the probe, or find it if the answer was lost."""
-        try:
-            return self.create(body)
+            yield
         except MolqError as error:
-            if error.outcome != "unknown":
-                raise
-            found = [
-                row
-                for row in self.matching(name, target, quiet=True)
-                if row.get("id") not in earlier
-            ]
-            if len(found) == 1 and "id" in found[0]:
-                return found[0]
+            where = {"build_id": record["id"], "receipt": str(self.receipt.path)}
+            error.context = {**error.context, **where}
+            if error.outcome == "not_applied":
+                error.outcome = "applied"
+            raise
+
+    # -- finding it again --------------------------------------------------------------
+
+    def _matching(self) -> list[Record]:
+        given_up = self.receipt.given_up()
+        found = self.builds.matching(self.plan.name, self.plan.target)
+        return [row for row in found if row["id"] not in given_up]
+
+    def _resume(self) -> Record | None:
+        """The build that the receipt remembers, or ``None`` to start one."""
+        record = self.receipt.read()
+        if record is None:
+            return None
+        if not record.get("id") and record.get("state") == "rejected_before_create":
+            self.receipt.set_aside("rejected")
+            return None
+        if not self._is_mine(record):
+            raise refused(
+                "local build identity mismatch", receipt=str(self.receipt.path)
+            )
+        if not record.get("id"):
+            return self._find_requested(record)
+        if record.get("cancel_requested"):
+            return self._after_cancel(record)
+        return {**record, "reused_build": True}
+
+    def _find_requested(self, record: Record) -> Record | None:
+        """The build of a creation whose answer never came."""
+        matching = self._matching()
+        if len(matching) == 1:
+            return self._adopt(record, matching[0])
+        if not matching and record.get("refused"):
+            self.receipt.set_aside("rejected")
+            return None
+        raise MolqError(
+            "OUTCOME_UNKNOWN",
+            "previous build creation outcome ambiguous: Lavas lists "
+            f"{len(matching)} builds of this name; delete the receipt once you know "
+            "that none of them runs",
+            outcome="unknown",
+            name=self.plan.name,
+            matches=len(matching),
+            receipt=str(self.receipt.path),
+        )
+
+    def _adopt(self, record: Record, build: Record) -> Record:
+        record = {**record, "id": build["id"], "reused_build": True}
+        self.receipt.write(record)
+        return record
+
+    def _after_cancel(self, record: Record) -> Record | None:
+        """``None`` once the build that molq cancelled is over without an image."""
+        listed = self.builds.matching(self.plan.name, self.plan.target)
+        states = {row["id"]: row["state"] for row in listed}
+        state = states.get(record["id"], "DELETED")
+        if state not in {"SUCCEEDED", "DELETED"}:
+            state = self.builds.settle(record["id"])
+        if state is None:
             raise MolqError(
-                error.kind,
-                "a resolve probe may still run in Lavas: " + str(error),
-                outcome=error.outcome,
-                probe=name,
-                **error.context,
-            ) from None
+                UNAVAILABLE,
+                "the build that molq cancelled has not ended yet; try again later",
+                build_id=record["id"],
+                receipt=str(self.receipt.path),
+            )
+        if state != "SUCCEEDED":
+            self.receipt.set_aside("cancelled")
+            return None
+        kept = {k: v for k, v in record.items() if k != "cancel_requested"}
+        self.receipt.write(kept)
+        return {**kept, "reused_build": True}
 
-    def settle(
-        self,
-        build_id: str,
-        *,
-        poll: float,
-        sleep: Callable[[float], None],
-        reads: int = 3,
-        attempts: int = 20,
-    ) -> str | None:
-        """Cancel a build until ``reads`` consecutive reads show it terminal.
+    # -- its creation ------------------------------------------------------------------
 
-        Lavas re-runs a failed build, which can move a just-cancelled probe
-        back to ``PENDING`` (observed live): it is cancelled again. Returns the
-        terminal state, or ``None`` when it never held.
-        """
-        self.cancel(build_id)
-        stable = 0
-        for _ in range(attempts):
+    def _start(self) -> Record:
+        """Adopt the build that Lavas already has, or create it."""
+        plan = self.plan
+        record: Record = {
+            "target": plan.target,
+            "tag": plan.tag,
+            "context_sha256": plan.context_sha256,
+            "family": plan.family,
+            "name": plan.name,
+            "build_key": plan.build_key,
+            "base_images": plan.base_images,
+            "rendered_dockerfile_sha256": plan.rendered_dockerfile_sha256,
+        }
+        matching = self._matching()
+        if len(matching) > 1:
+            raise refused("ambiguous existing image builds", name=plan.name)
+        if matching:
+            return self._adopt(record, matching[0])
+        readable, existing = self.planner.tag_digest(plan.target)
+        if existing is not None:
+            raise refused(
+                "immutable target already exists; inspect/reuse its digest instead "
+                "of overwriting",
+                target=plan.target,
+                digest=existing,
+            )
+        if not readable:
+            record["target_check"] = (
+                "Harbor read denied (private project); ImageBuild records and "
+                "receipts decide whether the target exists"
+            )
+        if snapshot(Path(plan.context)) != plan.files:
+            raise refused("build context changed after preparation")
+        return self._create(record)
+
+    def _create(self, record: Record) -> Record:
+        plan, receipt = self.plan, self.receipt
+        body = self.builds.request(
+            name=plan.name,
+            target=plan.target,
+            dockerfile=plan.rendered_dockerfile,
+            purpose="molq-image",
+            comment="molq lavas image preparer: content-addressed build of "
+            f"{plan.family} (context {plan.context_sha256[:16]})",
+            **{"molq-image-family": plan.family},
+        )
+        (receipt.directory / "Dockerfile.lavas").write_text(plan.rendered_dockerfile)
+        receipt.save("spec.json", body)
+        requested = {**record, "state": "create_requested"}
+        receipt.write(requested)
+        try:
+            created = self.builds.create(body)
+        except MolqError as error:
+            if error.outcome == "not_applied":
+                rejected = {"state": "rejected_before_create", "error": error.kind}
+                if error.kind == "IMAGE_BUILD_REJECTED" and not self._absent():
+                    rejected = {"refused": error.kind}
+                receipt.write({**requested, **rejected})
+            error.context = {**error.context, "receipt": str(receipt.path)}
+            raise
+        record = {**record, "id": created["id"]}
+        receipt.write(record)
+        return record
+
+    def _absent(self) -> bool:
+        """Only a list without the build proves that a refusal made none."""
+        try:
+            return not self.builds.matching(self.plan.name, self.plan.target)
+        except MolqError:
+            return False
+
+    # -- its end -----------------------------------------------------------------------
+
+    def _wait(self, record: Record) -> Record:
+        """Poll the build until it ends (willmat ``--wait``)."""
+        limit = Limit(self.settings.timeout_seconds)
+        while True:
+            problem = None
             try:
-                current = self.get(build_id)
-            except MolqError:
-                current = None
-            if current is not None and current["state"] in wire.BUILD_TERMINAL:
-                stable += 1
-                if stable >= reads:
-                    return current["state"]
+                with self._of(record):
+                    row = self.builds.get(record["id"])
+            except MolqError as error:
+                if error.kind != UNAVAILABLE:
+                    raise
+                problem = why(error)
             else:
-                stable = 0
-                if current is not None:
-                    self.cancel(build_id)
-            sleep(poll)
-        return None
+                seen, problem = self._seen(row)
+                record = {**record, **seen}
+                self.receipt.write(record)
+                if record["state"] in ENDED:
+                    return record
+            if limit.reached:
+                self._give_up(record, problem)
+            limit.pause(self.settings.poll_seconds)
+
+    def _seen(self, row: Record) -> tuple[Record, str | None]:
+        """What Lavas and the build log say of the build, and what went wrong."""
+        seen = {
+            "state": row["state"],
+            "remote_state": "IMAGE_BUILD_STATE_" + row["state"],
+            "namespace": row["namespace"],
+        }
+        if row["state"] in ENDED or not self.settings.digest_from_build_log:
+            return seen, None
+        try:
+            text, _ = self.builds.logs(row)
+        except MolqError as error:
+            return seen, why(error)
+        outcome = log_outcome(text, self.plan.target)
+        if outcome is None:
+            return seen, None
+        # Lavas lags behind its build log (wisehub, observed live).
+        return {**seen, "state": outcome, "state_source": "build log"}, None
+
+    def _give_up(self, record: Record, problem: str | None) -> NoReturn:
+        cancelled = False
+        if not record.get("reused_build"):
+            # Written first: a cancelled build must never pass for a failed one.
+            self.receipt.write({**record, "cancel_requested": True})
+            cancelled = self.builds.cancel(record["id"])
+            if not cancelled:
+                self.receipt.write(record)
+        raise MolqError(
+            "IMAGE_BUILD_TIMEOUT",
+            "image build exceeded its bounded wait"
+            + ("; cancellation requested" if cancelled else ""),
+            outcome="applied",
+            build_id=record["id"],
+            state=record.get("state"),
+            last_error=problem,
+            receipt=str(self.receipt.path),
+        )
+
+    def _approve(self, record: Record) -> PreparedImage:
+        text, logs, problem = "", None, None
+        try:
+            text, raw = self.builds.logs(record)
+            logs = str(self.receipt.save("logs.json", raw))
+        except MolqError as error:
+            problem = why(error)
+        with self._of(record):
+            if record["state"] != "SUCCEEDED":
+                raise MolqError(
+                    "IMAGE_BUILD_FAILED",
+                    f"Lavas image build ended {record['state']}",
+                    state=record["state"],
+                    logs=logs,
+                    logs_error=problem,
+                )
+            self.planner.check_bases(record.get("base_images") or [])
+            target = self.plan.target
+            record = {**record, "pushed_digest": pushed_digest(text, target)}
+            readable, digest = self.planner.tag_digest(target)
+            if readable:
+                record["digest_source"] = "Harbor artifact of the target tag"
+            else:
+                record, digest = self._private_digest(record, problem)
+            if digest is None:
+                raise MolqError(
+                    "OUTCOME_UNKNOWN",
+                    "image build succeeded but Harbor does not list its target",
+                    outcome="unknown",
+                    target=target,
+                )
+        image = parse(target).pinned(digest)
+        catalog = {"image": image, "tags": [self.plan.tag]}  # an entry of willmat's
+        record = {**record, "image": image, "catalog_entry": catalog}
+        self.receipt.write(record)
+        return self._prepared(record)
+
+    def _private_digest(
+        self, record: Record, problem: str | None
+    ) -> tuple[Record, str]:
+        """Digest of a target Harbor will not show: build log, then resolve probe."""
+        target = self.plan.target
+        if problem is not None:
+            raise MolqError(
+                UNAVAILABLE,
+                "the build log, which names the pushed digest, could not be read",
+                detail=problem,
+            )
+        if record["pushed_digest"] is None:
+            self.receipt.write(record)
+            raise MolqError(
+                "IMAGE_DIGEST_UNVERIFIED",
+                "the build log names no single pushed digest for the target",
+                target=target,
+            )
+        probe = self.builds.resolve(target)
+        source = (
+            f"Lavas builder resolve of {target} (probe "
+            f"{probe['build_id']}); Harbor read denied, not checked against Harbor; "
+            f"pushed digest {record['pushed_digest']} from build {record['id']} log"
+        )
+        record = {**record, "resolve_probe": probe, "digest_source": source}
+        return record, str(probe["digest"])
