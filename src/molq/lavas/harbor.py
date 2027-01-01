@@ -14,7 +14,7 @@ Lavas pulls ``repo:tag`` and refuses digests, so molq needs, for a pinned
 - a build base (willmat ``resolve_build_base``): Harbor's tags sorted with
   ``latest`` last, the first one, then re-read by tag and required to be the
   pinned digest;
-- a job image (:func:`run_tag`): a content-addressed tag first (the image
+- a job image (:meth:`Harbor.pull_name`): a content-addressed tag first (the image
   preparer's ``pipeline-*``, then willmat's ``mirror-*``), then a tag Harbor
   marks immutable, then any other tag; ``latest`` and an untagged artifact are
   refused. The tag is re-read and checked against the digest before every
@@ -23,30 +23,20 @@ Lavas pulls ``repo:tag`` and refuses digests, so molq needs, for a pinned
 
 from __future__ import annotations
 
-import http.client
-import json
 import re
+import sys
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, urlencode
 
 from molq.lavas.config import LavasConfig
-from molq.lavas.http import (
-    HTTPFailure,
-    PinnedConnection,
-    Uncertain,
-    exchange,
-    tls_context,
-)
+from molq.lavas.failures import HIDDEN, RequestFailure, refused
+from molq.lavas.http import Service
 
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 _TAG = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 PIPELINE_PREFIX = "pipeline-"
 MIRROR_PREFIX = "mirror-"
-
-
-class Refused(Exception):
-    """The reference is not an image on the internal Harbor, or not usable."""
 
 
 @dataclass(frozen=True)
@@ -77,27 +67,27 @@ def parse(reference: str) -> Reference:
     """Split a reference; it must name a project, a repository and a tag or digest."""
     host, sep, rest = reference.partition("/")
     if not sep or not rest:
-        raise Refused(f"image reference {reference!r} has no repository")
+        raise refused(f"image reference {reference!r} has no repository")
     digest = None
     if "@" in rest:
         rest, digest = rest.split("@", 1)
         if not _DIGEST.match(digest):
-            raise Refused(f"image reference {reference!r} has a malformed digest")
+            raise refused(f"image reference {reference!r} has a malformed digest")
     tag = None
     name, colon, candidate = rest.rpartition(":")
     if colon and "/" not in candidate:
         rest, tag = name, candidate
         if not _TAG.match(tag):
-            raise Refused(f"image reference {reference!r} has a malformed tag")
+            raise refused(f"image reference {reference!r} has a malformed tag")
     project, sep, repository = rest.partition("/")
     if not sep or not project or not repository:
-        raise Refused(f"image reference {reference!r} has no Harbor project")
+        raise refused(f"image reference {reference!r} has no Harbor project")
     if tag is None and digest is None:
-        raise Refused(f"image reference {reference!r} has neither tag nor digest")
+        raise refused(f"image reference {reference!r} has neither tag nor digest")
     return Reference(host, project, repository, tag, digest)
 
 
-def run_tag(tags: list[dict[str, Any]]) -> str | None:
+def _run_tag(tags: list[dict[str, Any]]) -> str | None:
     """The tag a machine pulls for a digest, or ``None`` when none is acceptable."""
 
     def rank(tag: dict[str, Any]) -> tuple[int, str]:
@@ -108,50 +98,99 @@ def run_tag(tags: list[dict[str, Any]]) -> str | None:
             return 1, name
         return (2 if tag.get("immutable") is True else 3), name
 
-    usable = [t for t in tags if t.get("name") and t["name"] != "latest"]
+    usable = [tag for tag in tags if tag["name"] != "latest"]
     return min(usable, key=rank)["name"] if usable else None
 
 
-def base_tag(tags: list[str]) -> str:
-    """willmat ``resolve_build_base``: ``sorted(tags, key=(tag == 'latest', tag))[0]``."""
-    if not tags:
-        raise Refused("pinned base has no tag accepted by the build API")
-    return sorted(tags, key=lambda tag: (tag == "latest", tag))[0]
-
-
 class Harbor:
-    """Read-only, credential-free client of the configured Harbor."""
+    """Read-only, credential-free client of the configured Harbor.
 
-    def __init__(self, config: LavasConfig) -> None:
-        self.config = config
+    Args:
+        config: Lavas settings with the ``harbor`` section.
+        unavailable: The kind of an error that may go away by itself. Every
+            answer that is no artifact is one, as nobody is logged in here; its
+            ``status`` is in ``HIDDEN`` for a private project.
+    """
+
+    def __init__(self, config: LavasConfig, unavailable: str) -> None:
         self.settings = config.harbor
-        parts = urlsplit(self.settings.base_url)
-        self.secure = parts.scheme == "https"
-        self.host = parts.hostname or ""
-        self.port = parts.port
-        self.base = parts.path.rstrip("/")
+        self.service = Service(
+            "Harbor",
+            self.settings.base_url,
+            self.settings.pin_sha256,
+            config,
+            unavailable,
+        )
 
     def canonical(self, reference: str) -> Reference:
-        """Parse ``reference`` with any alias rewritten to the Harbor host.
-
-        Raises:
-            Refused: the reference names another registry or is malformed.
-        """
-        host = self.settings.host
-        for alias in self.settings.aliases:
-            if reference.startswith(alias + "/"):
-                reference = host + "/" + reference.split("/", 1)[1]
-        if not reference.startswith(host + "/"):
-            raise Refused(
-                f"image {reference!r} is not on the configured internal Harbor {host}"
+        """Parse ``reference`` with any alias rewritten to the Harbor host."""
+        host, _, rest = reference.partition("/")
+        if host in self.settings.aliases:
+            host = self.settings.host
+        if host != self.settings.host:
+            raise refused(
+                f"image {reference!r} is not on the configured internal Harbor "
+                + self.settings.host,
+                image=reference,
             )
-        return parse(reference)
+        return parse(f"{host}/{rest}")
 
-    def artifact(self, reference: Reference) -> dict[str, Any] | None:
+    def digest(self, reference: Reference) -> str | None:
+        """Digest a tag or digest reference resolves to now (``None``: absent)."""
+        found = self._artifact(reference)
+        return None if found is None else str(found["digest"])
+
+    def tags(self, reference: Reference) -> list[dict[str, Any]]:
+        """The named tags of a pinned artifact, which must be in Harbor."""
+        found = self._artifact(reference)
+        pinned = reference.pinned(str(reference.digest))
+        if found is None:
+            raise refused(f"{pinned} is not in Harbor", image=pinned)
+        if found["digest"] != reference.digest:
+            raise refused(
+                "registry digest differs from the pinned digest", image=pinned
+            )
+        tags = found.get("tags") or []
+        return [tag for tag in tags if isinstance(tag, dict) and tag.get("name")]
+
+    def pull_name(self, reference: str) -> str:
+        """The ``repo:tag`` Lavas pulls for an image a job named.
+
+        A pinned image is opened only by a tag that names exactly this digest:
+        Harbor confirms it, or, in a private project, the tag is derived from
+        the content of the image.
+        """
+        wanted = self.canonical(reference)
+        tag = wanted.tag
+        if wanted.digest is None:
+            return wanted.tagged(str(tag))
+        try:
+            tag = tag or _run_tag(self.tags(wanted))
+            found = tag and self.digest(parse(wanted.tagged(tag)))
+        except RequestFailure as error:
+            if error.status not in HIDDEN:
+                raise
+            if not tag or not tag.startswith(PIPELINE_PREFIX):
+                raise refused(
+                    "Harbor does not show this project; name a pipeline-... tag "
+                    "with the digest, repo:tag@sha256:...",
+                    image=reference,
+                ) from None
+            print(
+                f"{reference}: Harbor does not show this project, so the "
+                "digest is not checked and Lavas pulls the tag",
+                file=sys.stderr,
+            )
+            return wanted.tagged(tag)
+        if not tag or found != wanted.digest:
+            raise refused("no tag in Harbor names this digest", image=reference)
+        return wanted.tagged(tag)
+
+    def _artifact(self, reference: Reference) -> dict[str, Any] | None:
         """The Harbor artifact a tag or digest names, or ``None`` when absent."""
         name = reference.digest or reference.tag or ""
         path = (
-            f"{self.base}/api/v2.0/projects/{quote(reference.project, safe='')}"
+            f"/api/v2.0/projects/{quote(reference.project, safe='')}"
             "/repositories/"
             + quote(quote(reference.repository, safe=""), safe="")
             + "/artifacts/"
@@ -159,46 +198,15 @@ class Harbor:
             + "?"
             + urlencode({"with_tag": "true", "with_immutable_status": "true"})
         )
-        if self.secure:
-            connection: http.client.HTTPConnection = PinnedConnection(
-                self.host,
-                self.port,
-                self.settings.pin_sha256,
-                context=tls_context(self.config, self.settings.pin_sha256),
-                timeout=self.config.timeout_seconds,
-            )
-        else:
-            connection = http.client.HTTPConnection(
-                self.host, self.port, timeout=self.config.timeout_seconds
-            )
+        call = f"the lookup of {reference.repo}"
         headers = {"Accept": "application/json"}
-        status, data = exchange(connection, "GET", path, None, headers)
+        status, data = self.service.request(call, "GET", path, None, headers)
         if status == 404:
             return None
         if status != 200:
-            raise HTTPFailure(status, data[:512].decode("utf-8", "replace"))
-        try:
-            decoded = json.loads(data)
-        except ValueError:
-            raise Uncertain("Harbor answer is not JSON") from None
-        if not isinstance(decoded, dict) or not isinstance(decoded.get("digest"), str):
-            raise Uncertain("Harbor artifact has no digest")
+            said = data[:300].decode("utf-8", "replace")
+            raise self.service.failure(call, f"HTTP {status} {said}", status=status)
+        decoded = self.service.decode(call, data)
+        if not isinstance(decoded.get("digest"), str):
+            raise self.service.failure(call, "the artifact has no digest")
         return decoded
-
-    def digest(self, reference: Reference) -> str | None:
-        """Digest a tag or digest reference resolves to now (``None``: absent)."""
-        found = self.artifact(reference)
-        return None if found is None else str(found["digest"])
-
-    def tags(self, reference: Reference) -> list[dict[str, Any]]:
-        """Tags of a pinned artifact, after checking Harbor reports that digest.
-
-        Raises:
-            Refused: the digest is not in Harbor, or Harbor answers another one.
-        """
-        found = self.artifact(reference)
-        if found is None:
-            raise Refused(f"{reference.pinned(str(reference.digest))} is not in Harbor")
-        if found["digest"] != reference.digest:
-            raise Refused("registry digest differs from the pinned digest")
-        return [t for t in found.get("tags") or [] if isinstance(t, dict)]

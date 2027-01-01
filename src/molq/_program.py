@@ -1,4 +1,4 @@
-"""What every program that molq runs has in common: how it answers."""
+"""What every program that molq runs has in common: how it is called and answers."""
 
 from __future__ import annotations
 
@@ -6,12 +6,42 @@ import json
 import os
 import sys
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from typing import Any, NoReturn, TextIO
 
 from molq.errors import MolqError
 
 _molq: TextIO | None = None  # The stdout that molq reads, once answer() has begun.
+
+
+class Program:
+    """A program of the site, made with the ``config`` of its definition."""
+
+    def __init__(self, config: Mapping[str, Any]) -> None:
+        self.config = config
+
+
+def serve[P](
+    factory: Callable[[Mapping[str, Any]], P],
+    calls: Mapping[str, Callable[[P, dict[str, Any]], dict[str, Any] | None]],
+    *,
+    uncertain: Collection[str] = (),
+) -> NoReturn:
+    """Answer the one call named on the command line and exit.
+
+    Its request is a line of JSON on stdin. ``uncertain`` names the calls that may
+    have had their effect when they fail with an unforeseen exception.
+    """
+    verb = " ".join(sys.argv[1:])
+
+    def call() -> dict[str, Any]:
+        if verb not in calls:
+            expected = ", ".join(calls)
+            raise MolqError("INVALID_INPUT", f"Expected one of {expected}", call=verb)
+        request = json.loads(sys.stdin.readline())
+        return calls[verb](factory(request.pop("config")), request) or {}
+
+    answer(call, uncertain=verb in uncertain)
 
 
 def say(message: dict[str, Any]) -> None:

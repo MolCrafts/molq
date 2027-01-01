@@ -16,14 +16,11 @@ Example:
 
 from __future__ import annotations
 
-import json
-import sys
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from typing import Any, NoReturn
 
-from molq._program import answer
-from molq.errors import MolqError
+from molq._program import Program, serve
 from molq.protocol.types import Capacity, Connection
 
 __all__ = ["Lifecycle", "closed", "main", "opened", "opening"]
@@ -50,7 +47,7 @@ def closed(reason: str = "") -> dict[str, Any]:
     return {"state": "closed", "reason": reason}
 
 
-class Lifecycle(ABC):
+class Lifecycle(Program, ABC):
     """Machines, each with an ``id`` that molq chose.
 
     A cluster has one for its jobs, and one more for each job that brings its
@@ -66,9 +63,6 @@ class Lifecycle(ABC):
     ``ConnectionError`` or ``TimeoutError``; any other error ends the jobs that
     wait for the machine.
     """
-
-    def __init__(self, config: Mapping[str, Any]) -> None:
-        self.config = config
 
     @abstractmethod
     def open(self, id: str, capacity: Capacity, image: str | None) -> None:
@@ -89,23 +83,15 @@ class Lifecycle(ABC):
         """Ask for the end of the machine. Do nothing if there is none."""
 
 
-def _answer(
-    factory: Callable[[Mapping[str, Any]], Lifecycle], arguments: list[str]
-) -> dict[str, Any]:
-    request = json.load(sys.stdin)
-    machine = factory(request["config"])
-    match arguments:
-        case ["open"]:
-            machine.open(request["id"], request["capacity"], request.get("image"))
-        case ["status"]:
-            return machine.status(request["id"])
-        case ["close"]:
-            machine.close(request["id"])
-        case _:
-            raise MolqError("INVALID_INPUT", "Expected open, status or close")
-    return {}
-
-
 def main(factory: Callable[[Mapping[str, Any]], Lifecycle]) -> NoReturn:
     """Answer the one call named on the command line and exit."""
-    answer(lambda: _answer(factory, sys.argv[1:]))
+    serve(
+        factory,
+        {
+            "open": lambda machine, request: machine.open(
+                request["id"], request["capacity"], request.get("image")
+            ),
+            "status": lambda machine, request: machine.status(request["id"]),
+            "close": lambda machine, request: machine.close(request["id"]),
+        },
+    )

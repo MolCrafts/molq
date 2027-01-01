@@ -1,4 +1,4 @@
-"""The Lavas part of a cluster definition: ``lifecycle.config``.
+"""The Lavas part of a cluster definition: ``lifecycle.config`` and ``image.config``.
 
 molq passes this object on without reading it. It names the environment
 variable that holds the API key and never contains the key itself.
@@ -6,29 +6,18 @@ variable that holds the API key and never contains the key itself.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import posixpath
 import re
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping
+from dataclasses import MISSING, dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
 from molq.errors import MolqError
 
-DEFAULT_API = "http://api.lavas.will"
-# willmat configs/deployment.example.json ``harbor``: the internal registry.
-DEFAULT_HARBOR = "harbor.will"
-DEFAULT_HARBOR_ALIASES = ("harbor.will.wq",)
-# willmat deployment ``lavas.build_cpu`` / ``build_memory_gib``.
-DEFAULT_BUILD_CPU, DEFAULT_BUILD_MEMORY_GIB = 4, 16
-DEFAULT_BUILD_SECONDS = 86400
-_PIN = re.compile(r"^[0-9a-f]{64}$")
-_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_HOST = re.compile(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]+)?$")
-# willmat images/build.py: the repository prefix of built images.
-_PREFIX = re.compile(r"^[a-z0-9][a-z0-9-]*(?:/[a-z0-9][a-z0-9-]*)+$")
-_PROJECT = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+Check = Callable[[Any], Any]
 
 
 def invalid(message: str, **context: Any) -> MolqError:
@@ -36,8 +25,112 @@ def invalid(message: str, **context: Any) -> MolqError:
     return MolqError("INVALID_INPUT", f"Lavas cluster config: {message}", **context)
 
 
-def _clean_path(path: str) -> bool:
-    return path.startswith("/") and posixpath.normpath(path) == path.rstrip("/")
+# -- checks ------------------------------------------------------------------------
+#
+# A check returns the value as the programs use it, or raises ValueError with what
+# it must be.
+
+
+def _setting(check: Check, default: Any = MISSING) -> Any:
+    """A field read by ``check``; one without a default is required."""
+    return field(default=default, metadata={"check": check})
+
+
+def _matching(pattern: str, what: str) -> Check:
+    def check(value: Any) -> str:
+        if not isinstance(value, str) or not re.fullmatch(pattern, value):
+            raise ValueError(f"must be {what}")
+        return value
+
+    return check
+
+
+def _number(
+    kinds: type | tuple[type, ...], what: str, low: float, high: float
+) -> Check:
+    def check(value: Any) -> Any:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, kinds)
+            or not low <= value <= high
+        ):
+            raise ValueError(f"must be {what}")
+        return value
+
+    return check
+
+
+def _tuple(check: Check, what: str) -> Check:
+    def checked(value: Any) -> tuple[Any, ...]:
+        if not isinstance(value, list):
+            raise ValueError(f"must be a list of {what}")
+        return tuple(map(check, value))
+
+    return checked
+
+
+def _flag(value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError("must be true or false")
+    return value
+
+
+def _url(value: Any) -> str:
+    parts = urlsplit(value) if isinstance(value, str) else None
+    if parts is None or parts.scheme not in {"http", "https"} or not parts.hostname:
+        raise ValueError("must be an http:// or https:// URL")
+    return value.rstrip("/")
+
+
+def _path(value: Any) -> str:
+    path = value.rstrip("/") if isinstance(value, str) else ""
+    if not path.startswith("/") or posixpath.normpath(path) != path:
+        raise ValueError("must be a clean absolute path")
+    return value
+
+
+def _pin(value: Any) -> str:
+    pin = value.replace(":", "").lower() if isinstance(value, str) else ""
+    if not re.fullmatch("[0-9a-f]{64}", pin):
+        raise ValueError("must be 64 hex digits")
+    return pin
+
+
+def _preemption(value: Any) -> str:
+    if value not in ("normal", "protected", "critical"):
+        raise ValueError("must be normal, protected or critical")
+    return value.upper()
+
+
+_text = _matching(r"(?s).+", "a nonempty string")
+_texts = _tuple(_text, "strings")
+_count = _number(int, "a positive integer", 1, float("inf"))
+_host = _matching(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]+)?", "a registry host")
+
+
+def _read[T](kind: type[T], raw: Any, where: str = "") -> T:
+    """The settings ``kind`` of ``raw``; an unknown or unusable field is an error."""
+    if not isinstance(raw, Mapping):
+        raise invalid(f"{where.rstrip('.') or 'it'} must be an object")
+    fields = {item.name: item for item in dataclasses.fields(kind)}  # ty: ignore[invalid-argument-type]
+    unknown = sorted(where + str(key) for key in set(raw) - set(fields))
+    if unknown:
+        raise invalid("unknown fields " + ", ".join(unknown), fields=unknown)
+    values = {}
+    for name, item in fields.items():
+        value = raw.get(name)
+        if value is None:
+            if item.default is MISSING and item.default_factory is MISSING:
+                raise invalid(f"{where}{name} is required", field=where + name)
+            continue
+        try:
+            values[name] = item.metadata["check"](value)
+        except ValueError as error:
+            raise invalid(f"{where}{name} {error}", field=where + name) from None
+    return kind(**values)
+
+
+# -- settings ----------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -56,16 +149,26 @@ class HarborSettings:
             instead of a chain (``pin_sha256`` of the cluster is the API's).
     """
 
-    host: str = DEFAULT_HARBOR
-    aliases: tuple[str, ...] = DEFAULT_HARBOR_ALIASES
-    api: str | None = None
-    mirror_project: str | None = None
-    pin_sha256: str | None = None
+    host: str = _setting(_host, "harbor.will")
+    aliases: tuple[str, ...] = _setting(
+        _tuple(_host, "registry hosts"), ("harbor.will.wq",)
+    )
+    api: str | None = _setting(_url, None)
+    mirror_project: str | None = _setting(
+        _matching(r"[a-z0-9][a-z0-9._-]*", "a Harbor project name"), None
+    )
+    pin_sha256: str | None = _setting(_pin, None)
 
     @property
     def base_url(self) -> str:
         """Base URL of the Harbor API."""
         return self.api or f"https://{self.host}"
+
+
+def default_receipts() -> str:
+    """``$XDG_STATE_HOME/molq-lavas/image-builds`` (``~/.local/state`` default)."""
+    state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(state, "molq-lavas", "image-builds")
 
 
 @dataclass(frozen=True)
@@ -75,12 +178,12 @@ class BuildSettings:
     Args:
         repository_prefix: Built images are pushed to
             ``<harbor>/<prefix>-<family>:pipeline-<context digest[:16]>``.
+        receipts: Directory of build plans and receipts, one directory per
+            build key below ``<receipts>/<family>/``.
         resource_groups: Resource groups of the build machine; default the
             cluster's ``resource_group``.
         cpu: CPUs of the build machine (willmat ``build_cpu``).
         memory_gib: Memory of the build machine (willmat ``build_memory_gib``).
-        receipts: Directory of build plans and receipts, one directory per
-            build key below ``<receipts>/<family>/``.
         timeout_seconds: Longest wait for one build; on expiry
             a build this call created is cancelled.
         poll_seconds: Interval between build state reads (willmat: up to 30).
@@ -95,16 +198,25 @@ class BuildSettings:
         resolve_timeout_seconds: Longest wait for that resolve probe.
     """
 
-    repository_prefix: str
-    receipts: str
-    resource_groups: tuple[str, ...] = ()
-    cpu: int = DEFAULT_BUILD_CPU
-    memory_gib: int = DEFAULT_BUILD_MEMORY_GIB
-    timeout_seconds: int = DEFAULT_BUILD_SECONDS
-    poll_seconds: float = 30.0
-    mirrors: str | None = None
-    digest_from_build_log: bool = False
-    resolve_timeout_seconds: int = 900
+    repository_prefix: str = _setting(
+        _matching(
+            r"[a-z0-9][a-z0-9-]*(?:/[a-z0-9][a-z0-9-]*)+",
+            "<project>/<name>[/...] in lowercase letters, digits and dashes",
+        )
+    )
+    receipts: str = field(default_factory=default_receipts, metadata={"check": _path})
+    resource_groups: tuple[str, ...] = _setting(_texts, ())
+    cpu: int = _setting(_count, 4)
+    memory_gib: int = _setting(_count, 16)
+    timeout_seconds: int = _setting(_count, 86400)
+    poll_seconds: float = _setting(
+        _number((int, float), "above 0 and at most 300", 1e-3, 300), 30.0
+    )
+    mirrors: str | None = _setting(_path, None)
+    digest_from_build_log: bool = _setting(_flag, False)
+    resolve_timeout_seconds: int = _setting(
+        _number(int, "an integer from 1 to 7200", 1, 7200), 900
+    )
 
 
 @dataclass(frozen=True)
@@ -137,212 +249,58 @@ class LavasConfig:
             ``ca_file`` and ``pin_sha256``.
         timeout_seconds: Deadline of one whole HTTP request.
         harbor: The internal Harbor registry.
-        image_build: Settings of the ``lavas`` image preparer; ``None`` when
-            the cluster builds no images.
+        image_build: Settings of the image program; ``None`` when the cluster
+            builds no images.
     """
 
-    api_key_env: str
-    owner: str
-    resource_group: str
-    user_group: str | None = None
-    image: str | None = None
-    machine_type: tuple[str, ...] = ()
-    storage_types: tuple[str, ...] = ("all-flash",)
-    exclude_mount_paths: tuple[str, ...] = ()
-    identity_file: str | None = None
-    priority: int = 5
-    preemption_class: str = "NORMAL"
-    api: str = DEFAULT_API
-    ca_file: str | None = None
-    pin_sha256: str | None = None
-    insecure_skip_verify: bool = False
-    timeout_seconds: float = 30.0
-    harbor: HarborSettings = field(default_factory=HarborSettings)
-    image_build: BuildSettings | None = None
+    api_key_env: str = _setting(
+        _matching(r"[A-Za-z_][A-Za-z0-9_]*", "the name of an environment variable")
+    )
+    owner: str = _setting(_text)
+    resource_group: str = _setting(_text)
+    user_group: str | None = _setting(_text, None)
+    image: str | None = _setting(_text, None)
+    machine_type: tuple[str, ...] = _setting(_texts, ())
+    storage_types: tuple[str, ...] = _setting(_texts, ("all-flash",))
+    exclude_mount_paths: tuple[str, ...] = _setting(
+        _tuple(_path, "clean absolute paths"), ()
+    )
+    identity_file: str | None = _setting(_text, None)
+    priority: int = _setting(_count, 5)
+    preemption_class: str = _setting(_preemption, "NORMAL")
+    api: str = _setting(_url, "http://api.lavas.will")
+    ca_file: str | None = _setting(_text, None)
+    pin_sha256: str | None = _setting(_pin, None)
+    insecure_skip_verify: bool = _setting(_flag, False)
+    timeout_seconds: float = _setting(
+        _number((int, float), "above 0 and at most 60", 1e-3, 60), 30.0
+    )
+    harbor: HarborSettings = _setting(
+        lambda raw: _read(HarborSettings, raw, "harbor."), HarborSettings()
+    )
+    image_build: BuildSettings | None = _setting(
+        lambda raw: _read(BuildSettings, raw, "image_build."), None
+    )
+
+    def __post_init__(self) -> None:
+        pinned = self.pin_sha256 or self.harbor.pin_sha256
+        if self.insecure_skip_verify and (pinned or self.ca_file):
+            raise invalid("insecure_skip_verify excludes ca_file and pin_sha256")
+        # Harbor is https unless told otherwise, even where the API is not.
+        plain = self.harbor.base_url.startswith("http://")
+        if self.api.startswith("http://") and (
+            self.pin_sha256 or (plain and self.ca_file)
+        ):
+            raise invalid("ca_file and pin_sha256 apply only to https:// URLs")
+        if plain and self.harbor.pin_sha256:
+            raise invalid("harbor.pin_sha256 applies only to an https:// URL")
 
     @classmethod
     def parse(cls, raw: Mapping[str, Any]) -> LavasConfig:
-        """Validate the raw cluster config."""
-
-        def text(key: str, required: bool = True) -> str | None:
-            value = raw.get(key)
-            if value is None and not required:
-                return None
-            if not isinstance(value, str) or not value:
-                raise invalid(f"{key} must be a nonempty string", field=key)
-            return value
-
-        known = {f for f in cls.__dataclass_fields__}
-        unknown = sorted(set(raw) - known)
-        if unknown:
-            raise invalid("unknown fields " + ", ".join(unknown), fields=unknown)
-        api = text("api", required=False) or DEFAULT_API
-        parts = urlsplit(api)
-        if parts.scheme not in {"http", "https"} or not parts.hostname:
-            raise invalid("api must be an http:// or https:// URL", field="api")
-        key_env = text("api_key_env") or ""
-        if not _ENV_NAME.match(key_env):
-            raise invalid("api_key_env must name an environment variable")
-        pin = _pin(raw.get("pin_sha256"))
-        harbor = _harbor(raw.get("harbor", {}))
-        skip = raw.get("insecure_skip_verify", False)
-        if not isinstance(skip, bool):
-            raise invalid("insecure_skip_verify must be true or false")
-        if skip and (pin or harbor.pin_sha256 or raw.get("ca_file")):
-            raise invalid("insecure_skip_verify excludes ca_file and pin_sha256")
-        excluded = tuple(_strings(raw, "exclude_mount_paths"))
-        if any(not _clean_path(path) for path in excluded):
-            raise invalid("exclude_mount_paths must be clean absolute paths")
-        timeout = raw.get("timeout_seconds", 30)
-        if not isinstance(timeout, (int, float)) or not 0 < timeout <= 60:
-            raise invalid("timeout_seconds must be in (0, 60]")
-        priority = raw.get("priority", 5)
-        if type(priority) is not int or priority < 1:
-            raise invalid("priority must be a positive integer")
-        preemption = (text("preemption_class", required=False) or "normal").upper()
-        if preemption not in {"NORMAL", "PROTECTED", "CRITICAL"}:
-            raise invalid("preemption_class must be normal, protected or critical")
-        # Harbor is https unless told otherwise, even where the API is not.
-        plain = harbor.base_url.startswith("http://")
-        if parts.scheme == "http" and (pin or (plain and raw.get("ca_file"))):
-            raise invalid("ca_file and pin_sha256 apply only to https:// URLs")
-        if plain and harbor.pin_sha256:
-            raise invalid("harbor.pin_sha256 applies only to an https:// URL")
-        group = text("resource_group") or ""
-        return cls(
-            api_key_env=key_env,
-            owner=text("owner") or "",
-            resource_group=group,
-            user_group=text("user_group", required=False),
-            image=text("image", required=False),
-            machine_type=tuple(_strings(raw, "machine_type")),
-            storage_types=tuple(_strings(raw, "storage_types", ["all-flash"])),
-            exclude_mount_paths=excluded,
-            identity_file=text("identity_file", required=False),
-            priority=priority,
-            preemption_class=preemption,
-            api=api.rstrip("/"),
-            ca_file=text("ca_file", required=False),
-            pin_sha256=pin,
-            insecure_skip_verify=skip,
-            timeout_seconds=float(timeout),
-            harbor=harbor,
-            image_build=_image_build(raw.get("image_build"), group),
-        )
-
-
-def _pin(value: Any) -> str | None:
-    if value is None:
-        return None
-    pin = value.replace(":", "").lower() if isinstance(value, str) else ""
-    if not _PIN.match(pin):
-        raise invalid("pin_sha256 must be 64 hex digits", field="pin_sha256")
-    return pin
-
-
-def _harbor(raw: Any) -> HarborSettings:
-    if not isinstance(raw, Mapping):
-        raise invalid("harbor must be an object", field="harbor")
-    unknown = sorted(
-        str(k) for k in set(raw) - set(HarborSettings.__dataclass_fields__)
-    )
-    if unknown:
-        raise invalid("unknown harbor fields " + ", ".join(unknown), fields=unknown)
-    host = raw.get("host", DEFAULT_HARBOR)
-    aliases = _strings(raw, "aliases", list(DEFAULT_HARBOR_ALIASES))
-    for name in (host, *aliases):
-        if not isinstance(name, str) or not _HOST.match(name):
-            raise invalid("harbor host and aliases must be registry hosts")
-    api = raw.get("api")
-    if api is not None:
-        parts = urlsplit(api) if isinstance(api, str) else None
-        if parts is None or parts.scheme not in {"http", "https"} or not parts.hostname:
-            raise invalid("harbor.api must be an http:// or https:// URL")
-        api = api.rstrip("/")
-    project = raw.get("mirror_project")
-    if project is not None and (
-        not isinstance(project, str) or not _PROJECT.match(project)
-    ):
-        raise invalid("harbor.mirror_project must be a Harbor project name")
-    return HarborSettings(
-        host=host,
-        aliases=tuple(aliases),
-        api=api,
-        mirror_project=project,
-        pin_sha256=_pin(raw.get("pin_sha256")),
-    )
-
-
-def default_receipts() -> str:
-    """``$XDG_STATE_HOME/molq-lavas/image-builds`` (``~/.local/state`` default)."""
-    state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
-    return os.path.join(state, "molq-lavas", "image-builds")
-
-
-def _image_build(raw: Any, resource_group: str) -> BuildSettings | None:
-    if raw is None:
-        return None
-    if not isinstance(raw, Mapping):
-        raise invalid("image_build must be an object", field="image_build")
-    unknown = sorted(str(k) for k in set(raw) - set(BuildSettings.__dataclass_fields__))
-    if unknown:
-        raise invalid(
-            "unknown image_build fields " + ", ".join(unknown), fields=unknown
-        )
-    prefix = raw.get("repository_prefix")
-    if not isinstance(prefix, str) or not _PREFIX.match(prefix):
-        raise invalid(
-            "image_build.repository_prefix must be <project>/<name>[/...] in "
-            "lowercase letters, digits and dashes"
-        )
-    receipts = raw.get("receipts", default_receipts())
-    if not isinstance(receipts, str) or not _clean_path(receipts):
-        raise invalid("image_build.receipts must be a clean absolute path")
-    groups = _strings(raw, "resource_groups", [resource_group])
-    numbers = {}
-    for key, default, high in (
-        ("cpu", DEFAULT_BUILD_CPU, None),
-        ("memory_gib", DEFAULT_BUILD_MEMORY_GIB, None),
-        ("timeout_seconds", DEFAULT_BUILD_SECONDS, None),
-        ("resolve_timeout_seconds", 900, 7200),
-    ):
-        value = raw.get(key, default)
-        if type(value) is not int or value < 1 or (high and value > high):
-            bound = f"in [1, {high}]" if high else "at least 1"
-            raise invalid(f"image_build.{key} must be an integer {bound}")
-        numbers[key] = value
-    poll = raw.get("poll_seconds", 30)
-    if (
-        isinstance(poll, bool)
-        or not isinstance(poll, (int, float))
-        or not (0 < poll <= 300)
-    ):
-        raise invalid("image_build.poll_seconds must be in (0, 300]")
-    from_log = raw.get("digest_from_build_log", False)
-    if not isinstance(from_log, bool):
-        raise invalid("image_build.digest_from_build_log must be true or false")
-    mirrors = raw.get("mirrors")
-    if mirrors is not None and (
-        not isinstance(mirrors, str) or not mirrors.startswith("/")
-    ):
-        raise invalid("image_build.mirrors must be an absolute path")
-    return BuildSettings(
-        repository_prefix=prefix,
-        receipts=receipts.rstrip("/"),
-        resource_groups=tuple(groups),
-        poll_seconds=float(poll),
-        mirrors=mirrors,
-        digest_from_build_log=from_log,
-        **numbers,
-    )
-
-
-def _strings(
-    source: Mapping[str, Any], key: str, default: list[str] | None = None
-) -> list[str]:
-    value = source.get(key, default or [])
-    if not isinstance(value, list) or not all(
-        isinstance(item, str) and item for item in value
-    ):
-        raise invalid(f"{key} must be a list of strings", field=key)
-    return value
+        """Validate the ``config`` of a program."""
+        config = _read(cls, raw)
+        build = config.image_build
+        if build is None or build.resource_groups:
+            return config
+        build = dataclasses.replace(build, resource_groups=(config.resource_group,))
+        return dataclasses.replace(config, image_build=build)

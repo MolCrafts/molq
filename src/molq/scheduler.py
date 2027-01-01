@@ -20,18 +20,17 @@ from __future__ import annotations
 import json
 import sys
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from subprocess import CompletedProcess
 from typing import Any, NoReturn
 
-from molq._program import answer, say
-from molq.errors import MolqError
+from molq._program import Program, say, serve
 from molq.protocol.types import JobSpec, ProgramJob
 
 __all__ = ["Scheduler", "main"]
 
 
-class Scheduler(ABC):
+class Scheduler(Program, ABC):
     """One batch system.
 
     Args:
@@ -50,9 +49,6 @@ class Scheduler(ABC):
     out_of_memory, node_failure, preempted, timeout, cancelled, boot_failure,
     deadline or failed.
     """
-
-    def __init__(self, config: Mapping[str, Any]) -> None:
-        self.config = config
 
     def run(
         self, argv: list[str], *, input: str | None = None
@@ -104,29 +100,21 @@ class Scheduler(ABC):
         """Ask for the end of a job. Do nothing if it has ended."""
 
 
-def _answer(factory: type[Scheduler], verb: str, request: dict[str, Any]) -> dict:
-    system = factory(request.pop("config"))
-    match verb:
-        case "validate":
-            system.validate(**request)
-        case "cancel":
-            system.cancel(**request)
-        case "submit":
-            return {"jobs": [system.submit(**request)]}
-        case "recover":
-            job = system.recover(**request)
-            return {"jobs": [job] if job else []}
-        case "query":
-            return {"jobs": list(system.query(**request))}
-        case _:
-            raise MolqError("INVALID_INPUT", "Unknown call", call=verb)
-    return {}
-
-
-def main(factory: type[Scheduler]) -> NoReturn:
+def main(factory: Callable[[Mapping[str, Any]], Scheduler]) -> NoReturn:
     """Answer the one call named on the command line and exit."""
-    verb = sys.argv[1] if len(sys.argv) == 2 else ""
-    answer(
-        lambda: _answer(factory, verb, json.loads(sys.stdin.readline())),
-        uncertain=verb in ("submit", "cancel"),
+
+    def recover(system: Scheduler, request: dict[str, Any]) -> dict[str, Any]:
+        job = system.recover(**request)
+        return {"jobs": [job] if job else []}
+
+    serve(
+        factory,
+        {
+            "validate": lambda system, request: system.validate(**request),
+            "submit": lambda system, request: {"jobs": [system.submit(**request)]},
+            "recover": recover,
+            "query": lambda system, request: {"jobs": list(system.query(**request))},
+            "cancel": lambda system, request: system.cancel(**request),
+        },
+        uncertain=("submit", "cancel"),
     )

@@ -14,14 +14,12 @@ Example:
 
 from __future__ import annotations
 
-import json
-import sys
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
-from molq._program import answer
+from molq._program import Program, serve
 from molq.errors import MolqError
 
 __all__ = ["ImageBuilder", "ImagePlan", "ImageRequest", "PreparedImage", "main"]
@@ -66,7 +64,7 @@ class PreparedImage:
     details: Mapping[str, Any] = field(default_factory=dict)
 
 
-class ImageBuilder(ABC):
+class ImageBuilder(Program, ABC):
     """The image service of a site.
 
     Args:
@@ -74,9 +72,6 @@ class ImageBuilder(ABC):
 
     A call has no time limit. Raise MolqError when it fails.
     """
-
-    def __init__(self, config: Mapping[str, Any]) -> None:
-        self.config = config
 
     @abstractmethod
     def plan(self, request: ImageRequest) -> ImagePlan:
@@ -95,24 +90,24 @@ class ImageBuilder(ABC):
         )
 
 
-def _answer(
-    factory: Callable[[Mapping[str, Any]], ImageBuilder], arguments: list[str]
-) -> dict[str, Any]:
-    request = json.load(sys.stdin)
-    builder = factory(request["config"])
-    match arguments:
-        case ["plan"]:
-            plan = builder.plan(ImageRequest(request["profile"], request.get("lock")))
-            return {"details": dict(plan.details)}
-        case ["build"]:
-            image = builder.build(ImageRequest(request["profile"], request.get("lock")))
-        case ["resolve"]:
-            image = builder.resolve(request["reference"])
-        case _:
-            raise MolqError("INVALID_INPUT", "Expected plan, build or resolve")
-    return {"reference": image.reference, "details": dict(image.details)}
-
-
 def main(factory: Callable[[Mapping[str, Any]], ImageBuilder]) -> NoReturn:
     """Answer the one call named on the command line and exit."""
-    answer(lambda: _answer(factory, sys.argv[1:]))
+
+    def wanted(request: dict[str, Any]) -> ImageRequest:
+        return ImageRequest(request["profile"], request.get("lock"))
+
+    def named(image: PreparedImage) -> dict[str, Any]:
+        return {"reference": image.reference, "details": dict(image.details)}
+
+    serve(
+        factory,
+        {
+            "plan": lambda builder, request: {
+                "details": dict(builder.plan(wanted(request)).details)
+            },
+            "build": lambda builder, request: named(builder.build(wanted(request))),
+            "resolve": lambda builder, request: named(
+                builder.resolve(request["reference"])
+            ),
+        },
+    )

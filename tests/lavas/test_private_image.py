@@ -16,6 +16,7 @@ from test_preparer import (
     BASE_TAG,
     build,  # noqa: F401  (fixture)
     builds_created,
+    clock,  # noqa: F401  (fixture)
     preparer,
     request,
 )
@@ -48,7 +49,6 @@ def private(lavas, tmp_path):
     lavas.config = config
     lavas.context = context
     lavas.receipts = tmp_path / "receipts"
-    lavas.clock = [0.0]
     return lavas
 
 
@@ -203,9 +203,7 @@ def test_a_probe_created_without_an_answer_is_found_and_settled(lost_probe):
 
 def test_a_probe_nobody_finds_is_named(lost_probe, monkeypatch):
     private, target = lost_probe
-    monkeypatch.setattr(
-        "molq.lavas.image_build.ImageBuilds.matching", lambda *a, **k: []
-    )
+    monkeypatch.setattr("molq.lavas.build_api.ImageBuilds.matching", lambda *a, **k: [])
     with pytest.raises(MolqError) as caught:
         preparer(private).resolve(target)
     assert caught.value.kind == "OUTCOME_UNKNOWN"
@@ -213,9 +211,7 @@ def test_a_probe_nobody_finds_is_named(lost_probe, monkeypatch):
 
 
 def test_a_probe_that_keeps_running_is_reported(private, monkeypatch):
-    monkeypatch.setattr(
-        "molq.lavas.image_build.ImageBuilds.settle", lambda *a, **k: None
-    )
+    monkeypatch.setattr("molq.lavas.build_api.ImageBuilds.settle", lambda *a, **k: None)
     image = preparer(private).build(request(private))
     assert image.details["resolve_probe"]["cancel_settled"] is None
     assert image.details["resolve_probe"]["name"].startswith("molq-resolve-")

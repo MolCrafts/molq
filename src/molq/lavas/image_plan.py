@@ -4,17 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 
+from molq.errors import MolqError
 from molq.image import ImageRequest
 from molq.lavas.config import BuildSettings
 from molq.lavas.dockerfile import pinned_bases
-from molq.lavas.failures import base_changed, detail, refused, unavailable
-from molq.lavas.harbor import PIPELINE_PREFIX, Harbor, Refused, base_tag, parse
-from molq.lavas.http import HTTPFailure, NotSent, Uncertain
+from molq.lavas.failures import HIDDEN, RequestFailure, refused
+from molq.lavas.harbor import PIPELINE_PREFIX, Harbor, parse
 from molq.lavas.image_context import (
     context_digest,
     load_mirrors,
@@ -72,7 +72,7 @@ class Planner:
         build, host = self.build, self.harbor.settings.host
         target = f"{host}/{build.repository_prefix}-{family}:{tag}"
         build_key = hashlib.sha256(target.encode()).hexdigest()
-        mirrors = load_mirrors(build.mirrors, self.harbor)
+        mirrors = load_mirrors(build.mirrors, self.harbor.settings)
         rendered, bases = self._render(mirrors, source_bytes.decode("utf-8"))
         return BuildPlan(
             context=str(context),
@@ -94,51 +94,38 @@ class Planner:
             receipt_dir=str(Path(build.receipts) / family / build_key),
         )
 
-    # -- bases (willmat ``resolve_build_base`` / ``check_build_bases``) --------------
+    def tag_digest(self, reference: str) -> tuple[bool, str | None]:
+        """``(readable, digest)`` of a tag in Harbor.
 
-    def _ask(self, call: Callable[[], Any], what: str) -> Any:
+        A 401/403 answer means a private project: with
+        ``digest_from_build_log`` it is ``(False, None)``, otherwise an error.
+        """
         try:
-            return call()
-        except (NotSent, Uncertain, HTTPFailure) as error:
-            raise unavailable(f"Harbor {what} failed", detail=detail(error)) from None
+            return True, self.harbor.digest(parse(reference))
+        except RequestFailure as error:
+            if error.status in HIDDEN and self.build.digest_from_build_log:
+                return False, None
+            raise
+
+    # -- bases (willmat ``resolve_build_base`` / ``check_build_bases``) --------------
 
     def _resolve_base(
         self, mirrors: Mapping[str, dict[str, Any]], reference: str
     ) -> dict[str, Any]:
         selected = preferred_entry({"image": reference}, mirrors)
-        try:
-            pinned = self.harbor.canonical(selected["image"])
-        except Refused as error:
-            raise refused(
-                "Lavas build bases must use the configured internal Harbor",
-                base=reference,
-                detail=str(error),
-            ) from None
+        pinned = self.harbor.canonical(selected["image"])
         expected = str(pinned.digest)
-        tags = list(selected.get("tags", []))
+        tags = selected.get("tags") or [
+            str(tag["name"]) for tag in self.harbor.tags(pinned)
+        ]
         if not tags:
-            found = self._ask(lambda: self.harbor.artifact(pinned), "base lookup")
-            if found is None:
-                raise refused("pinned build base is not in Harbor", base=reference)
-            if found["digest"] != expected:
-                raise base_changed(
-                    "registry digest differs from pinned build base", base=reference
-                )
-            tags = [str(t["name"]) for t in found.get("tags") or [] if t.get("name")]
-        try:
-            tag = base_tag(tags)
-        except Refused as error:
-            raise refused(str(error), base=reference) from None
-        transport = pinned.tagged(tag)
-        actual = self._ask(lambda: self.harbor.digest(parse(transport)), "base check")
-        if actual != expected:
-            raise base_changed(
-                "build base tag changed from its pinned digest",
-                base=reference,
-                transport=transport,
-                actual=actual,
-                expected=expected,
+            raise refused(
+                "pinned base has no tag accepted by the build API", base=reference
             )
+        transport = pinned.tagged(min(tags, key=lambda tag: (tag == "latest", tag)))
+        self._unmoved(
+            transport, expected, "build base tag changed from its pinned digest"
+        )
         identity = {"requested": reference, "transport": transport, "digest": expected}
         if "mirrored_from" in selected:
             identity["mirrored_from"] = selected["mirrored_from"]
@@ -159,17 +146,22 @@ class Planner:
 
     def check_bases(self, identities: list[dict[str, Any]]) -> None:
         for identity in identities:
-            transport = identity["transport"]
-            actual = self._ask(
-                lambda: self.harbor.digest(parse(transport)), "base check"
+            self._unmoved(
+                identity["transport"],
+                identity["digest"],
+                "build base tag changed during build; image cannot be approved",
             )
-            if actual != identity["digest"]:
-                raise base_changed(
-                    "build base tag changed during build; image cannot be approved",
-                    transport=transport,
-                    actual=actual,
-                    expected=identity["digest"],
-                )
+
+    def _unmoved(self, transport: str, expected: str, otherwise: str) -> None:
+        actual = self.harbor.digest(parse(transport))
+        if actual != expected:
+            raise MolqError(
+                "IMAGE_BASE_CHANGED",
+                otherwise,
+                transport=transport,
+                actual=actual,
+                expected=expected,
+            )
 
 
 def _profile(request: ImageRequest) -> tuple[Path, str]:

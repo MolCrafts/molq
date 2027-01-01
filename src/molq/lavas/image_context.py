@@ -13,8 +13,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from molq.lavas.failures import detail, refused
-from molq.lavas.harbor import Harbor
+from molq.lavas.config import HarborSettings
+from molq.lavas.failures import refused
 
 _PRIVATE = {"private", ".git", ".env", "auth.json", "credentials.json"}
 
@@ -51,7 +51,9 @@ def context_digest(files: Mapping[str, str]) -> str:
 # -- willmat mirrors (``images/mirrors.py``) ---------------------------------------
 
 
-def load_mirrors(path: str | None, harbor: Harbor) -> dict[str, dict[str, Any]]:
+def load_mirrors(
+    path: str | None, settings: HarborSettings
+) -> dict[str, dict[str, Any]]:
     """Verified mirrors from a willmat ``mirrors.json``; empty without one."""
     if path is None:
         return {}
@@ -59,13 +61,12 @@ def load_mirrors(path: str | None, harbor: Harbor) -> dict[str, dict[str, Any]]:
         records = json.loads(Path(path).read_text())
     except OSError as error:
         raise refused(
-            "image mirror map is unreadable", path=path, detail=detail(error)
+            "image mirror map is unreadable", path=path, detail=str(error)
         ) from None
     except ValueError:
         raise refused("image mirror map is not JSON", path=path) from None
     if not isinstance(records, dict) or records.get("schema_version") != 1:
         raise refused("unsupported image mirror map", path=path)
-    settings = harbor.settings
     if not settings.mirror_project:
         raise refused("harbor.mirror_project is required with image_build.mirrors")
     host = re.escape(settings.host)

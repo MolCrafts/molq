@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import time
+import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from molq.lavas.files import read_json, write_json
+from molq.lavas.failures import refused
 
 
 class Receipt:
@@ -22,15 +24,15 @@ class Receipt:
         self.lock = directory.with_suffix(".lock")
 
     def read(self) -> dict[str, Any] | None:
-        return read_json(self.path)
+        return _read(self.path)
 
     def write(self, record: Mapping[str, Any]) -> None:
-        write_json(self.path, dict(record))
+        _write(self.path, dict(record))
 
     def save(self, name: str, value: Any) -> Path:
         """Keep a piece of evidence and return where it is."""
         path = self.directory / name
-        write_json(path, value)
+        _write(path, value)
         return path
 
     def set_aside(self, reason: str) -> None:
@@ -39,5 +41,26 @@ class Receipt:
 
     def given_up(self) -> set[str]:
         """The builds that molq cancelled; none of them is the image."""
-        records = map(read_json, self.directory.glob("receipt.cancelled-*.json"))
+        records = map(_read, self.directory.glob("receipt.cancelled-*.json"))
         return {str(record["id"]) for record in records if record}
+
+
+def _read(path: Path) -> dict[str, Any] | None:
+    """The object in ``path``, or ``None`` without such a file."""
+    try:
+        value = json.loads(path.read_text())
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        raise refused("build receipt is unreadable", path=str(path)) from error
+    return value if isinstance(value, dict) else None
+
+
+def _write(path: Path, value: Any) -> None:
+    """Replace the file as a whole."""
+    temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        temp.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)

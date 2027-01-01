@@ -133,6 +133,8 @@ class FakeLavas:
                 for i, b in self.builds.items()
                 if not body.get("Name") or b["Name"] == body["Name"]
             ]
+            if not items:  # as observed on 2027-01-01
+                return self.ok({"Message": "Success"})
             shown = self.page(items, body["Page"], body["PageSize"])
             return self.ok({"ImageBuilds": shown, "TotalSize": len(items)})
         if action == "GetImageBuild":
@@ -265,8 +267,11 @@ class FakeLavas:
                 for item in self.devboxes.values()
                 if item["Labels"].get(key) == value
             ]
+            states = ["ACCEPTED", "PENDING", "RUNNING", "CANCELLED"]
+            if not items:  # as observed on 2027-01-01
+                return self.ok({"States": states})
             shown = self.page(items, body["page"], body["pageSize"])
-            return self.ok({"LLMDevBoxs": shown, "Total": len(items)})
+            return self.ok({"LLMDevBoxs": shown, "Total": len(items), "States": states})
         item = self.devboxes.get((body or {}).get("id") or "")
         if item is None:
             return 200, {"RetCode": 20003, "Msg": NOT_FOUND}
