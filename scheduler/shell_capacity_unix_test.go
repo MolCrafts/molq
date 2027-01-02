@@ -236,6 +236,45 @@ func TestCapacityGivesEachJobItsOwnGPUs(t *testing.T) {
 	}
 }
 
+func TestCapacityLetsJobsPassOneThatWaitsForAGPU(t *testing.T) {
+	f := newCapacity(t, 4)
+	f.shell.cluster["capacity"].(map[string]any)["bind"] = false
+	f.shell.cluster["capacity"].(map[string]any)["gpus"] = 1
+	card := f.submit("card", "sleep 60", map[string]any{"accelerators": gpus(1)})
+	f.await(card, "running")
+	waiting := f.submit("waiting", "true", map[string]any{"accelerators": gpus(1), "cpus_per_task": 2})
+	f.await(waiting, "queued")
+	// Three CPUs are free, and the earlier job keeps its claim to two of them.
+	f.await(f.submit("small", "true", nil), "succeeded")
+	large := f.submit("large", "true", map[string]any{"cpus_per_task": 2})
+	time.Sleep(500 * time.Millisecond)
+	f.await(large, "queued")
+	f.await(waiting, "queued")
+	if _, err := f.shell.Cancel(context.Background(), f.await(card, "running")); err != nil {
+		t.Fatal(err)
+	}
+	f.await(waiting, "succeeded")
+	f.await(large, "succeeded")
+}
+
+func TestCapacityLetsAGPUJobNotPassALargerOne(t *testing.T) {
+	f := newCapacity(t, 4)
+	f.shell.cluster["capacity"].(map[string]any)["bind"] = false
+	f.shell.cluster["capacity"].(map[string]any)["gpus"] = 1
+	holder := f.submit("holder", "sleep 60", nil)
+	f.await(holder, "running")
+	whole := f.submit("whole", "true", map[string]any{"cpus_per_task": 4})
+	f.await(whole, "queued")
+	card := f.submit("card", "true", map[string]any{"accelerators": gpus(1)})
+	time.Sleep(500 * time.Millisecond)
+	f.await(card, "queued")
+	if _, err := f.shell.Cancel(context.Background(), f.await(holder, "running")); err != nil {
+		t.Fatal(err)
+	}
+	f.await(whole, "succeeded")
+	f.await(card, "succeeded")
+}
+
 func TestCapacityWithoutGPUsLeavesTheVariableAlone(t *testing.T) {
 	t.Setenv("CUDA_VISIBLE_DEVICES", "7")
 	f := newCapacity(t, 1)

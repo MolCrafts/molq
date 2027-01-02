@@ -21,8 +21,12 @@ import (
 //	p.<n>  the pipe a waiting job sleeps on
 //
 // <n> starts with the priority, highest first, then counts up, so tickets are
-// served in the order of their names. A job that starts or ends wakes the first one
-// waiting; the two-second timeout only covers jobs that were killed. A ticket
+// served in the order of their names. It ends in "g" for a job that wants GPUs:
+// those stand in a line of their own, so that a job waiting for a GPU does not
+// hold up the ones that need none. The first of each line may start; the one that
+// came later leaves the other the CPUs and memory it waits for. A job that starts
+// or ends wakes the first of each line; the two-second timeout only covers jobs
+// that were killed. A ticket
 // whose process is gone counts for nothing. A job gets CPUs of its own
 // (taskset), on one NUMA node when one has enough, so nproc tells a build tool
 // the truth and timings do not disturb each other. With "bind": false the CPUs
@@ -62,15 +66,16 @@ molq_pick_cpus() {
 }
 molq_wake() {
   # Opening a pipe for reading too never blocks, whoever is at the other end.
-  local next
+  local next woken=
   for next in "${molq_ticket%/*}"/w.*; do
+    case $woken in *"[${next##*[0-9]}]"*) continue ;; esac
+    woken="$woken[${next##*[0-9]}]"
     [ ! -p "${next%/w.*}/p.${next##*.}" ] || printf '\n' 1<> "${next%/w.*}/p.${next##*.}"
-    return
   done 2>/dev/null
 }
 molq_allocate() {
   local want=$1 memory=$2 limit=$3 memory_limit=$4 state=$5 bind=$6 want_gpus=$7 gpu_limit=$8 rank=$9 submitted name ticks number allowed
-  local other pid start cpus bytes used used_count used_memory list first used_gpus gpus index
+  local other pid start cpus bytes used used_count used_memory list first used_gpus gpus index line=
   local -a running part
   command -v flock >/dev/null && command -v taskset >/dev/null && [ -r /proc/self/stat ] ||
     molq_refuse "a Shell capacity needs Linux with flock and taskset (util-linux) on the target"
@@ -84,26 +89,37 @@ molq_allocate() {
     number=0
     [ ! -f "$state/next" ] || read -r number < "$state/next"
     printf '%s\n' "$((number + 1))" > "$state/.next" && mv -f -- "$state/.next" "$state/next"
-    printf -v number '%07d%012d' "$rank" "$number"
+    [ "$want_gpus" -eq 0 ] || line=g
+    printf -v number '%07d%012d%s' "$rank" "$number" "$line"
     mkfifo -- "$state/p.$number"
     molq_ticket=$state/w.$number
     # Whoever finds a ticket finds it complete: one without a live process is removed.
     printf '%s %s %s %s %s\n' "$$" "$ticks" "$want" "$memory" "$PWD" > "$state/.w.$number" && mv -f -- "$state/.w.$number" "$molq_ticket"
   } 9>> "$state/lock" && exec 8<> "$state/p.$number" || molq_refuse "cannot take a ticket in $state"
   while :; do
-    # Only the first waiting job looks at the machine; the others look at it.
+    # Only the first job of a line looks at the machine; the others look at it.
+    # What the first of the other line waits for counts as used when it came earlier.
+    used_count=0 used_memory=0 pid=
     for first in "$state"/w.*; do
       [ "$first" != "$molq_ticket" ] || break
-      if read -r pid start other < "$first" && molq_alive "$pid" "$start"; then break; fi
+      if [ "${first##*[0-9]}" != "$line" ] && [ -n "$pid" ]; then continue; fi
+      if read -r pid start cpus bytes other < "$first" && molq_alive "$pid" "$start"; then
+        [ "${first##*[0-9]}" != "$line" ] || break
+        used_count=$cpus used_memory=$bytes
+        continue
+      fi
+      pid=
       rm -f -- "$first" "$state/p.${first##*.}"
     done 2>/dev/null
-    if [ "$first" = "$molq_ticket" ]; then
+    if [ "$first" = "$molq_ticket" ] && {
+      # The first of the other line may look at the same moment: one after the other.
+      flock 9
       # Reading the topology takes seconds on a large machine, so one job reads it for all.
       if [ "$bind" != 0 ] && [ ! -s "$state/topology" ]; then
         lscpu -p=CPU,CORE,NODE > "$state/topology.tmp" && mv -f -- "$state/topology.tmp" "$state/topology" ||
           molq_refuse "lscpu failed"
       fi
-      used= used_count=0 used_memory=0 used_gpus=,
+      used= used_gpus=,
       for other in "$state"/r.*; do
         read -r pid start cpus bytes list < "$other" || continue
         if ! molq_alive "$pid" "$start"; then rm -f -- "$other" "$state/g.${other##*.}"; continue; fi
@@ -123,15 +139,18 @@ molq_allocate() {
       done
       if [ "$other" -eq 0 ] && [ "$((used_count + want))" -le "$limit" ] && { [ "$memory_limit" -eq 0 ] || [ "$((used_memory + memory))" -le "$memory_limit" ]; } &&
         if [ "$bind" = 0 ]; then list=+$want; else list=$({ printf '%s\n' "$allowed"; cat -- "$state/topology"; } | molq_pick_cpus "$want" "$used"); fi; then
-        break
+        # The new ticket is complete before the next job can look.
+        [ -z "$gpus" ] || printf '%s\n' "$gpus" > "$state/g.$number" || molq_refuse "cannot record the GPUs"
+        printf '%s %s %s %s %s\n' "$$" "$ticks" "$list" "$memory" "$PWD" > "$state/.r.$number" && mv -f -- "$state/.r.$number" "$state/r.$number" ||
+          molq_refuse "cannot record the allocation"
+      else
+        false
       fi
+    } 9>> "$state/lock"; then
+      break
     fi
     read -r -t 2 -u 8 other
   done
-  # The new ticket is complete before the next job in line can look.
-  [ -z "$gpus" ] || printf '%s\n' "$gpus" > "$state/g.$number" || molq_refuse "cannot record the GPUs"
-  printf '%s %s %s %s %s\n' "$$" "$ticks" "$list" "$memory" "$PWD" > "$state/.r.$number" && mv -f -- "$state/.r.$number" "$state/r.$number" ||
-    molq_refuse "cannot record the allocation"
   exec 8<&-
   rm -f -- "$molq_ticket" "$state/p.$number"
   molq_ticket=$state/r.$number
