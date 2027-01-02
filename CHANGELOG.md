@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+A Shell `capacity` with GPUs has two lines. Jobs that want GPUs wait apart from the
+others, so one that waits for a GPU no longer holds up the jobs behind it that need
+none. It keeps its claim to CPUs and memory: who came later starts on the rest.
+
 Budgets. The settings `gpu_budget` and `cpu_budget` limit the GPUs and CPUs of
 all unfinished jobs together, over every cluster. Jobs without room wait as
 `queued` and start by `scheduling.priority`, then in order, when earlier ones end; with `gpu_budget` 1, GPU

@@ -92,7 +92,9 @@ share the machine instead:
   waiting on something leaves no core idle. Choose it for builds and tests, not
   for timings.
 - With `"gpus": 1` in the capacity, jobs may ask for GPUs. Each gets its own, named
-  in `CUDA_VISIBLE_DEVICES`; a job that asked for none sees none.
+  in `CUDA_VISIBLE_DEVICES`; a job that asked for none sees none. Jobs that want
+  GPUs wait in a line of their own: one that waits for a GPU keeps its claim to CPUs
+  and memory, and the jobs without GPUs behind it start on the rest.
 - Memory is counted, not enforced. Without a capacity `memory_bytes` it is not
   counted either.
 - After `time_limit_seconds` of running, the job gets `TERM`, ten seconds later
